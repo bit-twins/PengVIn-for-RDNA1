@@ -167,6 +167,7 @@ Running **PengVIn-RDNA1** on an **RX 5700 / 5700 XT**, **RX 5600 XT**, **RX 5500
 * **Shader cache:** Delete `paths.cache` to rebuild cleanly, or run `pengvin shaders compile` ahead of time.
 * **Controllers:** Run `pengvin input` to verify `/dev/input/event*` and `/dev/uinput` permissions.
 * **CPU governor:** Switch to the `performance` governor (`sudo cpupower frequency-set -g performance`) if frame times stutter or GPU usage sits below ~95% — `powersave` can significantly bottleneck CPU submission and frame pacing.
+* **6 GB GPUs / pool-2 allocation crashes:** If a 6 GB card hits a pool-2 out-of-memory abort around vehicle transitions while rendering at 1280×720 with the Series S profile, raise pool 2 by launching with `--set title.console=series-x` (2,199 MiB instead of 1,277 MiB) or lower the render scale. Frame Generation remains unsupported on 6 GB cards (8 GB VRAM minimum).
 
 </details>
 
