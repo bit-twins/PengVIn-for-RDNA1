@@ -149,22 +149,7 @@ Canonical Navi 12 result with a user-supplied HelixSR `HLX FSR 4` 3.4.1 DLL (`19
 
 ## Community Benchmarks
 
-Community-submitted results (not independently verified; missing fields are marked `missing`):
-
-| User | GPU / VRAM / Clocks | CPU / RAM | Distro / Kernel / ReBAR | Settings | Avg FPS / 1% Low | Stability / Notes |
-| :--- | :--- | :--- | :--- | :--- | :---: | :--- |
-| [podval88](https://github.com/podval88) ([#1](https://github.com/bit-twins/PengVIn-for-RDNA1/issues/1)) | RX 5700 / 8 GB / 1700 | Xeon 2667v4 / 32 GB | CachyOS / missing / ReBAR on | 1080p, Quality 67%, 2× FG | 21–30 FPS / missing | Good; FG off: 18 FPS (`title`), 21 FPS (49% scale); FSR 3 50% FG off reported 30–60 FPS |
-| [Lu-var](https://github.com/Lu-var) ([#6](https://github.com/bit-twins/PengVIn-for-RDNA1/issues/6)) | MSI RX 5700 Mech GP OC / 8 GB / stock | Ryzen 7 3700X / 24 GB DDR4 3200 | CachyOS / 7.3.8-1-cachyos / enabled | Series S, 2560×1440 output (1280×720 render), FSR 3 Performance, FG off | 25.57 / 17.64 FPS | Built-in benchmark; no issues |
-| [jacknico1106-byte](https://github.com/jacknico1106-byte) ([#5](https://github.com/bit-twins/PengVIn-for-RDNA1/issues/5)) | RX 5700 XT / 8 GB / missing | missing | CachyOS / missing / enabled | Series S, FSR 3 Quality, Apex NR 3×; TAAU FG-off trial | 18–20 FPS / missing | Still ~18–20 FPS after baseline trial; playable with occasional stutters |
-
-Running **PengVIn-RDNA1** on an **RX 5700 / 5700 XT**, **RX 5600 XT**, **RX 5500 XT**, **BC-160**, **V520**, or **V540**? [Share your FPS report](../../issues/new?template=fps-report.md) to get added to the benchmark table:
-
-* **GPU / VRAM / Clocks**
-* **CPU / RAM**
-* **Distro / Kernel / ReBAR**
-* **Preset / Resolution / Upscaler / FG**
-* **Avg FPS & 1% Low** *(normal gameplay and/or built-in benchmark)*
-* **Stability** *(attach logs only if reporting a crash)*
+Community-submitted reports for other RDNA 1 systems are kept in [docs/community-benchmarks.md](docs/community-benchmarks.md). They are unverified and configuration-dependent; see the verified [benchmarks](#benchmarks) above for the canonical results. To contribute, open an [FPS & Hardware Report](../../issues/new?template=fps-report.md).
 
 ---
 
