@@ -1,0 +1,208 @@
+#version 450
+// Gate 3 opt-in vehicle disocclusion repair for the paced FSR 2x generated midpoint.
+// Matches the exact vehicle stencil value 66 (0x42); never a bitmask (64/3/7 collide).
+//
+// Two repairs, both only on the generated midpoint image:
+//  1. Vehicle/background transition pixels (non-road): the v1 silhouette repair. Pixels that
+//     changed between vehicle and background between the previous and current frame get the
+//     background warped from the unoccluded side (current real for newly uncovered background,
+//     previous real for newly occluded background).
+//  2. Road pixels (stencil 4): the vehicle wake and the screen-fixed road shading. The generated
+//     midpoint carries the road motion's displaced shading (car shadow + bottom vignette) and
+//     dithers the vehicle's motion-warped wake. A road pixel is repaired when the previous
+//     vehicle covers it along the motion warp (fractions 0.5..1.25 of the motion vector), or
+//     when its generated low-pass luma disagrees with the current real frame's low-pass luma at
+//     the same display position (feathered). The repair is the midpoint road sample (current real
+//     warped back by half a frame, gain-corrected to the current shading) when the warped source
+//     is bright enough, else the current real frame at the same display position.
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform usampler2D uStencil;   // current stencil (S8_UINT view of the D32S8 depth, render extent)
+layout(set = 0, binding = 1) uniform usampler2D uPrevMask;  // previous frame vehicle mask (R8_UINT, render extent)
+layout(set = 0, binding = 2) uniform sampler2D uCurrReal;   // current real frame (display extent)
+layout(set = 0, binding = 3) uniform sampler2D uPrevReal;   // previous real frame (display extent)
+layout(set = 0, binding = 4) uniform sampler2D uMotion;     // motion vectors (RG16F, render extent)
+layout(set = 0, binding = 5, rgba8) uniform writeonly image2D uGen; // repair output; no invocation may read it
+layout(set = 0, binding = 6, r8ui) uniform uimage2D uMaskOut; // current vehicle mask output (render extent)
+
+// Distinct from uGen: neighbouring invocations may already have repaired their output.
+layout(set = 0, binding = 7) uniform sampler2D uStock; // unmodified SDK midpoint, display extent
+
+layout(push_constant) uniform PC {
+    ivec2 render;   // active render extent
+    ivec2 disp;     // display extent
+    int has_prev;   // 1 when previous mask/real history is valid
+    int mv_sign;    // +1: prev = curr + mv ; -1: prev = curr - mv
+} pc;
+
+const uint VEHICLE = 66u;
+const uint ROAD = 4u;
+const int LP_STRIDE = 8;        // low-pass tap spacing, display pixels (3x3 taps at -8, 0, +8)
+const float FEATHER_LO = 2.0;   // low-pass mismatch where the repair starts blending in
+const float FEATHER_HI = 4.5;   // low-pass mismatch where the repair is fully applied
+const float STAB_LO = 3.5;      // |LP(curr_real) - LP(prev_real)| where shading stability starts fading out
+const float STAB_HI = 7.0;      // |LP(curr_real) - LP(prev_real)| where non-wake LP shading branch is gated off
+const float SRC_LP_MIN = 14.0;  // warped source low-pass floor for the gain-corrected sample
+const float DST_LP_MIN = 8.0;   // destination low-pass floor for the gain-corrected sample
+const float GAIN_LO = 0.8;
+const float GAIN_HI = 1.8;
+
+uint stencil_at(ivec2 r) {
+    return texelFetch(uStencil, clamp(r, ivec2(0), pc.render - 1), 0).x;
+}
+
+bool veh_at(ivec2 r) {
+    return stencil_at(r) == VEHICLE;
+}
+
+bool veh_near(ivec2 r) {
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++)
+            if (veh_at(r + ivec2(dx, dy))) return true;
+    return false;
+}
+
+// True when a warped road source texel is itself road and clear of any vehicle silhouette
+// (prevents stamping a vehicle spoiler/body onto road pixels when mid - 0.5*mv hits stencil 66).
+bool src_road_clear(ivec2 r) {
+    if (stencil_at(r) != ROAD) return false;
+    for (int dy = -3; dy <= 3; dy++)
+        for (int dx = -3; dx <= 3; dx++)
+            if (veh_at(r + ivec2(dx, dy))) return false;
+    return true;
+}
+
+bool prev_veh_near(ivec2 r) {
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++)
+            if (texelFetch(uPrevMask, clamp(r + ivec2(dx, dy), ivec2(0), pc.render - 1), 0).x != 0u) return true;
+    return false;
+}
+
+// Luma in 0..255 units (the thresholds below are luma levels, not normalized colour).
+float mean_rgb(vec3 c) {
+    return (c.r + c.g + c.b) * (255.0 / 3.0);
+}
+
+// 3x3 road-only low-pass of the generated image around display pixel p.
+// Skips non-road taps so nearby bright vehicle silhouettes (e.g. rear spoiler/fenders) never
+// contaminate the road shading estimate or trigger false-positive gain inflation.
+float lp_gen(ivec2 p) {
+    float acc = 0.0;
+    float cnt = 0.0;
+    for (int oy = -LP_STRIDE; oy <= LP_STRIDE; oy += LP_STRIDE)
+        for (int ox = -LP_STRIDE; ox <= LP_STRIDE; ox += LP_STRIDE) {
+            ivec2 q = clamp(p + ivec2(ox, oy), ivec2(0), pc.disp - 1);
+            ivec2 rq = clamp((q * pc.render) / pc.disp, ivec2(0), pc.render - 1);
+            if (stencil_at(rq) == ROAD) {
+                acc += mean_rgb(texelFetch(uStock, q, 0).rgb);
+                cnt += 1.0;
+            }
+        }
+    return cnt > 0.0 ? acc / cnt : mean_rgb(texelFetch(uStock, clamp(p, ivec2(0), pc.disp - 1), 0).rgb);
+}
+
+// 3x3 road-only low-pass of the current real frame around display position c.
+float lp_real(vec2 c) {
+    float acc = 0.0;
+    float cnt = 0.0;
+    for (int oy = -LP_STRIDE; oy <= LP_STRIDE; oy += LP_STRIDE)
+        for (int ox = -LP_STRIDE; ox <= LP_STRIDE; ox += LP_STRIDE) {
+            vec2 q = clamp(c + vec2(ox, oy), vec2(0.0), vec2(pc.disp - 1));
+            ivec2 rq = clamp(ivec2(q * vec2(pc.render) / vec2(pc.disp)), ivec2(0), pc.render - 1);
+            if (stencil_at(rq) == ROAD) {
+                acc += mean_rgb(textureLod(uCurrReal, q / vec2(pc.disp), 0.0).rgb);
+                cnt += 1.0;
+            }
+        }
+    return cnt > 0.0 ? acc / cnt : mean_rgb(textureLod(uCurrReal, c / vec2(pc.disp), 0.0).rgb);
+}
+
+// 3x3 low-pass of the previous real frame around display position c.
+float lp_prev_real(vec2 c) {
+    float acc = 0.0;
+    float cnt = 0.0;
+    for (int oy = -LP_STRIDE; oy <= LP_STRIDE; oy += LP_STRIDE)
+        for (int ox = -LP_STRIDE; ox <= LP_STRIDE; ox += LP_STRIDE) {
+            vec2 q = clamp(c + vec2(ox, oy), vec2(0.0), vec2(pc.disp - 1));
+            ivec2 rq = clamp(ivec2(q * vec2(pc.render) / vec2(pc.disp)), ivec2(0), pc.render - 1);
+            if (stencil_at(rq) == ROAD) {
+                acc += mean_rgb(textureLod(uPrevReal, q / vec2(pc.disp), 0.0).rgb);
+                cnt += 1.0;
+            }
+        }
+    return cnt > 0.0 ? acc / cnt : mean_rgb(textureLod(uPrevReal, c / vec2(pc.disp), 0.0).rgb);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.disp.x || p.y >= pc.disp.y) return;
+    ivec2 rc = clamp((p * pc.render) / pc.disp, ivec2(0), pc.render - 1);
+    uint st = stencil_at(rc);
+    // Write the current vehicle mask once per render texel (first display pixel mapped to it).
+    ivec2 p0 = (rc * pc.disp + pc.render - 1) / pc.render;
+    if (p == p0) imageStore(uMaskOut, rc, uvec4(st == VEHICLE ? 1u : 0u, 0u, 0u, 0u));
+    if (pc.has_prev == 0) return;
+
+    vec2 mv = texelFetch(uMotion, rc, 0).rg;
+    ivec2 rp = clamp(rc + pc.mv_sign * ivec2(round(mv)), ivec2(0), pc.render - 1);
+    bool cv = veh_near(rc);
+    bool pv = prev_veh_near(rp);
+    vec2 scale = vec2(pc.disp) / vec2(pc.render);
+    vec2 mid = vec2(p) + 0.5;                         // exact display-pixel centre (avoids 1.5x render-res blockiness)
+    vec2 halfm = 0.5 * mv * scale * float(pc.mv_sign);
+
+    if (st == ROAD) {
+        // Vehicle wake: the previous vehicle covers this road pixel along the motion warp.
+        // Feathered over a small cross in render space so the wake boundary has no hard rectangle seam.
+        float w_wake = 0.0;
+        if (!cv) {
+            int hits = 0;
+            const ivec2 offs[5] = ivec2[5](ivec2(0, 0), ivec2(-4, 0), ivec2(4, 0), ivec2(0, -4), ivec2(0, 4));
+            for (int i = 0; i < 5; i++) {
+                ivec2 r0 = clamp(rc + offs[i], ivec2(0), pc.render - 1);
+                bool h = false;
+                for (int k = 2; k <= 5; k++) {       // fractions 0.5, 0.75, 1.0, 1.25
+                    ivec2 q = clamp(r0 + pc.mv_sign * ivec2(round(0.25 * float(k) * mv)), ivec2(0), pc.render - 1);
+                    if (prev_veh_near(q)) { h = true; break; }
+                }
+                if (h) hits++;
+            }
+            w_wake = float(hits) / 5.0;
+        }
+        float lr = lp_real(mid);
+        float d = abs(lp_gen(p) - lr);
+        // Gate the non-wake low-pass shading branch on screen-fixed shading stability so moving
+        // shadows and hard pans do not trigger false positives.
+        float stab = abs(lr - lp_prev_real(mid));
+        float w_lp = smoothstep(FEATHER_LO, FEATHER_HI, d) * (1.0 - smoothstep(STAB_LO, STAB_HI, stab));
+        float w = max(w_wake, w_lp);
+        if (w <= 0.0) return;
+        vec2 uv_mid = mid / vec2(pc.disp);
+        vec2 uv_src = (mid - halfm) / vec2(pc.disp);
+        vec4 col = textureLod(uCurrReal, uv_mid, 0.0);
+        ivec2 r_src = clamp(rc - pc.mv_sign * ivec2(round(0.5 * mv)), ivec2(0), pc.render - 1);
+        if (uv_src.x >= 0.0 && uv_src.y >= 0.0 && uv_src.x < 1.0 && uv_src.y < 1.0 && src_road_clear(r_src)) {
+            float ls = lp_real(mid - halfm);
+            if (ls >= SRC_LP_MIN && lr >= DST_LP_MIN) {
+                col = textureLod(uCurrReal, uv_src, 0.0) * clamp(lr / ls, GAIN_LO, GAIN_HI);
+            }
+        }
+        vec4 cur = texelFetch(uStock, p, 0);
+        imageStore(uGen, p, vec4(mix(cur.rgb, col.rgb, w), cur.a));
+        return;
+    }
+
+    if (cv == pv) return; // not a vehicle/background transition: stock midpoint untouched
+    vec2 uv;
+    if (!cv && pv) {
+        // newly uncovered background behind the moving vehicle: warp the unoccluded current background back
+        uv = (mid - halfm) / vec2(pc.disp);
+    } else {
+        // newly occluded background ahead of the vehicle: warp the unoccluded previous background forward
+        uv = (mid + halfm) / vec2(pc.disp);
+    }
+    if (uv.x < 0.0 || uv.y < 0.0 || uv.x >= 1.0 || uv.y >= 1.0) return;
+    vec4 col = (!cv && pv) ? textureLod(uCurrReal, uv, 0.0) : textureLod(uPrevReal, uv, 0.0);
+    imageStore(uGen, p, col);
+}

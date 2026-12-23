@@ -22,6 +22,8 @@ pub struct Settings {
     pub fsr_frames: Option<crate::vk::dlssg::Shown>,
     /// `display.fsr_paced`: pace FSR 2x through PengVIn's presenter instead of AMD's swapchain.
     pub fsr_paced: bool,
+    /// `display.fsr_vehicle_disocclusion`: opt-in repair of vehicle disocclusion pixels in the paced FSR 2x generated midpoint (default off).
+    pub fsr_vehicle_disocclusion: bool,
     pub frame_generation_guard: bool,
     pub hdr: Hdr,
     pub present_limit: Option<NonZeroU64>,
@@ -323,6 +325,7 @@ impl Settings {
             refresh_slots: false,
             fsr_frames: None,
             fsr_paced: false,
+            fsr_vehicle_disocclusion: false,
             frame_generation_guard: false,
             hdr: Hdr::default(),
             present_limit: None,

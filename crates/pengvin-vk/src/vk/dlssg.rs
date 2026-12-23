@@ -17,6 +17,7 @@
 
 pub mod apex;
 pub mod capture;
+pub mod vehdis;
 mod cut;
 pub mod replay;
 pub mod xefg;
@@ -780,6 +781,9 @@ pub struct OwnImage {
     layers: u32,
     /// Still in its first (undefined) layout: the next record moves it to GENERAL, where it stays.
     fresh: AtomicBool,
+    // An optional sibling STENCIL-aspect view of this exact depth allocation. None inside the
+    // cell means creation was attempted and unsupported; never look a view up by a raw image ID.
+    vehdis_stencil: OnceLock<Option<VkImageView>>,
 }
 
 // SAFETY: Vulkan handles, destroyed once by `Drop`; the context is shared.
@@ -816,7 +820,7 @@ impl OwnImage {
         if r != VK_SUCCESS {
             return Err(format!("{what}: vkCreateImage {r}"));
         }
-        let mut this = Self { ctx, image, memory: VK_NULL_HANDLE, view: VK_NULL_HANDLE, format, size, aspect, layers, fresh: AtomicBool::new(true) };
+        let mut this = Self { ctx, image, memory: VK_NULL_HANDLE, view: VK_NULL_HANDLE, format, size, aspect, layers, fresh: AtomicBool::new(true), vehdis_stencil: OnceLock::new() };
         let mut req = VkMemoryRequirements::default();
         // SAFETY: the image just made.
         unsafe { (ctx.dev.get_image_memory_requirements)(ctx.device, image, &mut req) };
@@ -879,6 +883,9 @@ impl Drop for OwnImage {
         let (ctx, device) = (self.ctx, self.ctx.device);
         // SAFETY: handles of ours that nothing records any more (see where each is dropped).
         unsafe {
+            if let Some(Some(view)) = self.vehdis_stencil.get() {
+                (ctx.dev.destroy_image_view)(device, *view, std::ptr::null());
+            }
             if self.view != VK_NULL_HANDLE {
                 (ctx.dev.destroy_image_view)(device, self.view, std::ptr::null());
             }
@@ -1231,6 +1238,11 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &cr
     let depth_size = [depth.description[2], depth.description[3]];
     let (depth_description, motion_description) = (depth.description, motion.description);
     let motion_size = [motion.description[2], motion.description[3]];
+    // The extra copy is exclusive to opt-in paced FSR 2x. Reuse a slot only for the same
+    // kind of recording, including after a live provider switch; no stale stencil may be read.
+    let want_stencil = crate::settings::settings().fsr_vehicle_disocclusion
+        && mode() == Some(Mode::Fsr) && requested_frames() == 1
+        && vehdis::source_ok(depth_format, motion_format, depth_size, motion_size, values.render);
     let title_frame = crate::frame::current();
     free_retired(title_frame);
     let turn = crate::console_side::turn(cmd);
@@ -1245,12 +1257,16 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &cr
     let made = ring.prepare(
         title_frame,
         values,
-        |i| i.depth.fits(depth_size, depth_format) && i.motion.fits(motion_size, motion_format),
+        |i| i.depth.fits(depth_size, depth_format) && i.motion.fits(motion_size, motion_format)
+            && i.depth.vehdis_stencil.get().is_some() == want_stencil,
         || {
             let usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
             let depth = OwnImage::new(ctx, depth_size, depth_format, usage, depth_aspect, "depth copy")?;
             let motion = OwnImage::new(ctx, motion_size, motion_format, usage, VK_IMAGE_ASPECT_COLOR_BIT, "motion vector copy")?;
             tracing::debug!(?depth_size, depth_format, ?motion_size, motion_format, "Frame generation: copies of the upscaler's depth and motion vectors are made");
+            if want_stencil {
+                depth.vehdis_stencil.get_or_init(|| vehdis::stencil_view(&depth));
+            }
             Ok(Inputs { depth, motion, descriptions: [depth_description, motion_description] })
         },
         retire,
@@ -1272,11 +1288,17 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &cr
     RECORDING.store(true, Ordering::Release);
     drop(ring);
     crate::console_side::hold(cmd, Arc::clone(&inputs));
-    let layouts = [&inputs.depth, &inputs.motion].map(|image| {
-        image_barrier(image.image, image.range(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL)
-    });
+    let copied_depth_aspects = vehdis::copy_aspects(depth_aspect, inputs.depth.vehdis_stencil.get().copied().flatten().is_some());
+    // The main depth sampling view stays depth-only; both subresources we actually copy must
+    // have the declared layout. Adding STENCIL only to VkImageCopy2 leaves it UNDEFINED.
+    let mut depth_range = inputs.depth.range();
+    depth_range.aspectMask = copied_depth_aspects;
+    let layouts = [
+        image_barrier(inputs.depth.image, depth_range, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL),
+        image_barrier(inputs.motion.image, inputs.motion.range(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL),
+    ];
     barrier(ctx, cmd, &layouts);
-    copy(ctx, cmd, depth.image, inputs.depth.image, depth_aspect, depth_size);
+    copy(ctx, cmd, depth.image, inputs.depth.image, copied_depth_aspects, depth_size);
     copy(ctx, cmd, motion.image, inputs.motion.image, VK_IMAGE_ASPECT_COLOR_BIT, motion_size);
     barrier(ctx, cmd, &[]);
     once!(info, title_frame, ?values, "Frame generation: the first title frame prepared");
@@ -2221,6 +2243,7 @@ pub(crate) struct Generator {
     /// The title's frame interval, smoothed (seconds).
     interval: f64,
     capture: Option<capture::Recorder>,
+    vehdis: Option<vehdis::VehDis>,
 }
 
 // SAFETY: used by the presenter alone.
@@ -2313,6 +2336,7 @@ impl Generator {
             last_present: None,
             interval: 1.0 / 60.0,
             capture: capture::Recorder::from_settings(ctx, slots),
+            vehdis: if mode == Mode::Fsr && requested == 1 && crate::settings::settings().fsr_vehicle_disocclusion { vehdis::VehDis::new(ctx) } else { None },
         })
     }
 
@@ -2520,6 +2544,13 @@ impl Generator {
                     0
                 }
             };
+            if let Some(vd) = &mut self.vehdis {
+                if made == 1 && generated.len() == 1 {
+                    vd.run(cmd, out, &*back, &g.inputs, g.values.render, g.reset, vehdis::MV_SIGN);
+                } else {
+                    vd.invalidate();
+                }
+            }
             for (k, &image) in generated.iter().enumerate() {
                 emit_from(k, image, sources.get(k).filter(|_| k < made).copied().unwrap_or(&*back));
             }
