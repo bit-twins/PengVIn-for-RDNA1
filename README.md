@@ -19,7 +19,7 @@
 
 ## Benchmarks
 
-Measured on an **AMD Radeon Pro V540** *(single Navi 12 die — identical silicon to V520 / BC-160)* on Linux (`performance` CPU governor, **1280×720 → 1920×1080 Quality 67%**, `mesh_stream` and `pager_vram` card placement enabled):
+Measured on an **AMD Radeon Pro V540** *(single Navi 12 die — identical silicon to V520 / BC-160)* on Linux (`performance` CPU governor, **1280×720 → 1920×1080 Quality 67%**, `mesh_stream` and `pager_vram` card placement enabled; 5/5 spin captures and 7/7 full-tour runs):
 
 | Profile | Settings | Performance | Stability |
 | :--- | :--- | :---: | :---: |
@@ -28,6 +28,16 @@ Measured on an **AMD Radeon Pro V540** *(single Navi 12 die — identical silico
 | **Navi 12 — Tuned (`1900 MHz`)** | 1080p FSR 3.1.6 Quality + 2× FG | **61.7 FPS** *(55.7 FPS full tour; ~31 FPS base)* | Zero faults *(8 GB VRAM required)* |
 
 *Tested on Ubuntu 24.04.4 LTS, Linux `7.0.0`, Mesa `26.3.1` + `patches/mesa.patch` (patched RADV), with `mclk 1200`. Native footprint: ~9.3 GiB system RAM (~2.3 GiB process + ~7.0 GiB GTT) and ~6.9 GiB VRAM (~7.8 GiB peak VRAM with 2× FG).*
+
+**Built-in 150 s benchmark — v0.3.0-rdna1.3 (`dbfeb980` / `37247c3f`), Built-in TAAU (`display.upscaler=title`), Frame Generation off, die58 locked (`1900 MHz / 1125 mV`, `mclk 1200`, `130 W`):**
+
+| Resolution / quality | Internal → output | Mean FPS | 1% low | p95 / p99 | GPU busy | Peak VRAM |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **1080p Quality 67%** *(default)* | 1280×720 → 1920×1080 | **24.60** | 17.76 | 50.35 / 54.55 ms | 38.31 ms | 6,293 MiB |
+| **1440p Performance 50%** | 1280×720 → 2560×1440 | **24.64** *(+0.18%, noise)* | 17.52 | 50.28 / 54.92 ms | 38.14 ms | 5,973 MiB |
+| **1440p Quality 67%** | 1706×960 → 2560×1440 | **19.13** *(−22.22%)* | 14.36 | 63.21 / 66.84 ms | 49.67 ms | 6,304 MiB |
+
+*Same-session comparison; a separate locked 1080p baseline run measured 24.79 FPS mean (24.7975/24.7886, 1% low 17.82, peak 6,312 MiB). All runs: 0 faults, 0 errors, 0 lost frames, 0 frames >100 ms, junction ≤65 °C. 1440p Performance 50% reuses the same 1280×720 render at 1440p output, so its +0.18% is noise. 1440p Quality 67% renders 1706×960 (1.78× pixels) and costs 22.2% FPS; its measured run was clean, but its benchmark warm-up needed 11 attempts near ~19 FPS. Keep 1080p Quality as default; 1440p Performance 50% is the safe optional 1440p mode; 1440p Quality 67% is heavy/optional.*
 
 ---
 
@@ -143,7 +153,9 @@ Community-submitted results (not independently verified; missing fields are mark
 
 | User | GPU / VRAM / Clocks | CPU / RAM | Distro / Kernel / ReBAR | Settings | Avg FPS / 1% Low | Stability / Notes |
 | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
-| [podval88](https://github.com/podval88) ([#1](https://github.com/bit-twins/PengVIn-for-RDNA1/issues/1)) | RX 5700 / 8 GB / 1700 | Xeon 2667v4 / 32 GB | CachyOS / missing / missing | 1080p, Quality 67%, 2× FG | 21–30 FPS / missing | Good; follow-up: 30–60 FPS with FSR 3 50%, FG off |
+| [podval88](https://github.com/podval88) ([#1](https://github.com/bit-twins/PengVIn-for-RDNA1/issues/1)) | RX 5700 / 8 GB / 1700 | Xeon 2667v4 / 32 GB | CachyOS / missing / ReBAR on | 1080p, Quality 67%, 2× FG | 21–30 FPS / missing | Good; FG off: 18 FPS (`title`), 21 FPS (49% scale); FSR 3 50% FG off reported 30–60 FPS |
+| [Lu-var](https://github.com/Lu-var) ([#6](https://github.com/bit-twins/PengVIn-for-RDNA1/issues/6)) | MSI RX 5700 Mech GP OC / 8 GB / stock | Ryzen 7 3700X / 24 GB DDR4 3200 | CachyOS / 7.3.8-1-cachyos / enabled | Series S, 2560×1440 output (1280×720 render), FSR 3 Performance, FG off | 25.57 / 17.64 FPS | Built-in benchmark; no issues |
+| [jacknico1106-byte](https://github.com/jacknico1106-byte) ([#5](https://github.com/bit-twins/PengVIn-for-RDNA1/issues/5)) | RX 5700 XT / 8 GB / missing | missing | CachyOS / missing / enabled | Series S, FSR 3 Quality, Apex NR 3×; TAAU FG-off trial | 18–20 FPS / missing | Still ~18–20 FPS after baseline trial; playable with occasional stutters |
 
 Running **PengVIn-RDNA1** on an **RX 5700 / 5700 XT**, **RX 5600 XT**, **RX 5500 XT**, **BC-160**, **V520**, or **V540**? [Share your FPS report](../../issues/new?template=fps-report.md) to get added to the benchmark table:
 
