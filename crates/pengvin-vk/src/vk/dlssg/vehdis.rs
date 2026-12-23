@@ -2,7 +2,7 @@
 //!
 //! Enabled only by `display.fsr_vehicle_disocclusion = true` (default false). Source-only and
 //! fail-open: any failed precondition leaves the stock FSR generated midpoint untouched.
-//! Reads the title's stencil aspect (exact value 66 = vehicles), a previous-frame vehicle mask
+//! Reads the title's stencil aspect (exact value 66 = vehicles), previous-frame stencil classes
 //! and previous real-frame snapshot (pinned ping-pong history), and the signed motion vectors.
 //! Rewrites vehicle/background transition pixels of the generated midpoint, and on road pixels
 //! (stencil 4) repairs the vehicle wake (motion-warped previous vehicle footprint) and the
@@ -619,7 +619,7 @@ mod tests {
         assert!(src.contains("const float STAB_HI = 7.0;"));
         assert!(src.contains("const float SRC_LP_MIN = 14.0;"));
         assert!(src.contains("const float DST_LP_MIN = 8.0;"));
-        assert!(src.contains("lp_prev_real(mid)"));
+        assert!(src.contains("lp_prev_real(mid, previous)"));
         assert!(src.contains("src_road_clear(r_src)"));
         assert!(src.contains("if (stencil_at(rq) == ROAD)"));
     }

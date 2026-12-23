@@ -17,13 +17,13 @@
 //     is bright enough, else the current real frame at the same display position.
 layout(local_size_x = 16, local_size_y = 16) in;
 
-layout(set = 0, binding = 0) uniform usampler2D uStencil;   // current stencil (S8_UINT view of the D32S8 depth, render extent)
-layout(set = 0, binding = 1) uniform usampler2D uPrevMask;  // previous frame vehicle mask (R8_UINT, render extent)
+layout(set = 0, binding = 0) uniform usampler2D uStencil;   // current stencil (stencil aspect of a same-format D32S8 view, render extent)
+layout(set = 0, binding = 1) uniform usampler2D uPrevMask;  // previous full stencil classes (R8_UINT, render extent)
 layout(set = 0, binding = 2) uniform sampler2D uCurrReal;   // current real frame (display extent)
 layout(set = 0, binding = 3) uniform sampler2D uPrevReal;   // previous real frame (display extent)
 layout(set = 0, binding = 4) uniform sampler2D uMotion;     // motion vectors (RG16F, render extent)
 layout(set = 0, binding = 5, rgba8) uniform writeonly image2D uGen; // repair output; no invocation may read it
-layout(set = 0, binding = 6, r8ui) uniform uimage2D uMaskOut; // current vehicle mask output (render extent)
+layout(set = 0, binding = 6, r8ui) uniform uimage2D uMaskOut; // current full stencil classes (R8_UINT, render extent)
 
 // Distinct from uGen: neighbouring invocations may already have repaired their output.
 layout(set = 0, binding = 7) uniform sampler2D uStock; // unmodified SDK midpoint, display extent
@@ -72,10 +72,14 @@ bool src_road_clear(ivec2 r) {
     return true;
 }
 
+uint prev_stencil_at(ivec2 r) {
+    return texelFetch(uPrevMask, clamp(r, ivec2(0), pc.render - 1), 0).x;
+}
+
 bool prev_veh_near(ivec2 r) {
     for (int dy = -1; dy <= 1; dy++)
         for (int dx = -1; dx <= 1; dx++)
-            if (texelFetch(uPrevMask, clamp(r + ivec2(dx, dy), ivec2(0), pc.render - 1), 0).x != 0u) return true;
+            if (prev_stencil_at(r + ivec2(dx, dy)) == VEHICLE) return true;
     return false;
 }
 
@@ -118,8 +122,11 @@ float lp_real(vec2 c) {
     return cnt > 0.0 ? acc / cnt : mean_rgb(textureLod(uCurrReal, c / vec2(pc.disp), 0.0).rgb);
 }
 
-// 3x3 low-pass of the previous real frame around display position c.
-float lp_prev_real(vec2 c) {
+// Match exactly the current-road support used by lp_real(mid). If even one of its previous
+// endpoint samples is not road, refuse this LP correction rather than confuse surfaces or
+// compare means over two different masks. Wake and non-road silhouette rules remain separate.
+bool lp_prev_real(vec2 c, out float previous) {
+    previous = 0.0;
     float acc = 0.0;
     float cnt = 0.0;
     for (int oy = -LP_STRIDE; oy <= LP_STRIDE; oy += LP_STRIDE)
@@ -127,11 +134,14 @@ float lp_prev_real(vec2 c) {
             vec2 q = clamp(c + vec2(ox, oy), vec2(0.0), vec2(pc.disp - 1));
             ivec2 rq = clamp(ivec2(q * vec2(pc.render) / vec2(pc.disp)), ivec2(0), pc.render - 1);
             if (stencil_at(rq) == ROAD) {
+                if (prev_stencil_at(rq) != ROAD) return false;
                 acc += mean_rgb(textureLod(uPrevReal, q / vec2(pc.disp), 0.0).rgb);
                 cnt += 1.0;
             }
         }
-    return cnt > 0.0 ? acc / cnt : mean_rgb(textureLod(uPrevReal, c / vec2(pc.disp), 0.0).rgb);
+    if (cnt == 0.0) return false;
+    previous = acc / cnt;
+    return true;
 }
 
 void main() {
@@ -139,9 +149,9 @@ void main() {
     if (p.x >= pc.disp.x || p.y >= pc.disp.y) return;
     ivec2 rc = clamp((p * pc.render) / pc.disp, ivec2(0), pc.render - 1);
     uint st = stencil_at(rc);
-    // Write the current vehicle mask once per render texel (first display pixel mapped to it).
+    // Write the full current stencil class once per render texel (first display pixel mapped to it).
     ivec2 p0 = (rc * pc.disp + pc.render - 1) / pc.render;
-    if (p == p0) imageStore(uMaskOut, rc, uvec4(st == VEHICLE ? 1u : 0u, 0u, 0u, 0u));
+    if (p == p0) imageStore(uMaskOut, rc, uvec4(st, 0u, 0u, 0u));
     if (pc.has_prev == 0) return;
 
     vec2 mv = texelFetch(uMotion, rc, 0).rg;
@@ -174,7 +184,8 @@ void main() {
         float d = abs(lp_gen(p) - lr);
         // Gate the non-wake low-pass shading branch on screen-fixed shading stability so moving
         // shadows and hard pans do not trigger false positives.
-        float stab = abs(lr - lp_prev_real(mid));
+        float previous;
+        float stab = lp_prev_real(mid, previous) ? abs(lr - previous) : STAB_HI;
         float w_lp = smoothstep(FEATHER_LO, FEATHER_HI, d) * (1.0 - smoothstep(STAB_LO, STAB_HI, stab));
         float w = max(w_wake, w_lp);
         if (w <= 0.0) return;
