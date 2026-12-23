@@ -613,6 +613,23 @@ pub(crate) extern "win64" fn XMemIsToolsMemAvailable() -> BOOL {
 // Physical pages are 64 KiB slices of a pagefile-backed section per allocation; a mapping is a view of consecutive slices in place of a host placeholder.
 
 const PAGE: usize = 64 << 10;
+const PR95_SPLIT_PAGE: usize = 2352;
+const PR95_TOTAL_PAGES: usize = 2960;
+
+fn pr95_split_enabled() -> bool {
+    std::env::var("PENGVIN_RDNA1_PR95_SPLIT").is_ok_and(|value| value == "1")
+}
+
+fn physical_pool_sizes(n: usize) -> Vec<usize> {
+    let split = pr95_split_enabled() && n == PR95_TOTAL_PAGES;
+    let stock = n.min(pengvin_loader::ultrawide::STOCK_POOL_PAGES);
+    const STEP: usize = 16 * MIB / PAGE;
+    if split {
+        vec![PR95_SPLIT_PAGE, PR95_TOTAL_PAGES - PR95_SPLIT_PAGE]
+    } else {
+        std::iter::once(stock).chain((stock..n).step_by(STEP).map(|i| (n - i).min(STEP))).collect()
+    }
+}
 
 const UNIFIED_HANDLE: usize = pengvin_gpu::um::SECTIONS;
 
@@ -780,10 +797,9 @@ pub(crate) extern "win64" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    let stock = n.min(pengvin_loader::ultrawide::STOCK_POOL_PAGES);
-    const STEP: usize = 16 * MIB / PAGE;
-    let sizes = std::iter::once(stock).chain((stock..n).step_by(STEP).map(|i| (n - i).min(STEP)));
-    let Some(sections) = sizes.map(Section::allocate).collect::<Option<Vec<_>>>() else {
+    let split = pr95_split_enabled() && n == PR95_TOTAL_PAGES;
+    let sizes = physical_pool_sizes(n);
+    let Some(sections) = sizes.into_iter().map(Section::allocate).collect::<Option<Vec<_>>>() else {
         pengvin_gpu::um::refuse();
         tracing::warn!(
             mb = size >> 20,
@@ -799,6 +815,20 @@ pub(crate) extern "win64" fn XMemAllocatePhysicalPages(
         sections = sections.len(),
         "XMemAllocatePhysicalPages"
     );
+    if n == PR95_TOTAL_PAGES && !sections.is_empty() {
+        let suffix = sections.get(1).map(|section| (section.um, section.pages));
+        let pool = sections[0].um;
+        let pages = sections[0].pages;
+        tracing::info!(
+            pool,
+            pages,
+            suffix_pool = suffix.map(|s| s.0),
+            suffix_pages = suffix.map(|s| s.1),
+            split_page = PR95_SPLIT_PAGE,
+            split,
+            "pr95 physical pool placement"
+        );
+    }
     let mut table = page_table_mut();
     let first = table.next_page;
     for section in sections {

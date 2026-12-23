@@ -263,6 +263,9 @@ pengvin_core::section! {
         #[title = "Paced FSR 2×"]
         #[help = "Smoother frame timing at 2×."]
         pub fsr_paced: bool = false,
+        #[title = "Vehicle disocclusion repair"]
+        #[help = "Paced FSR 2× only: rebuilds generated pixels where the vehicle uncovered or covered the road (opt-in)."]
+        pub fsr_vehicle_disocclusion: bool = false,
         #[title = "Generated frame lean"]
         #[help = "FSR 3x and up: higher shows less ghosting but looks a little less smooth."]
         pub mfg_lean: MfgLean = MfgLean(2),
@@ -2057,6 +2060,7 @@ fn gpu_settings(s: &Settings, decided: &Decided) -> pengvin_gpu::settings::Setti
             && (s.display.frame_generation_frames.get() >= 3 || s.display.fsr_paced))
             .then_some(s.display.frame_generation_frames),
         fsr_paced: s.display.fsr_paced,
+        fsr_vehicle_disocclusion: s.display.fsr_vehicle_disocclusion,
         frame_generation_guard: s.display.frame_generation_guard,
         hdr: pengvin_gpu::settings::Hdr {
             on: s.display.hdr,
