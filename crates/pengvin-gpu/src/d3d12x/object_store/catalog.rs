@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS binaries(
     used INTEGER, PRIMARY KEY(root,key)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS identical ON binaries(digest);
+CREATE INDEX IF NOT EXISTS binaries_by_key ON binaries(key);
 CREATE TABLE IF NOT EXISTS rejected(
     target TEXT, digest BLOB, PRIMARY KEY(target,digest)
 ) WITHOUT ROWID;
@@ -620,36 +621,8 @@ pub(super) fn priorities(base: &Path) -> HashMap<Key, (u64, u64, u64)> {
     read().unwrap_or_default()
 }
 
-pub(super) fn discard_missing(base: &Path, removed: &std::collections::HashSet<Key>) {
-    let discard = || -> rusqlite::Result<()> {
-        let mut db = connect(base)?;
-        let tx = db.transaction()?;
-        for key in removed {
-            let roots: Vec<String> = tx
-                .prepare_cached("SELECT root FROM binaries WHERE key=?")?
-                .query_map([key], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            for root in roots {
-                if valid_root(&root) && !ObjectStore::entry_path_in(&base.join(&root), key).exists() {
-                    tx.prepare_cached("DELETE FROM binaries WHERE root=? AND key=?")?
-                        .execute(params![root, key])?;
-                }
-            }
-            let hex = hex_32(key);
-            if !base
-                .join("translations-v1")
-                .join(&hex[..2])
-                .join(format!("{hex}.zst"))
-                .exists()
-            {
-                tx.prepare_cached("DELETE FROM translations WHERE digest=?")?
-                    .execute([key])?;
-            }
-        }
-        tx.commit()
-    };
-    let _ = discard();
-}
+mod prune;
+pub(super) use prune::discard_missing;
 
 #[derive(Clone, Copy, Default)]
 pub(in crate::d3d12x) struct History {
