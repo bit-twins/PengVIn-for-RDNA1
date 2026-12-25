@@ -18,8 +18,16 @@ static RENDER_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 
 /// The render size over the output size the upscaler renders at, once one is patched in.
 pub fn render_scale() -> Option<f32> {
-    let bits = RENDER_SCALE.load(std::sync::atomic::Ordering::Relaxed);
+    let bits = RENDER_SCALE.load(std::sync::atomic::Ordering::Acquire);
     (bits != 0).then(|| f32::from_bits(bits))
+}
+
+/// Records the active render-to-output scale so newly created world samplers compute the matching mip bias.
+pub fn set_render_scale(scale: Option<f32>) {
+    let bits = scale
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map_or(0, f32::to_bits);
+    RENDER_SCALE.store(bits, std::sync::atomic::Ordering::Release);
 }
 
 /// The wide output listed in place of the title's 4K mode, once it is.
@@ -664,7 +672,7 @@ pub unsafe fn apply_upscaler(base: usize, size: usize, preset: Fsr4Preset, upsca
             return false;
         }
     }
-    RENDER_SCALE.store(preset.scale().to_bits(), std::sync::atomic::Ordering::Relaxed);
+    set_render_scale(Some(preset.scale()));
     println!("upscaler: {upscaler:?}, {} ({:.3} of the output)", preset.name(), preset.scale());
     true
 }
@@ -714,7 +722,7 @@ pub fn apply_live_upscaler(base: usize, fsr: Option<Fsr4Preset>) -> bool {
             }
         }
     }
-    RENDER_SCALE.store(fsr.map_or(0, |p| p.scale().to_bits()), std::sync::atomic::Ordering::Relaxed);
+    set_render_scale(fsr.map(Fsr4Preset::scale));
     tracing::info!(fsr = fsr.map(Fsr4Preset::name), "upscaler: live switch written");
     true
 }
@@ -999,6 +1007,22 @@ mod tests {
             assert!(pool >= 0x520_0000, "{w}x{h}: {pool:#x}");
             assert_eq!(pool % 0x10000, 0, "{w}x{h}: {pool:#x}");
         }
+    }
+
+    #[test]
+    fn set_render_scale_updates_and_clears_and_ignores_invalid_values() {
+        let prev = render_scale();
+        set_render_scale(Some(0.5));
+        assert_eq!(render_scale(), Some(0.5));
+        set_render_scale(Some(1.0));
+        assert_eq!(render_scale(), Some(1.0));
+        set_render_scale(Some(f32::NAN));
+        assert_eq!(render_scale(), None);
+        set_render_scale(Some(0.0));
+        assert_eq!(render_scale(), None);
+        set_render_scale(Some(-0.5));
+        assert_eq!(render_scale(), None);
+        set_render_scale(prev);
     }
 
     #[test]

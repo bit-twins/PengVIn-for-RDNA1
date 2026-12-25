@@ -225,6 +225,7 @@ fn request_resize(quality: Fsr4Preset) -> bool {
         return false;
     }
     let request: extern "win64" fn(usize) = unsafe { std::mem::transmute(refresh) };
+    pengvin_loader::resolution::set_render_scale(Some(scale));
     LIVE_SCALE.store(scale.to_bits(), Ordering::Release);
     request(renderer);
     true
