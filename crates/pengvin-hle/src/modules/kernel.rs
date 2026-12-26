@@ -399,6 +399,7 @@ fn side_of(mask: usize) -> Side {
 struct Sides {
     sim: Option<&'static pengvin_linux::cpu::CpuSet>,
     render: Option<&'static pengvin_linux::cpu::CpuSet>,
+    group_workers: bool,
 }
 
 impl Sides {
@@ -408,12 +409,21 @@ impl Sides {
             Side::Render => self.render,
         }
     }
+
+    fn workers(&self, mask: usize) -> bool {
+        mask == FIRST_COMPLEX && (self.group_workers || self.sim != self.render)
+    }
+
+    fn accepts_affinity(&self, mask: usize, group: u16) -> bool {
+        !self.group_workers || (mask != 0 && group == 0)
+    }
 }
 
 fn sides_from(plan: &'static pengvin_gpu::topology::Plan) -> Sides {
     Sides {
         sim: plan.sim.as_ref(),
         render: plan.render.as_ref(),
+        group_workers: plan.affinity == pengvin_gpu::topology::Affinity::Balanced && plan.sim_groups.is_some(),
     }
 }
 
@@ -426,6 +436,17 @@ fn sides() -> Sides {
     })
 }
 
+const SIM_WORKERS: usize = FIRST_COMPLEX.count_ones() as usize;
+
+fn grouped_worker_cores(
+    groups: [pengvin_linux::cpu::CpuSet; 2],
+    balanced: bool,
+) -> [pengvin_linux::cpu::CpuSet; SIM_WORKERS] {
+    // Balanced spreads even a partial set of workers over both domains. The
+    // existing Split policy's special case keeps its original grouping.
+    std::array::from_fn(|i| groups[if balanced { i % 2 } else { i / (SIM_WORKERS / 2) }])
+}
+
 fn pin_worker_core(
     tid: i32,
     sim: &pengvin_linux::cpu::CpuSet,
@@ -433,14 +454,15 @@ fn pin_worker_core(
     use pengvin_linux::{cpu, thread};
     use std::sync::OnceLock;
 
-    const WORKERS: usize = FIRST_COMPLEX.count_ones() as usize;
+    const WORKERS: usize = SIM_WORKERS;
     static CORES: OnceLock<Option<[cpu::CpuSet; WORKERS]>> = OnceLock::new();
     static OWNERS: pengvin_probe::Mutex<[u32; WORKERS]> = pengvin_probe::Mutex::new([0; WORKERS]);
 
     let cores = CORES
         .get_or_init(|| {
-            if let Some(groups) = pengvin_gpu::topology::plan().sim_groups {
-                return Some(std::array::from_fn(|i| groups[i / (WORKERS / 2)]));
+            let plan = pengvin_gpu::topology::plan();
+            if let Some(groups) = plan.sim_groups {
+                return Some(grouped_worker_cores(groups, plan.affinity == pengvin_gpu::topology::Affinity::Balanced));
             }
             let mut cores = Vec::new();
             let mut covered = cpu::CpuSet::new();
@@ -576,6 +598,10 @@ fn set_thread_group_affinity(
     }
     // SAFETY: the title passes a GROUP_AFFINITY.
     let asked = unsafe { affinity.read_unaligned() };
+    if !sides.accepts_affinity(asked.mask, asked.group) {
+        host::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     let Some(had) = move_to_side(sides, "SetThreadGroupAffinity", thread, asked.mask) else {
         return 0;
     };
@@ -593,7 +619,7 @@ fn move_to_side(sides: Sides, call: &str, thread: *mut c_void, mask: usize) -> O
     }
     let side = side_of(mask);
     let cpus = sides.cpus(side);
-    let workers = mask == FIRST_COMPLEX && cpus != sides.cpus(Side::Render);
+    let workers = sides.workers(mask);
     let applied = match cpus {
         Some(cpus) => Some(host::set_thread_cpus(thread, cpus, workers)?),
         None => None,
@@ -607,6 +633,10 @@ pub extern "win64" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) ->
 }
 
 fn set_thread_affinity_mask(sides: Sides, thread: *mut c_void, mask: usize) -> usize {
+    if !sides.accepts_affinity(mask, 0) {
+        host::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     move_to_side(sides, "SetThreadAffinityMask", thread, mask).map_or(0, |had| had.mask)
 }
 
@@ -871,6 +901,7 @@ mod tests {
     const LEFT: Sides = Sides {
         sim: None,
         render: None,
+        group_workers: false,
     };
 
     fn cpus(mask: usize) -> pengvin_linux::cpu::CpuSet {
@@ -882,6 +913,7 @@ mod tests {
         Sides {
             sim: Some(cpus),
             render: Some(cpus),
+            group_workers: false,
         }
     }
 
@@ -903,6 +935,8 @@ mod tests {
             (Affinity::Split, ccd, pinned(0x00ff_00ff)),
             (Affinity::All, ccd, LEFT),
             (Affinity::All, one, LEFT),
+            (Affinity::Balanced, one, LEFT),
+            (Affinity::Balanced, ccd, LEFT),
         ];
         for (affinity, placement, expected) in cases {
             assert_eq!(
@@ -965,6 +999,64 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn balanced_group_workers_require_exact_simulation_mask() {
+        let all = pinned(0xffff);
+        assert!(!all.workers(FIRST_COMPLEX));
+        let grouped = Sides { group_workers: true, ..all };
+        assert!(grouped.workers(FIRST_COMPLEX));
+        assert!(!grouped.accepts_affinity(0, 0));
+        assert!(!grouped.accepts_affinity(FIRST_COMPLEX, 1));
+        assert!(grouped.accepts_affinity(FIRST_COMPLEX, 0));
+        assert!(all.accepts_affinity(0, 1));
+        for mask in [SECOND_COMPLEX, FIRST_COMPLEX | SECOND_COMPLEX, 0x1, 0, 0x100] {
+            assert!(!grouped.workers(mask));
+        }
+        assert_eq!(grouped.cpus(Side::Render), grouped.cpus(Side::Sim));
+        let groups = [cpus(0x0f0f), cpus(0xf0f0)];
+        let plan = pengvin_gpu::topology::Plan {
+            affinity: pengvin_gpu::topology::Affinity::Balanced,
+            why: pengvin_linux::cpu::Why::Domains { sim: 0, render: 1 },
+            sim: Some(cpus(0xffff)),
+            render: Some(cpus(0xffff)),
+            sim_groups: Some(groups),
+            feed: None,
+            workers: None,
+        };
+        assert_eq!(sides_from(Box::leak(Box::new(plan))), grouped);
+        assert_eq!(
+            grouped_worker_cores(groups, true),
+            [groups[0], groups[1], groups[0], groups[1], groups[0], groups[1], groups[0], groups[1]]
+        );
+        assert_eq!(
+            grouped_worker_cores(groups, false),
+            [groups[0], groups[0], groups[0], groups[0], groups[1], groups[1], groups[1], groups[1]]
+        );
+    }
+
+    #[test]
+    fn balanced_invalid_requests_leave_affinity_and_previous_untouched() {
+        let grouped = Sides { group_workers: true, ..pinned(0xffff) };
+        let current = pengvin_win32::thread::GetCurrentThread();
+        let mut before = GroupAffinity::default();
+        assert_ne!(host::get_thread_group_affinity(current, &mut before), 0);
+        let mut previous = GroupAffinity { mask: 0xdead, group: 3, reserved: [4; 3] };
+        let saved = previous;
+        for asked in [
+            GroupAffinity { mask: 0, ..Default::default() },
+            GroupAffinity { mask: FIRST_COMPLEX, group: 1, ..Default::default() },
+        ] {
+            assert_eq!(set_thread_group_affinity(grouped, current, &asked, &mut previous), 0);
+            assert_eq!(pengvin_win32::thread::last_error(), ERROR_INVALID_PARAMETER);
+            assert_eq!(previous, saved);
+        }
+        assert_eq!(set_thread_affinity_mask(grouped, current, 0), 0);
+        assert_eq!(pengvin_win32::thread::last_error(), ERROR_INVALID_PARAMETER);
+        let mut after = GroupAffinity::default();
+        assert_ne!(host::get_thread_group_affinity(current, &mut after), 0);
+        assert_eq!(after, before);
+    }
 
     #[test]
     fn pinned_affinity_moves_the_thread() {

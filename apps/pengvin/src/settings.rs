@@ -160,7 +160,7 @@ pengvin_core::section! {
         #[help = "Adds a PengVIn page to the pause menu, to change display settings while you play."]
         pub menu: bool = true,
         #[title = "CPU affinity"]
-        #[help = "Split keeps title threads on separate cores. All cores lets Linux decide."]
+        #[help = "Split keeps title threads on separate cores. All cores lets Linux decide. Balanced groups simulation workers across two complete 4-core, 8 MiB L3 domains when available, leaving other work unrestricted; otherwise it uses All cores."]
         pub affinity: Affinity = Affinity::Split,
         #[help = "First person as the fourth step of the View button's camera, and an entry of the camera menu."]
         pub first_person: bool = true,
