@@ -324,6 +324,12 @@ pub(crate) fn encode_buffer_view(
     mapping: u32,
     storage: bool,
 ) -> BufferPublication {
+    if address == 0 {
+        return BufferPublication {
+            words: [0; 8],
+            va: 0,
+        };
+    }
     warn_outside_space(
         "buffer view",
         address,
@@ -554,6 +560,33 @@ mod tests {
         let strided = encode_vertex_buffer_vsharp(va, 100, 32);
         assert_eq!(strided[2], 4);
         assert_eq!(strided[3] >> 28, 1);
+    }
+
+    #[test]
+    fn encode_buffer_view_null_base_emits_null_descriptor() {
+        let null = BufferPublication { words: [0; 8], va: 0 };
+        for storage in [false, true] {
+            for first in [0u64, 1024, 2048] {
+                assert_eq!(encode_buffer_view(0, 39, first, 64, 0, RAW_BUFFER_FLAG, DEFAULT_MAPPING, storage), null);
+                assert_eq!(encode_buffer_view(0, 0, first, 10, 32, 0, DEFAULT_MAPPING, storage), null);
+                assert_eq!(encode_buffer_view(0, 42, first, 64, 0, 0, DEFAULT_MAPPING, storage), null);
+            }
+        }
+        // True null publication matches empty descriptor slot.
+        assert_eq!(encode_structure_view(Some(&[0, STRUCTURE_VIEW, 0, 0, 0, 0, 0, 0, 0, 0])), Some(null));
+        // Nonzero-base parity for raw/structured/typed SRV & UAV.
+        let base = 0x0000_0002_0000_0000u64;
+        for storage in [false, true] {
+            let raw = encode_buffer_view(base, 39, 1024, 64, 0, RAW_BUFFER_FLAG, DEFAULT_MAPPING, storage);
+            assert_eq!(raw.va, base + 1024 * 4);
+            assert_eq!(raw.words, widen(encode_raw_buffer_vsharp(base + 4096, 256)));
+            let structured = encode_buffer_view(base, 0, 128, 10, 32, 0, DEFAULT_MAPPING, storage);
+            assert_eq!(structured.va, base + 128 * 32);
+            assert_eq!(structured.words, widen(encode_structured_buffer_vsharp(base + 4096, 10, 32)));
+            let typed = encode_buffer_view(base, 42, 2048, 64, 0, 0, DEFAULT_MAPPING, storage);
+            assert_eq!(typed.va, base + 2048 * 4);
+            assert_eq!(typed.words, widen(encode_typed_buffer_vsharp(base + 8192, 64, 4, 42, DEFAULT_MAPPING)));
+        }
     }
 
     #[test]
