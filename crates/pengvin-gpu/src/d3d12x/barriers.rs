@@ -1349,14 +1349,6 @@ pub(crate) fn record_barrier_groups(
     }
     // A call whose discards only reset keeps its precise barriers: each reset texture's goes from UNDEFINED.
     if discards.iter().all(|d| d.act == super::discard_zero::Act::Reset) {
-        let mask_queue = |stages: VkPipelineStageFlags2, access: VkAccessFlags2| match queue {
-            QueueKind::Graphics => (stages, access),
-            QueueKind::Compute => (stages & !GRAPHICS_ONLY_STAGES, access & !GRAPHICS_ONLY_ACCESS),
-            QueueKind::Transfer => (
-                stages & !(GRAPHICS_ONLY_STAGES | COMPUTE_STAGES),
-                access & !(GRAPHICS_ONLY_ACCESS | compute_access()),
-            ),
-        };
         let precise = gather(cmd, dirty, |gathered| {
             for g in groups {
                 if g.ptr.is_null() || g.count == 0 {
@@ -1390,8 +1382,8 @@ pub(crate) fn record_barrier_groups(
                     ) else {
                         return false;
                     };
-                    let (bs, mut ba) = mask_queue(raw_bs, raw_ba);
-                    let (ds, mut da) = mask_queue(raw_as, raw_aa);
+                    let (bs, mut ba) = enhanced_queue_masks(queue, raw_bs, raw_ba);
+                    let (ds, mut da) = enhanced_queue_masks(queue, raw_as, raw_aa);
                     if bs == VK_PIPELINE_STAGE_2_NONE || ds == VK_PIPELINE_STAGE_2_NONE {
                         return false;
                     }
@@ -1765,6 +1757,36 @@ fn enhanced_access(access: u32) -> Option<VkAccessFlags2> {
     Some(flags)
 }
 
+/// Compute lists may carry mixed graphics/copy scopes. When graphics-only stages are
+/// removed, a surviving transfer stage does not support retained shader access. Keep
+/// the surviving stages and add the legal compute scope, rather than emitting an
+/// invalid Vulkan dependency. An empty stage still goes to the existing full barrier.
+fn enhanced_queue_masks(
+    queue: QueueKind, stages: VkPipelineStageFlags2, access: VkAccessFlags2,
+) -> (VkPipelineStageFlags2, VkAccessFlags2) {
+    match queue {
+        QueueKind::Graphics => (stages, access),
+        QueueKind::Compute => {
+            let mut stages = stages & !GRAPHICS_ONLY_STAGES;
+            let access = access & !GRAPHICS_ONLY_ACCESS;
+            let shader_access = VK_ACCESS_2_UNIFORM_READ_BIT
+                | VK_ACCESS_2_SHADER_READ_BIT
+                | VK_ACCESS_2_SHADER_WRITE_BIT;
+            if stages != VK_PIPELINE_STAGE_2_NONE
+                && stages & (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) == 0
+                && access & shader_access != 0
+            {
+                stages |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            }
+            (stages, access)
+        }
+        QueueKind::Transfer => (
+            stages & !(GRAPHICS_ONLY_STAGES | COMPUTE_STAGES),
+            access & !(GRAPHICS_ONLY_ACCESS | compute_access()),
+        ),
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn enhanced_dependency(
     words: &[[u32; 7]],
@@ -1782,14 +1804,6 @@ pub(crate) fn enhanced_dependency(
         VK_ACCESS_2_NONE,
     );
     let mut had_no_access_before = false;
-    let mask_queue = |stages: VkPipelineStageFlags2, access: VkAccessFlags2| match queue {
-        QueueKind::Graphics => (stages, access),
-        QueueKind::Compute => (stages & !GRAPHICS_ONLY_STAGES, access & !GRAPHICS_ONLY_ACCESS),
-        QueueKind::Transfer => (
-            stages & !(GRAPHICS_ONLY_STAGES | COMPUTE_STAGES),
-            access & !(GRAPHICS_ONLY_ACCESS | compute_access()),
-        ),
-    };
     for &[ty, sync_before, sync_after, access_before, access_after, ..] in words {
         if ty > 2 || sync_before == 0 || sync_after == 0 {
             return None;
@@ -1800,9 +1814,9 @@ pub(crate) fn enhanced_dependency(
         let raw_before_access = enhanced_access(access_before)?;
         let raw_after_access = enhanced_access(access_after)?;
         let (before_stage, before_access) =
-            mask_queue(enhanced_stages(sync_before, access_before)?, raw_before_access);
+            enhanced_queue_masks(queue, enhanced_stages(sync_before, access_before)?, raw_before_access);
         let (after_stage, after_access) =
-            mask_queue(enhanced_stages(sync_after, access_after)?, raw_after_access);
+            enhanced_queue_masks(queue, enhanced_stages(sync_after, access_after)?, raw_after_access);
         if before_stage == VK_PIPELINE_STAGE_2_NONE || after_stage == VK_PIPELINE_STAGE_2_NONE {
             return None;
         }
@@ -1927,6 +1941,30 @@ mod tests {
             None,
             "a later scope left with no stage"
         );
+    }
+
+    #[test]
+    fn mixed_compute_scopes_keep_a_legal_stage_for_shader_access() {
+        let t = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        let c = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        let p = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        let read = VK_ACCESS_2_SHADER_READ_BIT;
+        // Guest global barrier: PIXEL_SHADING | COPY, SHADER_RESOURCE.
+        let row = [[0, 0x80, 0x210, 0x10, 0x80, 0, 0]];
+        assert_eq!(enhanced_dependency(&row, QueueKind::Compute), Some((c, UAV, t | c, read)));
+        assert_eq!(enhanced_dependency(&row, QueueKind::Graphics), Some((c, UAV, t | p, read)));
+        // Source-side mixed scope must retain the same legal shader stage.
+        assert_eq!(enhanced_dependency(&[[0, 0x210, 0x80, 0x10, 0x10, 0, 0]], QueueKind::Compute),
+            Some((t | c, UAV, c, UAV)));
+        // Ordinary compute and transfer scopes, and NO_ACCESS, do not gain stages.
+        assert_eq!(enhanced_dependency(&[[0, 0x80, 0x80, 0x10, 0x80, 0, 0]], QueueKind::Compute),
+            Some((c, UAV, c, read)));
+        assert_eq!(enhanced_dependency(&[[0, 0x200, 0x200, 0x400, 0x800, 0, 0]], QueueKind::Transfer),
+            Some((t, VK_ACCESS_2_TRANSFER_WRITE_BIT, t, VK_ACCESS_2_TRANSFER_READ_BIT)));
+        assert_eq!(enhanced_dependency(&[[0, 0x80, 0x210, 0x10, ACCESS_NO_ACCESS, 0, 0]], QueueKind::Compute),
+            Some((c, UAV, t, VK_ACCESS_2_NONE)));
+        // Still no stage: let the existing full barrier path handle it.
+        assert_eq!(enhanced_dependency(&[[0, 0x80, 0x10, 0x10, 0x80, 0, 0]], QueueKind::Compute), None);
     }
 
     #[test]
