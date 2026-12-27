@@ -390,6 +390,29 @@ impl DirtyStages {
             sa &= !(VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
         }
 
+        // Pruning one shader class can leave another class marked dirty even though
+        // the surviving scope has no shader stage. Do not emit unsupported accesses
+        // on a transfer/attachment stage or lose a pending shader writeback by
+        // clearing an empty source. Restore only shader stages named by the input
+        // dependency, never a different class or ALL_COMMANDS.
+        let shader_stages = PRE_RASTERIZATION
+            | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+            | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+            | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+        let strict_shader_access = VK_ACCESS_2_UNIFORM_READ_BIT
+            | VK_ACCESS_2_SHADER_WRITE_BIT
+            | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+            | VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+            | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        // Generic SHADER_READ also permits acceleration-structure build; the
+        // other shader accesses do not.
+        let needs_shader_stage = sa & strict_shader_access != 0
+            || (sa & VK_ACCESS_2_SHADER_READ_BIT != 0
+                && ss & VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR == 0);
+        if needs_shader_stage && ss & shader_stages == 0 {
+            ss |= src_stage & shader_stages;
+        }
+
         if ss == VK_PIPELINE_STAGE_2_NONE {
             sa = VK_ACCESS_2_NONE;
             if dst_access == VK_ACCESS_2_NONE && dst_stage & PFP_DST_STAGES == 0 {
@@ -2078,6 +2101,49 @@ mod tests {
                 "{why}"
             );
         }
+    }
+
+    #[test]
+    fn dirty_stages_keeps_source_shader_scope_when_other_class_is_dirty() {
+        let c = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        let t = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        let p = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        let src_access = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        let dst_access = VK_ACCESS_2_TRANSFER_READ_BIT;
+        // A compute dispatch can retire by execution dependency without making
+        // its shader writes visible. A different dirty class must not make
+        // the later shader-write dependency lose the stage that owns its writes.
+        let mut d = DirtyStages::ALL;
+        assert_eq!(d.prune_and_update(c, VK_ACCESS_2_NONE, c, VK_ACCESS_2_NONE),
+            Some((c, VK_ACCESS_2_NONE, c, VK_ACCESS_2_NONE)));
+        assert_ne!(d.0 & DirtyStages::SHADER_WRITE, 0);
+        assert_eq!(d.0 & DirtyStages::CS_EXEC, 0);
+        assert_ne!(d.0 & DirtyStages::GFX_EXEC, 0);
+        // A merged shader-write + copy-write dependency retains both accesses.
+        assert_eq!(d.prune(c | t, src_access, t, dst_access),
+            Some((c | t, src_access, t, dst_access)));
+        assert_eq!(d.prune(c, VK_ACCESS_2_SHADER_WRITE_BIT, t, dst_access),
+            Some((c, VK_ACCESS_2_SHADER_WRITE_BIT, t, dst_access)));
+        // Per-image barriers use the same pruning helper and must also be legal.
+        assert_eq!(d.prune_image(c | t, src_access, t, dst_access),
+            Some((c | t, src_access, t, dst_access)));
+
+        // Conversely a graphics-only shader scope must not turn into transfer
+        // access by accident just because compute remains dirty.
+        let mut d = DirtyStages::ALL;
+        let graphics = PRE_RASTERIZATION | p;
+        d.prune_and_update(graphics, VK_ACCESS_2_NONE, c, VK_ACCESS_2_NONE).unwrap();
+        assert_eq!(d.0 & DirtyStages::GFX_EXEC, 0);
+        assert_ne!(d.0 & DirtyStages::CS_EXEC, 0);
+        assert_eq!(d.prune(p | t, src_access, t, dst_access),
+            Some((p | t, src_access, t, dst_access)));
+
+        // A normal copy has no shader scope to restore; fully drained work
+        // remains pruned. No unrelated graphics stage is invented.
+        assert_eq!(d.prune(t, VK_ACCESS_2_TRANSFER_WRITE_BIT, t, dst_access),
+            Some((t, VK_ACCESS_2_TRANSFER_WRITE_BIT, t, dst_access)));
+        assert_eq!(DirtyStages::NONE.prune(c | t, src_access, t, dst_access),
+            Some((VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, t, dst_access)));
     }
 
     #[test]
