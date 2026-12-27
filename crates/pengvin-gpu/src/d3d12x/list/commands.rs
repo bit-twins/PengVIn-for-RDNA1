@@ -27,7 +27,7 @@ const QUERY_OCCLUSION: u32 = 0;
 const QUERY_BINARY_OCCLUSION: u32 = 1;
 const QUERY_PIPELINE_STATISTICS: u32 = 3;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Counter {
     Occlusion,
     GraphicsStatistics,
@@ -507,6 +507,40 @@ fn bytes_of<T>(value: &T) -> &[u8] {
     unsafe { std::slice::from_raw_parts((value as *const T).cast(), size_of::<T>()) }
 }
 
+/// Builds strictly contiguous `(pool, counter, first, last, word_offset)` runs across ended
+/// query segments. Merging non-contiguous slots into one `vkCmdCopyQueryPoolResults(..., WAIT)`
+/// would wait indefinitely on unexecuted gap slots belonging to another command list on the same
+/// allocator or an unended query.
+fn gather_copy_ranges(ended: &[Ended]) -> (Vec<(VkQueryPool, Counter, u32, u32, u64)>, u64) {
+    let mut slots: Vec<(VkQueryPool, u32, Counter)> = ended
+        .iter()
+        .flat_map(|e| e.segments.iter().map(move |&(pool, slot)| (pool, slot, e.counter)))
+        .collect();
+    slots.sort_unstable_by_key(|&(pool, slot, _)| (pool, slot));
+    slots.dedup_by_key(|&mut (pool, slot, _)| (pool, slot));
+
+    let mut ranges: Vec<(VkQueryPool, Counter, u32, u32, u64)> = Vec::new();
+    for (pool, slot, counter) in slots {
+        match ranges.last_mut() {
+            Some(last) if last.0 == pool && last.1 == counter && slot == last.3 + 1 => {
+                last.3 = slot;
+            }
+            _ => ranges.push((pool, counter, slot, slot, 0)),
+        }
+    }
+    let mut words = 0u64;
+    for r in &mut ranges {
+        r.4 = words;
+        words += u64::from(r.3 - r.2 + 1) * r.1.width();
+    }
+    (ranges, words)
+}
+
+fn gather_slot_offset(ranges: &[(VkQueryPool, Counter, u32, u32, u64)], slot: Slot) -> u64 {
+    let r = ranges.iter().find(|r| r.0 == slot.0 && slot.1 >= r.2 && slot.1 <= r.3).unwrap();
+    r.4 + u64::from(slot.1 - r.2) * r.1.width()
+}
+
 impl CommandList {
     fn statistics_counter(&self) -> Counter {
         if self.kind == 2 {
@@ -799,27 +833,8 @@ impl CommandList {
             return;
         };
         let ended = std::mem::take(&mut self.queries.ended);
-        let mut ranges: Vec<(VkQueryPool, Counter, u32, u32, u64)> = Vec::new();
-        for e in &ended {
-            for &(pool, slot) in &e.segments {
-                match ranges.iter_mut().find(|r| r.0 == pool) {
-                    Some(r) => {
-                        r.2 = r.2.min(slot);
-                        r.3 = r.3.max(slot);
-                    }
-                    None => ranges.push((pool, e.counter, slot, slot, 0)),
-                }
-            }
-        }
-        let mut words = 0u64;
-        for r in &mut ranges {
-            r.4 = words;
-            words += u64::from(r.3 - r.2 + 1) * r.1.width();
-        }
-        let base = |slot: Slot| -> u64 {
-            let r = ranges.iter().find(|r| r.0 == slot.0).unwrap();
-            r.4 + u64::from(slot.1 - r.2) * r.1.width()
-        };
+        let (ranges, words) = gather_copy_ranges(&ended);
+        let base = |slot: Slot| -> u64 { gather_slot_offset(&ranges, slot) };
         let mut lists: Vec<u32> = Vec::new();
         let mut entries: Vec<(u64, usize, u32, u32)> = Vec::new();
         for e in &ended {
@@ -2391,6 +2406,72 @@ mod batch_limit_tests {
         assert_eq!(first, (1 << 32, 1 << 33));
         assert_eq!(rows.take(57, || Some((2 << 32, 2 << 33))), Some((2 << 32, 2 << 33)));
         assert_eq!(rows.take(REGION_ROWS, || None), None);
+    }
+    #[test]
+    fn gather_queries_skips_unexecuted_gap_slots_in_shared_pool() {
+        use super::{Counter, Ended, VkQueryPool, gather_copy_ranges, gather_slot_offset};
+        let pool: VkQueryPool = 0x7777;
+        let ended = vec![
+            Ended {
+                destination: 0x1000,
+                counter: Counter::Occlusion,
+                binary: false,
+                segments: vec![(pool, 0)],
+            },
+            Ended {
+                destination: 0x2000,
+                counter: Counter::Occlusion,
+                binary: false,
+                segments: vec![(pool, 2), (pool, 3)],
+            },
+        ];
+        let (ranges, words) = gather_copy_ranges(&ended);
+        assert_eq!(
+            ranges,
+            vec![
+                (pool, Counter::Occlusion, 0, 0, 0),
+                (pool, Counter::Occlusion, 2, 3, 1),
+            ],
+            "gap slot 1 must not be copied with VK_QUERY_RESULT_WAIT_BIT"
+        );
+        assert_eq!(words, 3);
+        assert_eq!(gather_slot_offset(&ranges, (pool, 0)), 0);
+        assert_eq!(gather_slot_offset(&ranges, (pool, 2)), 1);
+        assert_eq!(gather_slot_offset(&ranges, (pool, 3)), 2);
+    }
+
+    #[test]
+    fn gather_queries_deduplicates_overlapping_segments_and_computes_statistics_offsets() {
+        use super::{Counter, Ended, VkQueryPool, gather_copy_ranges, gather_slot_offset};
+        let pool: VkQueryPool = 0x8888;
+        let ended = vec![
+            Ended {
+                destination: 0x3000,
+                counter: Counter::GraphicsStatistics,
+                binary: false,
+                segments: vec![(pool, 4), (pool, 2)],
+            },
+            Ended {
+                destination: 0x4000,
+                counter: Counter::GraphicsStatistics,
+                binary: false,
+                segments: vec![(pool, 2), (pool, 0)],
+            },
+        ];
+        let (ranges, words) = gather_copy_ranges(&ended);
+        let w = Counter::GraphicsStatistics.width();
+        assert_eq!(
+            ranges,
+            vec![
+                (pool, Counter::GraphicsStatistics, 0, 0, 0),
+                (pool, Counter::GraphicsStatistics, 2, 2, w),
+                (pool, Counter::GraphicsStatistics, 4, 4, 2 * w),
+            ]
+        );
+        assert_eq!(words, 3 * w);
+        assert_eq!(gather_slot_offset(&ranges, (pool, 0)), 0);
+        assert_eq!(gather_slot_offset(&ranges, (pool, 2)), w);
+        assert_eq!(gather_slot_offset(&ranges, (pool, 4)), 2 * w);
     }
 }
 
