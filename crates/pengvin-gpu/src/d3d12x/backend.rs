@@ -3165,10 +3165,13 @@ impl VkBackend {
         timing: Option<(crate::frame::QueuedPresent, u64)>,
         retired: &mut Vec<Arc<crate::vk::NativeImage>>,
     ) -> Option<bool> {
-        if planes.is_empty() && timing.is_none() {
+        if super::lost().is_some() || (planes.is_empty() && timing.is_none()) {
             return None;
         }
         let mut guard = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if super::lost().is_some() {
+            return None;
+        }
         let mut attempt = timing.and_then(|(call, hold_ns)| call.begin(hold_ns));
         if planes.is_empty() {
             return None;
@@ -3204,6 +3207,12 @@ impl VkBackend {
                     *guard = Some(p);
                 }
                 Err(why) => {
+                    let Some(kept) = release_present_on_device_loss(&why, guard, super::claim_failure, |claim| {
+                        super::finish_failure(claim, "VK_ERROR_DEVICE_LOST creating swapchain presenter", true);
+                    }) else {
+                        return None;
+                    };
+                    guard = kept;
                     REFUSED.store(key, Ordering::Relaxed);
                     tracing::warn!(backend = kind, %why, "SwapchainPresenter creation failed");
                 }
@@ -3213,11 +3222,17 @@ impl VkBackend {
             if let Some((w, h)) = pengvin_win32::window::client_size() {
                 presenter.resize(w, h);
             }
-            return match presenter.present_sampled(planes, output, title_frame, &mut attempt, retired) {
-                Ok(true) => Some(presenter.is_opaque()),
-                Ok(false) => None,
+            let result = presenter
+                .present_sampled(planes, output, title_frame, &mut attempt, retired)
+                .map(|shown| shown.then(|| presenter.is_opaque()));
+            return match result {
+                Ok(shown) => shown,
                 Err(why) => {
-                    tracing::warn!(%why, "SwapchainPresenter::present failed");
+                    if let Some(_kept) = release_present_on_device_loss(&why, guard, super::claim_failure, |claim| {
+                        super::finish_failure(claim, "VK_ERROR_DEVICE_LOST presenting swapchain", true);
+                    }) {
+                        tracing::warn!(%why, "SwapchainPresenter::present failed");
+                    }
                     None
                 }
             };
@@ -3226,6 +3241,27 @@ impl VkBackend {
     }
 }
 
+
+// VK_ERROR_DEVICE_LOST is terminal, unlike an ordinary WSI failure. Publish
+// loss while holding the presenter lock so a waiting presentation observes it,
+// then release that lock before invoking the first claimant's diagnostics.
+fn release_present_on_device_loss<G, C>(
+    why: &crate::vk::VkError,
+    guard: G,
+    claim: impl FnOnce() -> Option<C>,
+    report: impl FnOnce(C),
+) -> Option<G> {
+    if matches!(why, crate::vk::VkError::Vulkan(_, crate::vk::ffi::VK_ERROR_DEVICE_LOST)) {
+        let first = claim();
+        drop(guard);
+        if let Some(first) = first {
+            report(first);
+        }
+        None
+    } else {
+        Some(guard)
+    }
+}
 
 pub(crate) fn translate_gfx10_to_spirv(
     code: &[u8],
@@ -3577,6 +3613,11 @@ pub(crate) fn present_planes(
     token: u64,
     plan: Option<crate::pacing::Plan>,
 ) -> bool {
+    // A concurrent failing presentation may be collecting diagnostics before
+    // exit_now. Do not start another title presentation during that interval.
+    if super::lost().is_some() {
+        return false;
+    }
     let _presenting = pengvin_probe::span!("present: composed and handed over");
     crate::pacing::presenting(token, plan);
     let n = PRESENT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
@@ -3597,6 +3638,9 @@ pub(crate) fn present_planes(
         let ready = super::sync::submit_present(super::sync::GRAPHICS, &waits, wait_fences, feed);
         if let Err(res) = ready {
             crate::d3d12x::report_failure("VK_ERROR_DEVICE_LOST before PresentX", res == crate::vk::ffi::VK_ERROR_DEVICE_LOST);
+        }
+        if super::lost().is_some() {
+            return false;
         }
         clock.mark("submit");
         let mut shown: Vec<_> = planes
@@ -3626,6 +3670,12 @@ pub(crate) fn present_planes(
         let mut retired = crate::splash::take_retired();
         let present_opaque = vk.present_native(present_planes, output, title_frame, timing, &mut retired);
         crate::splash::keep_retired(retired);
+        // present_native reports a lost device before returning. In the time
+        // before the fail-stop callback exits, never probe, screenshot, grab,
+        // or submit the otherwise normal empty retirement batch.
+        if super::lost().is_some() {
+            return false;
+        }
         presented = present_opaque.is_some();
         clock.mark("present");
         if let Ok(point) = ready
@@ -4092,6 +4142,62 @@ const fn should_query_bound_target_requirements(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn presentation_device_loss_publishes_before_unlock_and_reports_once() {
+        use std::cell::Cell;
+        use std::sync::{Mutex, mpsc, atomic::{AtomicI32, AtomicBool, Ordering}};
+        use super::release_present_on_device_loss;
+        use crate::{d3d12x::claim_failure_state, vk::{VkError, ffi::VK_ERROR_DEVICE_LOST}};
+
+        let presenter = Mutex::new(());
+        let lost = AtomicI32::new(0);
+        let guarded = AtomicBool::new(false);
+        let reported = Cell::new(0);
+        let loss = VkError::Vulkan("vkQueuePresentKHR", VK_ERROR_DEVICE_LOST);
+
+        std::thread::scope(|scope| {
+            let locked = presenter.lock().unwrap();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (seen_tx, seen_rx) = mpsc::channel();
+            let presenter_ref = &presenter;
+            let lost_ref = &lost;
+            let guarded_ref = &guarded;
+            scope.spawn(move || {
+                ready_tx.send(()).unwrap();
+                let _guard = presenter_ref.lock().unwrap();
+                seen_tx.send((lost_ref.load(Ordering::Acquire), guarded_ref.load(Ordering::Acquire))).unwrap();
+            });
+            ready_rx.recv().unwrap();
+            let continued = release_present_on_device_loss(&loss, locked, || {
+                assert!(presenter.try_lock().is_err(), "publish while holding presenter lock");
+                claim_failure_state(&lost, &guarded).then_some(())
+            }, |()| {
+                let (hr, guarded) = seen_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+                assert_ne!(hr, 0, "waiting presenter must see terminal state");
+                assert!(guarded, "waiting presenter must see title guard");
+                reported.set(reported.get() + 1);
+            });
+            assert!(continued.is_none());
+        });
+        assert_eq!(reported.get(), 1);
+
+        let duplicate = release_present_on_device_loss(&loss, presenter.lock().unwrap(),
+            || claim_failure_state(&lost, &guarded).then_some(()),
+            |()| panic!("duplicate loss must not run diagnostics"));
+        assert!(duplicate.is_none());
+
+        let ordinary = VkError::Vulkan("vkQueuePresentKHR", -1000001004);
+        let kept = release_present_on_device_loss(
+            &ordinary, presenter.lock().unwrap(),
+            || -> Option<()> { panic!("ordinary WSI errors are not device loss") },
+            |()| panic!("ordinary WSI errors are not device loss"),
+        );
+        assert!(kept.is_some());
+        assert!(presenter.try_lock().is_err(), "ordinary error retains guard");
+        drop(kept);
+        assert!(presenter.try_lock().is_ok());
+    }
+
     #[test]
     fn title_timestamps_bracket_one_batch_with_or_without_a_prologue() {
         use super::*;

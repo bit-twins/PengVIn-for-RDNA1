@@ -264,12 +264,29 @@ pub fn on_device_lost(tell: fn(&str)) {
     let _ = ON_DEVICE_LOST.set(tell);
 }
 
+// Publish both pieces of terminal state before releasing a lock that protects
+// admission. Only the first claimant can run diagnostics and the exit hook.
+struct FailureClaim;
+
+fn claim_failure_state(lost: &AtomicI32, guarded: &AtomicBool) -> bool {
+    guarded.store(true, Ordering::Release);
+    lost.compare_exchange(0, 0x887A_0006_u32 as i32, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+fn claim_failure() -> Option<FailureClaim> {
+    claim_failure_state(&LOST_REASON, &GUARDED).then_some(FailureClaim)
+}
+
 #[cold]
 pub(crate) fn report_failure(why: &'static str, device_lost: bool) {
-    if LOST_REASON.swap(0x887A_0006_u32 as i32, Ordering::AcqRel) != 0 {
-        return;
+    if let Some(claim) = claim_failure() {
+        finish_failure(claim, why, device_lost);
     }
-    GUARDED.store(true, Ordering::Release);
+}
+
+#[cold]
+fn finish_failure(_claim: FailureClaim, why: &'static str, device_lost: bool) {
     let told = if device_lost {
         let card = accounts::refresh_budget_sample(std::time::Duration::ZERO);
         ram_side_full(why, card.gtt_used, card.gtt_total, crate::um::card_unreached())
