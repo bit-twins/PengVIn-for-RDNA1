@@ -31,6 +31,8 @@ pub struct Settings {
     pub linear_readback: bool,
     pub portable: Portable,
     pub compute_lanes: bool,
+    /// Launch-only diagnostic: disable urgent retile admission without changing the queue plan.
+    pub urgent_retile: bool,
     pub affinity: Affinity,
     pub world_draws: Option<DrawRange>,
     pub card_detail: CardDetail,
@@ -333,6 +335,7 @@ impl Settings {
             linear_readback: false,
             portable: Portable::default(),
             compute_lanes: true,
+            urgent_retile: true,
             affinity: Affinity::default(),
             world_draws: None,
             card_detail: CardDetail::default(),

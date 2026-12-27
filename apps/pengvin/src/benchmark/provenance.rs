@@ -477,6 +477,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "dev.linear_readback"
         | "dev.marks"
         | "dev.compute_lanes"
+        | "dev.urgent_retile"
         | "dev.lighting_first"
         | "dev.shadow_batch"
         | "dev.pager_vram"

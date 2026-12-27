@@ -1768,6 +1768,7 @@ impl VkContext {
             transfer_family = transfer_queue.family(),
             compute_lanes = lanes.iter().filter(|q| q.family() == compute_queue.family() && q.family() != graphics_queue.family()).count(),
             urgent_lane = ?urgent_lane,
+            urgent_retile_enabled = crate::settings::settings().urgent_retile,
             framegen_present = framegen_present.is_some(),
             framegen_acquire = ?framegen_acquire.as_ref().map(|q| (q.family(), q.index())),
             transfer_lanes = lanes.iter().filter(|q| q.family() == transfer_queue.family() && q.family() != compute_queue.family()).count(),
@@ -1908,7 +1909,7 @@ impl VkContext {
     }
 
     pub fn urgent_lane(&self) -> Option<usize> {
-        self.urgent_lane.filter(|_| {
+        admitted_urgent_lane(self.urgent_lane, crate::settings::settings().urgent_retile).filter(|_| {
             !super::framegen::holds_queue()
                 && !(self.framegen_present.is_some() && super::dlssg::mode() == Some(super::dlssg::Mode::Fsr))
         })
@@ -2941,6 +2942,11 @@ fn lane_queues(plan: &QueuePlan) -> Vec<(u32, u32)> {
 pub const URGENT_QUEUE_INDEX: u32 = 3;
 pub const URGENT_MIN_COMPUTE_QUEUES: usize = URGENT_QUEUE_INDEX as usize + 1;
 
+/// This only changes *new* urgent admission; the separate kept-lane clock and queue plan remain intact.
+fn admitted_urgent_lane(kept: Option<usize>, enabled: bool) -> Option<usize> {
+    if enabled { kept } else { None }
+}
+
 fn urgent_lane_of(lanes: &[(u32, u32)], graphics_family: u32, compute_family: u32) -> Option<usize> {
     if compute_family == graphics_family
         || lanes.iter().filter(|&&(f, _)| f == compute_family).count() < URGENT_MIN_COMPUTE_QUEUES
@@ -3384,7 +3390,7 @@ mod title_submission_tests {
 
 #[cfg(test)]
 mod lane_plan_tests {
-    use super::{QueuePlan, URGENT_QUEUE_INDEX, lane_queues, shared_queue};
+    use super::{QueuePlan, URGENT_QUEUE_INDEX, admitted_urgent_lane, lane_queues, shared_queue, urgent_lane_of};
 
 
     use std::sync::{Arc, Mutex};
@@ -3420,6 +3426,24 @@ mod lane_plan_tests {
             unique.dedup();
             assert_eq!(unique.len(), lanes.len(), "a physical queue behind two lanes would split its lock");
         }
+    }
+
+    #[test]
+    fn disabling_urgent_retile_only_disables_new_admission() {
+        let p = plan(4, 2);
+        let lanes = lane_queues(&p);
+        let kept = urgent_lane_of(&lanes, GFX, COMPUTE);
+        assert_eq!(kept.map(|i| lanes[i]), Some((COMPUTE, URGENT_QUEUE_INDEX)));
+        assert!(crate::settings::Settings::for_tools().urgent_retile);
+        assert_eq!(admitted_urgent_lane(kept, true), kept);
+        assert_eq!(admitted_urgent_lane(kept, false), None);
+        assert_eq!(admitted_urgent_lane(None, true), None);
+        assert_eq!(admitted_urgent_lane(None, false), None);
+        // The ordinary SRV path is selected when no urgent lane is admitted.
+        assert_eq!(p.compute, (COMPUTE, 0));
+        assert_eq!(lane_queues(&p), lanes);
+        assert_eq!(urgent_lane_of(&lanes, GFX, COMPUTE), kept);
+        assert_eq!(lanes.iter().filter(|&&(f, _)| f == COMPUTE).count(), 4);
     }
 
     #[test]

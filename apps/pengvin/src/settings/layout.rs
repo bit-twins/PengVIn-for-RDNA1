@@ -218,6 +218,7 @@ rows! {
             "driver.gpu" Hidden NextLaunch,
             "driver.env" Hidden NextLaunch,
             "dev.compute_lanes" Hidden NextLaunch,
+            "dev.urgent_retile" Hidden NextLaunch,
         ],
         "Memory": [
             "run.keep_free" Launcher NextLaunch,
