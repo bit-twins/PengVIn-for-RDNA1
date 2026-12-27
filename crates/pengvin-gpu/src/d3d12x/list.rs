@@ -138,8 +138,6 @@ use deferred::DrawCall;
 struct AllocatorPool {
     query_pools: Vec<commands::QuerySlab>,
     family: Option<u32>,
-    unsettled_cmds: Vec<(crate::d3d12x::sync::Points, Vec<VkCommandBuffer>)>,
-    held_cmds: Vec<VkCommandBuffer>,
     used_cmds: Vec<VkCommandBuffer>,
     uploads: [Slabs; 2],
 }
@@ -162,7 +160,14 @@ const RESET_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 fn gpu_passed(cmds: &[VkCommandBuffer]) -> crate::d3d12x::sync::Passed {
     use crate::d3d12x::sync::Passed;
     static EARLY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let passed = crate::d3d12x::sync::passed(cmds, RESET_WAIT);
+    // A reached semaphore only proves GPU work, not publication/readback cleanup.
+    // Do not recycle a generation while a deferred Execute is queued or still
+    // inside submit, even if its reserved point has already reached the card.
+    let passed = if crate::d3d12x::sync::allocator_has_deferred(cmds) {
+        Passed::Queued
+    } else {
+        crate::d3d12x::sync::passed(cmds, RESET_WAIT)
+    };
     if matches!(passed, Passed::Already) {
         return passed;
     }
@@ -173,38 +178,72 @@ fn gpu_passed(cmds: &[VkCommandBuffer]) -> crate::d3d12x::sync::Passed {
     match &passed {
         Passed::Already => {}
         Passed::Waited(took) => tracing::warn!(times, ?took, "a command allocator was reset while the GPU still ran its lists: the reset waited for them"),
-        Passed::Late => tracing::error!(times, ?RESET_WAIT, "a command allocator was reset while the GPU still ran its lists, and they did not end in time: its command buffers are put aside until the GPU passes them, its upload memory is handed out again under them"),
-        Passed::Queued => tracing::error!(times, "a command allocator was reset while its lists still waited to be submitted: its command buffers are put aside until it is released, its upload memory is handed out again under them"),
+        Passed::Late => tracing::error!(times, ?RESET_WAIT, "a command allocator was reset while the GPU still ran its lists, and they did not end in time: its command buffers, upload slabs and query pools are quarantined until completion"),
+        Passed::Queued => tracing::error!(times, "a command allocator was reset while its lists still waited to be submitted: its command buffers, upload slabs and query pools are quarantined through submission and completion"),
     }
     passed
 }
 
+// Owns an entire old allocator generation. A command may be one of several
+// deferred sends sharing the same upload arena/query pools; one Arc per old
+// command, released only after its cleanup and accepted timeline retirement.
+// No future allocator bump/query allocation can see these live resources.
+struct QuarantinedAllocator {
+    family: Option<u32>,
+    cmds: Vec<VkCommandBuffer>,
+    queries: Vec<commands::QuerySlab>,
+    uploads: [Vec<(usize, usize, usize)>; 2],
+}
+
+impl Drop for QuarantinedAllocator {
+    fn drop(&mut self) {
+        // Tests use synthetic handles/addresses; never return them to global stock.
+        #[cfg(test)]
+        if self.family.is_none() { return; }
+        // This is an exceptional reset/drop path. Destroy rather than feed the
+        // regular stock resetter; cleanup has already forgotten the old handles.
+        stock::destroy(&self.cmds);
+        commands::destroy_query_slabs(&mut self.queries);
+        for (used, free) in self.uploads.iter_mut().zip(&UPLOAD_FREE_SLABS) {
+            free.lock().unwrap_or_else(|e| e.into_inner())
+                .extend(used.drain(..).map(|(base, cap, _)| (base, cap)));
+        }
+    }
+}
+
+fn quarantine_allocator(pool: &mut AllocatorPool) {
+    let cmds = std::mem::take(&mut pool.used_cmds);
+    if cmds.is_empty() { return; }
+    let generation = Arc::new(QuarantinedAllocator {
+        family: pool.family,
+        cmds,
+        queries: std::mem::take(&mut pool.query_pools),
+        uploads: std::array::from_fn(|i| std::mem::take(&mut pool.uploads[i].used)),
+    });
+    for &cmd in &generation.cmds {
+        crate::d3d12x::sync::hold_until_recording_cleanup(cmd, Arc::clone(&generation));
+    }
+    // For pending or reserved submit, mark the old generation gone without
+    // discarding it. For an already accepted or unsent cmd, cleanup now
+    // retires its hold via LAST (accepted points, never a fresh SENT snapshot).
+    crate::d3d12x::sync::discarded_queued(&generation.cmds);
+}
+
 impl Drop for CommandAllocator {
     fn drop(&mut self) {
+        use crate::d3d12x::sync::Passed;
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         let freed = gpu_passed(&pool.used_cmds);
-        let used = std::mem::take(&mut pool.used_cmds);
-        let mut gone = std::mem::take(&mut pool.held_cmds);
-        let mut back = Vec::new();
-        for (points, cmds) in pool.unsettled_cmds.drain(..) {
-            if crate::d3d12x::sync::points_passed(&points) {
-                back.extend(cmds);
-            } else {
-                gone.extend(cmds);
+        if matches!(freed, Passed::Already | Passed::Waited(_)) {
+            let used = std::mem::take(&mut pool.used_cmds);
+            crate::d3d12x::sync::discarded(&used);
+            if let Some(family) = pool.family {
+                stock::give(family, used);
             }
-        }
-        crate::d3d12x::sync::discarded(&used);
-        crate::d3d12x::sync::discarded(&gone);
-        crate::d3d12x::sync::discarded(&back);
-        if matches!(freed, crate::d3d12x::sync::Passed::Already | crate::d3d12x::sync::Passed::Waited(_)) {
-            back.extend(used);
         } else {
-            gone.extend(used);
+            quarantine_allocator(&mut pool);
         }
-        if let Some(family) = pool.family {
-            stock::give(family, back);
-        }
-        stock::destroy(&gone);
+        // Only the current, unquarantined generation remains here.
         commands::destroy_query_pools(&mut pool);
         for (slabs, free) in pool.uploads.iter_mut().zip(&UPLOAD_FREE_SLABS) {
             slabs.reset();
@@ -300,8 +339,6 @@ pub(crate) extern "win64" fn create_allocator(
         pool: Mutex::new(AllocatorPool {
             query_pools: Vec::new(),
             family,
-            unsettled_cmds: Vec::new(),
-            held_cmds: Vec::new(),
             used_cmds: Vec::new(),
             uploads: Default::default(),
         }),
@@ -327,33 +364,20 @@ extern "win64" fn allocator_reset(this: This) -> HRESULT {
         return E_INVALIDARG;
     };
     let mut p = a.pool.lock().unwrap_or_else(|e| e.into_inner());
+    use crate::d3d12x::sync::Passed;
     let freed = gpu_passed(&p.used_cmds);
-    let unsettled = std::mem::take(&mut p.unsettled_cmds);
-    let (settled, unsettled): (Vec<_>, Vec<_>) = unsettled.into_iter().partition(|(points, _)| crate::d3d12x::sync::points_passed(points));
-    p.unsettled_cmds = unsettled;
-    let mut back: Vec<VkCommandBuffer> = settled.into_iter().flat_map(|(_, cmds)| cmds).collect();
-    commands::reset_query_pools(&mut p);
-    let used = std::mem::take(&mut p.used_cmds);
-    let points = matches!(freed, crate::d3d12x::sync::Passed::Late).then(|| crate::d3d12x::sync::points(&used));
-    match (freed, points) {
-        (crate::d3d12x::sync::Passed::Queued, _) => {
-            crate::d3d12x::sync::discarded_queued(&used);
-            p.held_cmds.extend(used);
+    if matches!(freed, Passed::Already | Passed::Waited(_)) {
+        commands::reset_query_pools(&mut p);
+        let used = std::mem::take(&mut p.used_cmds);
+        crate::d3d12x::sync::discarded(&used);
+        if let Some(family) = p.family {
+            stock::give(family, used);
         }
-        (_, Some(points)) => {
-            crate::d3d12x::sync::discarded(&used);
-            p.unsettled_cmds.push((points, used));
+        for slabs in &mut p.uploads {
+            slabs.reset();
         }
-        _ => {
-            crate::d3d12x::sync::discarded(&used);
-            back.extend(used);
-        }
-    }
-    if let Some(family) = p.family {
-        stock::give(family, back);
-    }
-    for slabs in &mut p.uploads {
-        slabs.reset();
+    } else {
+        quarantine_allocator(&mut p);
     }
     S_OK
 }
@@ -2510,7 +2534,11 @@ impl CommandList {
         let id = held.bound.id();
         if let Some(first) = id.bind_start(self.graphics.bound.as_ref()) {
             held.bound.bind_from(vk, self.cmd, first);
-            self.binds.bound(id.word(), true, self.draws_recorded, held.bound.programs());
+            let witness_ids = held.bound.programs();
+            self.binds.bound(id.word(), true, self.draws_recorded, witness_ids);
+            if super::submit_witness::enabled()
+                && let Some(&(_,turn)) = self.opened.iter().rev().find(|&&(cmd,_)| cmd == self.cmd)
+            { super::submit_witness::bound(self.cmd,turn,witness_ids); }
             if self.graphics.bound.is_none() {
                 vk.descriptors.bind(self.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipeline_layout);
             }
@@ -2976,7 +3004,11 @@ impl CommandList {
             }
             let variant = held.bound.variant();
             if changed || variant != self.compute_variant {
-                self.binds.bound(id.word(), false, self.draws_recorded, held.bound.programs());
+                let witness_ids = held.bound.programs();
+                self.binds.bound(id.word(), false, self.draws_recorded, witness_ids);
+                if super::submit_witness::enabled()
+                && let Some(&(_,turn)) = self.opened.iter().rev().find(|&&(cmd,_)| cmd == self.cmd)
+            { super::submit_witness::bound(self.cmd,turn,witness_ids); }
                 if variant != self.compute_variant {
                     self.cmd_pushed_pso = 0;
                 }
@@ -3370,7 +3402,8 @@ impl CommandList {
             return false;
         }
         if !self.cut(Hold::Memory(gate)) {
-            tracing::error!(?gate, kind = self.kind, "a memory wait has no command buffer to continue in: it waits on the GPU");
+            // The caller must first determine whether the card fallback records successfully.
+            // Never log here: an unrepresentable wait takes the lock-free terminal path.
             return false;
         }
         static SEEN: [std::sync::Once; 4] = [const { std::sync::Once::new() }; 4];
@@ -6073,7 +6106,8 @@ mod queued_allocator_reset_tests {
         {
             let a = allocator(alloc_this).expect("allocator");
             let p = a.pool.lock().unwrap_or_else(|e| e.into_inner());
-            assert!(p.held_cmds.contains(&cmd), "queued cmd must move to held_cmds");
+            assert!(p.used_cmds.is_empty(), "queued cmd leaves current generation");
+            assert!(crate::d3d12x::sync::cleanup_hold_for_test::<QuarantinedAllocator>(cmd).is_some());
         }
         assert!(
             crate::d3d12x::readback::recorded_on(&[cmd]),
@@ -6085,6 +6119,7 @@ mod queued_allocator_reset_tests {
             "staging must not recycle before submission and drain"
         );
 
+        let old = Arc::downgrade(&crate::d3d12x::sync::cleanup_hold_for_test::<QuarantinedAllocator>(cmd).unwrap());
         crate::d3d12x::sync::finish_deferred_submit_for_test(&[cmd], 0, (sem, 1));
         assert!(
             !crate::d3d12x::readback::recorded_on(&[cmd]),
@@ -6111,7 +6146,113 @@ mod queued_allocator_reset_tests {
         assert_eq!(pooled, (1, 1), "staging recycles once after drain");
 
         allocator_release(alloc_this);
+        crate::d3d12x::sync::cleanup_retirement_for_test(&old, Some([u64::MAX; crate::d3d12x::sync::LANES]));
+        assert!(old.upgrade().is_none());
         drop((copy_buf, val_buf));
+    }
+
+    #[test]
+    fn allocator_generation_keeps_upload_queries_across_reserved_cancel_and_repeated_reset_drop() {
+        use crate::d3d12x::sync as s;
+        let (a, b, c) = (0x1843_0001, 0x1843_0002, 0x1843_0003);
+        let mut alloc: This = std::ptr::null_mut();
+        assert_eq!(create_allocator(std::ptr::null(), 0, &ALLOCATOR_IIDS[0], &mut alloc), S_OK);
+        let allocator = allocator(alloc).unwrap();
+        {
+            let mut p = allocator.pool.lock().unwrap();
+            p.family = None;
+            p.used_cmds.extend([a,b]);
+            p.uploads[0].used.push((0x1843_1000, 4096, 0x1843_1010));
+            p.uploads[0].free.push((0x1843_4000, 4096));
+            p.query_pools.push(commands::query_sentinel_for_test(0x1843_77,7));
+        }
+        s::opened(a); s::closed(a);
+        s::opened(b); s::closed(b);
+        // One accepted occurrence and a later reserved occurrence of the same
+        // handle on another lane, plus another queued cmd in this generation.
+        s::deferred(&[a]);
+        let first = s::begin_reserved_for_test(a,0,41);
+        s::finish_reserved_for_test(&first,0,(1,41),true);
+        s::deferred(&[a,b]);
+        let reserved=s::begin_reserved_for_test(a,1,900000);
+        assert_eq!(reserved,[a]);
+        assert!(s::allocator_has_deferred(&[a,b]));
+        assert_eq!(allocator_reset(alloc),S_OK);
+        let g=s::cleanup_hold_for_test::<QuarantinedAllocator>(a).expect("old allocator held by reserved submit");
+        let h=s::cleanup_hold_for_test::<QuarantinedAllocator>(b).expect("same allocator held by queued submit");
+        assert!(Arc::ptr_eq(&g,&h));
+        assert_eq!(g.cmds,[a,b]);
+        assert_eq!(g.uploads[0],[(0x1843_1000,4096,0x1843_1010)]);
+        assert_eq!(commands::query_sentinel_state_for_test(&g.queries[0]),(0x1843_77,7));
+        let weak=Arc::downgrade(&g);drop(g);drop(h);
+        {
+            let mut p=allocator.pool.lock().unwrap();
+            assert!(p.query_pools.is_empty());
+            assert!(p.uploads[0].used.is_empty());
+            assert!(!p.uploads[0].free.iter().any(|&(base,_)|base==0x1843_1000));
+            // The next generation cannot overwrite old upload bytes.
+            assert_eq!(p.uploads[0].bump(32,16,&UPLOAD_FREE_SLABS[0]),Some(0x1843_4000));
+            p.query_pools.push(commands::query_sentinel_for_test(0x1843_88,1));
+            p.used_cmds.push(c);
+        }
+        s::opened(c); s::closed(c); s::deferred(&[c]);
+        assert_eq!(allocator_reset(alloc),S_OK);
+        let newer=s::cleanup_hold_for_test::<QuarantinedAllocator>(c).unwrap();
+        assert_eq!(newer.uploads[0][0].0,0x1843_4000);
+        assert_eq!(commands::query_sentinel_state_for_test(&newer.queries[0]),(0x1843_88,1));
+        let weak_new=Arc::downgrade(&newer);drop(newer);
+        allocator_release(alloc);
+        assert!(weak.upgrade().is_some() && weak_new.upgrade().is_some());
+        // Failure retracts the reservation and restores exactly one pending
+        // occurrence; cancellation cannot drop the other cmd or its old bytes.
+        s::finish_reserved_for_test(&reserved,1,(2,900000),false);
+        assert!(s::allocator_has_deferred(&[a]));
+        assert!(s::cleanup_hold_for_test::<QuarantinedAllocator>(a).is_some());
+        s::cancel_deferred(&[a]);
+        let retired=s::cleanup_retirement_for_test(&weak,None);
+        assert!(!retired.is_empty() && retired.iter().all(|p|p[0]>=41 && p[1]!=900000));
+        s::cleanup_retirement_for_test(&weak,Some([u64::MAX;s::LANES]));
+        assert!(weak.upgrade().is_some(),"queued b still holds old generation");
+        let sent=s::begin_reserved_for_test(b,1,57);
+        assert_eq!(sent,[b]);
+        s::finish_reserved_for_test(&sent,1,(2,57),true);
+        let pts=s::cleanup_retirement_for_test(&weak,None);
+        assert_eq!(pts.len(),1);
+        assert!(pts[0][1]>=57);
+        let mut early=[u64::MAX;s::LANES];early[1]=pts[0][1]-1;
+        s::cleanup_retirement_for_test(&weak,Some(early));
+        assert!(weak.upgrade().is_some());
+        s::cleanup_retirement_for_test(&weak,Some([u64::MAX;s::LANES]));
+        assert!(weak.upgrade().is_none(),"all accepted completions and cleanup release old generation once");
+        // New generation canceled without ever submitting.
+        s::cancel_deferred(&[c]);
+        s::cleanup_retirement_for_test(&weak_new,Some([u64::MAX;s::LANES]));
+        assert!(weak_new.upgrade().is_none());
+        // A reused handle owns a distinct turn and independent resources.
+        let turn=s::opened(a);assert_ne!(turn,0);
+        s::deferred(&[a]);assert!(s::allocator_has_deferred(&[a]));
+        assert!(s::cleanup_hold_for_test::<QuarantinedAllocator>(a).is_none());
+        s::cancel_deferred(&[a]);s::discarded(&[a]);
+    }
+
+    #[test]
+    fn completed_allocator_reset_recycles_current_upload_without_quarantine() {
+        let mut alloc: This=std::ptr::null_mut();
+        assert_eq!(create_allocator(std::ptr::null(),0,&ALLOCATOR_IIDS[0],&mut alloc),S_OK);
+        let a=allocator(alloc).unwrap();
+        {
+            let mut p=a.pool.lock().unwrap();
+            p.family=None;
+            p.uploads[0].used.push((0x1844_1000,4096,0x1844_1010));
+        }
+        assert_eq!(allocator_reset(alloc),S_OK);
+        {
+            let mut p=a.pool.lock().unwrap();
+            assert!(p.uploads[0].used.is_empty());
+            assert_eq!(p.uploads[0].bump(16,16,&UPLOAD_FREE_SLABS[0]),Some(0x1844_1000));
+            p.uploads=Default::default();
+        }
+        allocator_release(alloc);
     }
 
     #[test]

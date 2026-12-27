@@ -2432,6 +2432,7 @@ impl VkBackend {
     ) -> Result<(), VkResult> {
         let (signals, completion) = if ordered_completion {
             let Some((last, rest)) = main.signals.split_last() else {
+                super::submit_witness::rejected(lane,crate::vk::ffi::VK_ERROR_INITIALIZATION_FAILED);
                 return Err(crate::vk::ffi::VK_ERROR_INITIALIZATION_FAILED);
             };
             (rest, std::slice::from_ref(last))
@@ -2539,6 +2540,7 @@ impl VkBackend {
         title_timing: Option<TitleBatch>,
     ) -> Result<(), VkResult> {
         let Some(queue_handle) = self.ctx.lanes().get(lane) else {
+            super::submit_witness::rejected(lane,crate::vk::ffi::VK_ERROR_INITIALIZATION_FAILED);
             return Err(crate::vk::ffi::VK_ERROR_INITIALIZATION_FAILED);
         };
         if crate::d3d12x::sends::on() {
@@ -2583,7 +2585,30 @@ impl VkBackend {
         } else {
             batches
         };
-        let res = if lane == super::sync::GRAPHICS && crate::vk::anti_lag::pacer_active() {
+        // Witness the backend pre-pacer Vulkan slice, including existing
+        // prologue/marker commands. Active frame pacer can append its own
+        // commands/semaphores; do not claim those are represented here.
+        let pacer = lane == super::sync::GRAPHICS && crate::vk::anti_lag::pacer_active();
+        // Only the lane's known timeline gives a completion point.
+        let witness = if super::submit_witness::enabled() {
+            let sem = super::sync::witness_clock(lane).map(|(sem,_)|sem);
+            let mut point=0;
+            let mut total=0u64;
+            for batch in submission {
+                total=total.saturating_add(u64::from(batch.command_buffer_info_count));
+                for i in 0..batch.signal_semaphore_info_count as usize {
+                    let signal=unsafe { &*batch.p_signal_semaphore_infos.add(i) };
+                    if Some(signal.semaphore)==sem {point=point.max(signal.value);}
+                }
+            }
+            let cmds=submission.iter().enumerate().flat_map(|(batch_index,batch)|
+                (0..batch.command_buffer_info_count as usize).map(move |i| {
+                    let cmd=unsafe { (*batch.p_command_buffer_infos.add(i)).command_buffer };
+                    super::submit_witness::command(cmd,batch_index)
+                }));
+            super::submit_witness::begin(lane,point,submission.len(),pacer,total,cmds)
+        } else { None };
+        let res = if pacer {
             const _: () = assert!(
                 size_of::<VkSubmitInfo2>() == size_of::<crate::vk::ffi::VkSubmitInfo2>()
             );
@@ -2607,6 +2632,7 @@ impl VkBackend {
                 )
             }
         };
+        if let Some(ticket)=witness {super::submit_witness::finish(ticket,res);}
         if res == VK_SUCCESS && let Some(query) = light {
             crate::light::query(stage, query);
         }

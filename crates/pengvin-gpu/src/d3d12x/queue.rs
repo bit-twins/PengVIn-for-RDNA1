@@ -37,6 +37,8 @@ struct CommandQueue {
     desc: [u32; 4],
     lane: usize,
     pending_waits: Mutex<Vec<FenceWait>>,
+    suspend_requested: AtomicBool,
+    suspend_complete: AtomicBool,
 }
 
 impl Drop for CommandQueue {
@@ -66,6 +68,15 @@ impl Drop for CommandQueue {
             );
         }
         drain(order);
+        if let Some(line) = &line {
+            for p in &line.ops {
+                if let Op::Execute(cmds) = &p.op {
+                    // Removed before submission; no reservation or accepted
+                    // point for this occurrence. Release only this defer.
+                    sync::cancel_deferred(cmds);
+                }
+            }
+        }
         drop(line);
         sync::unassign(self.lane);
     }
@@ -78,6 +89,13 @@ enum Op {
     /// presented (its flip wait waits for it).
     Present(Vec<backend::PresentPlane>, u64, Option<crate::frame::QueuedPresent>, u64, Option<crate::pacing::Plan>),
     Mappings(Box<dyn FnOnce() + Send>),
+    Suspend(std::sync::mpsc::SyncSender<Option<SuspendAck>>),
+}
+
+// Keep guest fence references alive through the bounded CPU wait.
+struct SuspendAck {
+    points: SmallVec<[TimelinePoint; 4]>,
+    _fences: Vec<fence::FenceRef>,
 }
 
 struct FenceWait {
@@ -238,6 +256,7 @@ struct Line {
     ops: VecDeque<Pending>,
     busy: bool,
     in_flight_given: Option<u64>,
+    suspended: bool,
 }
 
 #[derive(Default)]
@@ -281,7 +300,9 @@ impl Barriers {
 
 impl Order {
     fn pop(&mut self, key: usize, invalidate: impl FnOnce()) -> Option<(Pending, sync::QueuedFeed)> {
-        let pending = self.lines.get_mut(&key)?.ops.pop_front()?;
+        let line = self.lines.get_mut(&key)?;
+        if line.suspended { return None; }
+        let pending = line.ops.pop_front()?;
         // take_in numbers every line under ORDER before the ensuing dirty-page scan.
         let feed = pending.feed(self.given);
         // Even a Signal or empty Execute can consume a CPU wait without flushing.
@@ -289,6 +310,19 @@ impl Order {
             invalidate();
         }
         Some((pending, feed))
+    }
+
+    // Suspend is not a page mapping: number it using the same mapping
+    // dependency and admission counter, without querying GPU waits in the
+    // callback thread or initializing the backend under ORDER.
+    fn take_suspend(&mut self, key: usize, lane: usize, mut pending: Pending) {
+        let line = self.lines.entry(key).or_insert_with(|| Line {
+            lane, ops: VecDeque::new(), busy: false, in_flight_given: None, suspended: false,
+        });
+        pending.after = self.mappings.asked;
+        self.given += 1;
+        pending.given = self.given;
+        line.ops.push_back(pending);
     }
 
     fn sent(&mut self, (sem, point): (VkSemaphore, u64), marks: &[sync::Marked]) {
@@ -331,7 +365,7 @@ impl Order {
 
     fn holding(&self, line: &Line) -> Option<Holds> {
         let front = line.ops.front()?;
-        if line.busy || self.lane_busy.get(line.lane).copied().unwrap_or(false) {
+        if line.suspended || line.busy || self.lane_busy.get(line.lane).copied().unwrap_or(false) {
             return Some(Holds::LINE);
         }
         if !ready(&front.waits) {
@@ -447,7 +481,7 @@ impl Order {
     fn rider(&mut self, key: usize) -> Option<(fence::FenceRef, VkSemaphore, u64)> {
         let line = self.lines.get(&key)?;
         let next = line.ops.front()?;
-        if !matches!(next.op, Op::Signal { .. }) || !next.waits.is_empty() || next.hold.is_some() || !self.mappings.passed(next.after) {
+        if line.suspended || !matches!(next.op, Op::Signal { .. }) || !next.waits.is_empty() || next.hold.is_some() || !self.mappings.passed(next.after) {
             return None;
         }
         let rider = self.lines.get_mut(&key)?.ops.pop_front()?;
@@ -616,6 +650,7 @@ fn take_in(order: &mut Order, key: usize, lane: usize, pending: impl IntoIterato
         ops: VecDeque::new(),
         busy: false,
         in_flight_given: None,
+        suspended: false,
     });
     let mappings = &mut order.mappings;
     for mut p in pending {
@@ -623,7 +658,7 @@ fn take_in(order: &mut Order, key: usize, lane: usize, pending: impl IntoIterato
             invalidate_feed();
             // A copy that waits on a fence or behind other work can wait on work the title gives
             // later, so holding that work behind it could stand both still: it keeps the old order.
-            let ordered = ready(&p.waits) && line.ops.iter().all(|o| o.barrier.is_some());
+            let ordered = !line.suspended && ready(&p.waits) && line.ops.iter().all(|o| o.barrier.is_some());
             if ordered && !card_waits {
                 mappings.asked += 1;
                 p.barrier = Some(mappings.asked);
@@ -698,8 +733,8 @@ fn drain(mut order: OrderGuard) {
                     break;
                 };
                 let lane_is_busy = order.lane_busy.get(line.lane).copied().unwrap_or(false);
-                if line.busy || lane_is_busy || !ready(&front.waits) {
-                    let by = if line.busy || lane_is_busy { Holds::LINE } else { Holds::FENCE };
+                if line.suspended || line.busy || lane_is_busy || !ready(&front.waits) {
+                    let by = if line.suspended || line.busy || lane_is_busy { Holds::LINE } else { Holds::FENCE };
                     held(&mut order, key, by);
                     break;
                 }
@@ -822,6 +857,26 @@ fn drain(mut order: OrderGuard) {
                             crate::pacing::presented(token, shown, sync::last_point(sync::GRAPHICS));
                             crate::d3d12x::bound::presented();
                         });
+                    }
+                    Op::Suspend(reply) => {
+                        if let Some(line) = order.lines.get_mut(&key) {
+                            line.suspended = true;
+                        }
+                        let ack = sync::existing_suspend_points(lane).map(|accepted| {
+                            points.extend(accepted.into_iter().filter(|&(_, value)| value != 0));
+                            // One wait per Vulkan timeline semaphore, highest value wins.
+                            points.sort_unstable_by_key(|p| p.0);
+                            let mut unique = SmallVec::<[TimelinePoint; 4]>::new();
+                            for (sem, value) in points {
+                                if let Some(last) = unique.last_mut().filter(|p| p.0 == sem) {
+                                    last.1 = last.1.max(value);
+                                } else {
+                                    unique.push((sem, value));
+                                }
+                            }
+                            SuspendAck { points: unique, _fences: wait_fences }
+                        });
+                        order = unlocked(order, key, || { let _ = reply.try_send(ack); });
                     }
                     Op::Mappings(apply) => {
                         if let Some(l) = order.lines.get_mut(&key) {
@@ -1255,6 +1310,24 @@ fn may_ride(a8_copy: bool, dma_lane: bool, readback: bool) -> bool {
     !a8_copy && !dma_lane && !readback
 }
 
+// The rider was accepted with the title submission, or can use the old
+// recovery path only when the send definitely failed before acceptance and
+// was not terminal. On fatal refusal, never signal unexecuted guest work.
+fn complete_execute_rider(
+    sent: &Result<Option<(VkSemaphore, u64)>, sync::TitleSubmitError>,
+    accepted: impl FnOnce(),
+    recover: impl FnOnce(),
+) {
+    match sent {
+        Ok(_) => accepted(),
+        Err(e) => match e.disposition {
+            sync::TitleSubmitDisposition::Accepted => accepted(),
+            sync::TitleSubmitDisposition::RecoverableUnaccepted => recover(),
+            sync::TitleSubmitDisposition::Terminal => {}
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_now(
     lane: usize,
@@ -1272,25 +1345,51 @@ fn execute_now(
     let mut fences = fences;
     fences.extend(signal.map(|(fence, _, _)| fence::FenceRef::new(fence.this())));
     let sent = sync::submit_retaining_fences(lane, cmds, waits, fences, staged, signal.map(|&(_, sem, value)| (sem, value)), mark, feed);
-    match (&sent, signal) {
-        (Ok(_), Some((fence, _, value))) => fence.mark_submitted(*value),
-        (Err(_), Some((fence, sem, value))) => {
-            if let Ok(point) = signal_now(lane, &[], *sem, *value) {
-                fence.mark_submitted(*value);
-                fence::track_submitted_fences(vec![fence::FenceRef::new(fence.this())], point);
-            }
-        }
-        _ => {}
+    if let Some((fence, sem, value)) = signal {
+        complete_execute_rider(&sent,
+            || fence.mark_submitted(*value),
+            || {
+                if let Ok(point) = signal_now(lane, &[], *sem, *value) {
+                    fence.mark_submitted(*value);
+                    fence::track_submitted_fences(vec![fence::FenceRef::new(fence.this())], point);
+                }
+            });
     }
-    if let Err(res) = sent {
-        tracing::error!(res, lane, "vkQueueSubmit2 failed in ExecuteCommandLists");
+    if let Err(e) = sent {
+        let res = e.result;
+        tracing::error!(res, lane, disposition = ?e.disposition, "vkQueueSubmit2 failed in ExecuteCommandLists");
         if res == -4 {
             crate::d3d12x::report_failure("VK_ERROR_DEVICE_LOST in ExecuteCommandLists", true);
+        } else if e.disposition == sync::TitleSubmitDisposition::Accepted {
+            // The DMA point remains valid, but its required retile failed.
+            crate::d3d12x::report_failure("DMA accepted but follow-up prologue failed", false);
+        } else if e.disposition == sync::TitleSubmitDisposition::Terminal {
+            crate::d3d12x::report_failure("ExecuteCommandLists refused before submission", false);
         } else if a8_copy {
             crate::d3d12x::report_failure("ExecuteCommandLists failed with a scheduled A8 texture copy", false);
         }
     }
     sent.ok().flatten()
+}
+
+#[cfg(test)]
+#[test]
+fn execute_rider_never_signals_terminal_refused_or_device_lost_work() {
+    use sync::{TitleSubmitDisposition as D, TitleSubmitError as E};
+    let accepted = std::cell::Cell::new(0);
+    let recovered = std::cell::Cell::new(0);
+    let run = |r| complete_execute_rider(&r,
+        || accepted.set(accepted.get() + 1),
+        || recovered.set(recovered.get() + 1));
+    run(Err(E { result: -3, disposition: D::Terminal }));
+    run(Err(E { result: -4, disposition: D::Terminal }));
+    assert_eq!((accepted.get(), recovered.get()), (0, 0));
+    run(Err(E { result: -3, disposition: D::RecoverableUnaccepted }));
+    assert_eq!((accepted.get(), recovered.get()), (0, 1));
+    run(Err(E { result: -3, disposition: D::Accepted }));
+    assert_eq!((accepted.get(), recovered.get()), (1, 1));
+    run(Ok(Some((1, 7))));
+    assert_eq!((accepted.get(), recovered.get()), (2, 1));
 }
 
 fn signal_now(
@@ -1366,6 +1465,8 @@ pub(crate) extern "win64" fn create(
         desc,
         lane,
         pending_waits: Mutex::new(Vec::new()),
+        suspend_requested: AtomicBool::new(false),
+        suspend_complete: AtomicBool::new(false),
     });
     object::hand_out(QUEUE, q, iid, &QUEUE_IIDS, out)
 }
@@ -1460,6 +1561,10 @@ extern "win64" fn signal(this: This, fence_ptr: This, value: u64) -> HRESULT {
                 },
             )
         }
+        None if q.suspend_requested.load(Ordering::Acquire) => {
+            super::report_failure("CPU-only queue signal while suspended", false);
+            return 0x8000_4005_u32 as i32;
+        }
         None => fence::notify_gpu_signal(fence_ptr, value),
     }
     S_OK
@@ -1489,6 +1594,90 @@ extern "win64" fn wait(this: This, fence_ptr: This, value: u64) -> HRESULT {
         }
     }
     S_OK
+}
+
+// The newer console queue calls SuspendX(0) and ResumeX() from its PSM callback.
+// Queue work before the marker must be accepted and completed. Do not block on
+// ORDER or call Vulkan while holding it; PSM's suspend deadline is one second.
+const SUSPEND_WAIT: Duration = Duration::from_millis(500);
+const SUSPEND_FAILED: HRESULT = 0x8000_4005_u32 as i32;
+
+fn suspend_failed(why: &'static str) -> HRESULT {
+    super::report_failure(why, false);
+    SUSPEND_FAILED
+}
+
+extern "win64" fn suspend_x(this: This, flags: u32) -> HRESULT {
+    if flags != 0 {
+        return E_INVALIDARG;
+    }
+    if super::guarded() {
+        return SUSPEND_FAILED;
+    }
+    let q = queue(this);
+    if q.suspend_requested.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return SUSPEND_FAILED;
+    }
+    let key = q as *const CommandQueue as usize;
+    let deadline = Instant::now() + SUSPEND_WAIT;
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    loop {
+        if let Ok(mut waits) = q.pending_waits.try_lock()
+            && let Ok(mut raw) = ORDER.try_lock()
+        {
+            let order = raw.get_or_insert_with(Order::default);
+            let pending_waits = std::mem::take(&mut *waits);
+            drop(waits);
+            order.take_suspend(key, q.lane, Pending::new(pending_waits, None, Op::Suspend(send)));
+            break;
+        }
+        if Instant::now() >= deadline {
+            return suspend_failed("queue suspend could not enqueue its marker");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    wake_drain();
+    let Ok(Some(ack)) = receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
+        return suspend_failed("queue suspend marker did not reach a clocked submission boundary");
+    };
+    let Some(vk) = backend::initialized() else {
+        return suspend_failed("queue suspend without backend");
+    };
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    if super::guarded() || !vk.wait_semaphores(&ack.points, false, u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX)) {
+        return suspend_failed("queue suspend could not complete its accepted timeline");
+    }
+    q.suspend_complete.store(true, Ordering::Release);
+    tracing::info!(lane = q.lane, "command queue suspended after completing its accepted work");
+    S_OK
+}
+
+extern "win64" fn resume_x(this: This) -> HRESULT {
+    if super::guarded() {
+        return SUSPEND_FAILED;
+    }
+    let q = queue(this);
+    if !q.suspend_complete.load(Ordering::Acquire) {
+        return SUSPEND_FAILED;
+    }
+    let key = q as *const CommandQueue as usize;
+    let deadline = Instant::now() + SUSPEND_WAIT;
+    loop {
+        if let Ok(mut raw) = ORDER.try_lock() {
+            let ready = raw.as_mut().and_then(|o| o.lines.get_mut(&key)).filter(|l| l.suspended);
+            let Some(line) = ready else { return SUSPEND_FAILED; };
+            line.suspended = false;
+            q.suspend_complete.store(false, Ordering::Release);
+            q.suspend_requested.store(false, Ordering::Release);
+            drop(raw);
+            wake_drain();
+            return S_OK;
+        }
+        if Instant::now() >= deadline {
+            return suspend_failed("queue resume could not release its marker");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 extern "win64" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
@@ -1611,6 +1800,9 @@ extern "win64" fn present(
     parameters: *const Plane,
     present_parameters: *const PresentParameters,
 ) -> HRESULT {
+    if queue(this).suspend_requested.load(Ordering::Acquire) {
+        return suspend_failed("PresentX while queue suspend is pending or complete");
+    }
     if planes != 0 && !parameters.is_null() {
         super::objects::warm::present();
     }
@@ -1793,6 +1985,10 @@ const fn queue_table(newer: bool) -> [*const (); 36] {
         f[if newer { newer_slot(slot) } else { slot }] = method;
         i += 1;
     }
+    if newer {
+        f[23] = suspend_x as *const ();
+        f[24] = resume_x as *const ();
+    }
     f
 }
 
@@ -1810,6 +2006,32 @@ mod tests {
     use super::*;
 
     use std::cell::Cell;
+
+    #[test]
+    fn suspend_marker_preserves_queue_boundary_and_blocks_post_marker_rider() {
+        let mut order = Order::default();
+        let (send, _receive) = std::sync::mpsc::sync_channel(1);
+        let first = Pending::new(Vec::new(), None, Op::Execute(vec![1]));
+        let later = Pending::new(Vec::new(), None, Op::Execute(vec![2]));
+        order.lines.insert(4, Line { lane: 0, ops: VecDeque::from([first]),
+            busy: false, in_flight_given: None, suspended: false });
+        order.mappings.asked = 27;
+        order.given = 23;
+        order.take_suspend(4, 0, Pending::new(Vec::new(), None, Op::Suspend(send)));
+        let marker = order.lines[&4].ops.back().unwrap();
+        assert_eq!((marker.after, marker.given, marker.barrier), (27, 24, None));
+        order.lines.get_mut(&4).unwrap().ops.push_back(later);
+        assert!(matches!(order.pop(4, || {}).unwrap().0.op, Op::Execute(_)));
+        assert!(order.rider(4).is_none());
+        assert!(matches!(order.pop(4, || {}).unwrap().0.op, Op::Suspend(_)));
+        order.lines.get_mut(&4).unwrap().suspended = true;
+        assert_eq!(order.holding(&order.lines[&4]), Some(Holds::LINE));
+        assert!(order.rider(4).is_none());
+        assert_eq!(order.lines[&4].ops.len(), 1);
+        assert!(order.pop(4, || {}).is_none());
+        order.lines.get_mut(&4).unwrap().suspended = false;
+        assert!(matches!(order.pop(4, || {}).unwrap().0.op, Op::Execute(_)));
+    }
 
     fn observed_value(sem: VkSemaphore) -> u64 {
         sem
@@ -1877,7 +2099,7 @@ mod tests {
     fn a_signal_with_nothing_to_wait_for_rides_the_lists_ahead_of_it() {
         let object = crate::object::Object::new(&RIDER_TABLE);
         crate::object::add_ref(&raw const object);
-        let line = |ops: Vec<Pending>| Line { lane: 0, ops: VecDeque::from(ops), busy: false, in_flight_given: None };
+        let line = |ops: Vec<Pending>| Line { lane: 0, ops: VecDeque::from(ops), busy: false, in_flight_given: None, suspended: false, };
         let mut order = Order::default();
 
         order.lines.insert(1, line(vec![Pending::new(Vec::new(), None, signal_op(&object, 5)), Pending::new(Vec::new(), None, Op::Execute(vec![1]))]));
@@ -2075,9 +2297,9 @@ mod tests {
         let mut order = Order::default();
         let mut q2_op = Pending::new(Vec::new(), None, Op::Execute(vec![1]));
         q2_op.given = 12;
-        order.lines.insert(1, Line { lane: 0, ops: VecDeque::new(), busy: true, in_flight_given: Some(10) });
-        order.lines.insert(2, Line { lane: 0, ops: VecDeque::from([q2_op]), busy: false, in_flight_given: None });
-        order.lines.insert(3, Line { lane: 1, ops: VecDeque::from([Pending::new(Vec::new(), None, Op::Execute(vec![2]))]), busy: false, in_flight_given: None });
+        order.lines.insert(1, Line { lane: 0, ops: VecDeque::new(), busy: true, in_flight_given: Some(10), suspended: false, });
+        order.lines.insert(2, Line { lane: 0, ops: VecDeque::from([q2_op]), busy: false, in_flight_given: None, suspended: false, });
+        order.lines.insert(3, Line { lane: 1, ops: VecDeque::from([Pending::new(Vec::new(), None, Op::Execute(vec![2]))]), busy: false, in_flight_given: None, suspended: false, });
         order.lane_busy[0] = true;
 
         assert!(order.earlier_in_flight(3, 11));
@@ -2137,7 +2359,7 @@ mod tests {
                 lane: 1,
                 ops: VecDeque::from([Pending::new(Vec::new(), Some(Hold::Memory(gate)), Op::Execute(vec![2]))]),
                 busy: false,
-                in_flight_given: None,
+                in_flight_given: None, suspended: false,
             },
         );
         assert!(matches!(order.holding(&order.lines[&2]), Some(Holds::MEMORY)));
@@ -2169,7 +2391,7 @@ mod tests {
                 lane: 1,
                 ops: VecDeque::from([Pending::new(Vec::new(), Some(Hold::Memory(gate)), Op::Execute(vec![2]))]),
                 busy: false,
-                in_flight_given: None,
+                in_flight_given: None, suspended: false,
             },
         );
         order
@@ -2264,7 +2486,7 @@ mod tests {
         let mut work = Pending::new(Vec::new(), None, Op::Execute(vec![1]));
         work.structures = Some(Holds::default());
         let plain = Pending::new(Vec::new(), None, Op::Execute(vec![2]));
-        let line = |op| Line { lane: 0, ops: VecDeque::from([op]), busy: false, in_flight_given: None };
+        let line = |op| Line { lane: 0, ops: VecDeque::from([op]), busy: false, in_flight_given: None, suspended: false, };
         order.lines.insert(1, line(work));
         order.lines.insert(2, line(plain));
         let told = |order: &Order, key: usize| order.lines[&key].ops.front().and_then(|f| f.structures);
@@ -2338,7 +2560,7 @@ mod tests {
                 lane: 0,
                 ops: VecDeque::from([Pending::new(Vec::new(), Some(hold), Op::Execute(Vec::new()))]),
                 busy: false,
-                in_flight_given: None,
+                in_flight_given: None, suspended: false,
             },
         );
         assert!(order.holding(&order.lines[&7]).is_none());

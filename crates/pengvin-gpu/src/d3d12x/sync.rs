@@ -100,6 +100,9 @@ struct Kept {
     gone: bool,
     discarded: bool,
     things: Vec<Box<dyn Any + Send>>,
+    // Unlike ordinary holds, allocator generations also own the command
+    // handle. Keep these until generation cleanup has removed handle indexes.
+    cleanup_holds: Vec<Box<dyn Any + Send>>,
 }
 
 struct Retired {
@@ -478,6 +481,19 @@ fn record_zeros(cmd: VkCommandBuffer, zeros: &[Arc<NativeImage>]) {
     }
 }
 
+/// Metadata-only access for the optional submit witness; never waits for OPEN.
+pub(super) fn witness_recording(cmd: VkCommandBuffer) -> Option<(u64,u64)> {
+    let open = OPEN.try_lock().ok()?;
+    let o = open.get(&cmd).filter(|o| !o.cleanup_pending && o.closed != RECORDING)?;
+    Some((o.turn,o.closed))
+}
+
+/// Existing cached timeline only. Does not initialize clocks or query Vulkan.
+pub(super) fn witness_clock(lane: usize) -> Option<(VkSemaphore,u64)> {
+    let clock = CLOCKS.get()?.as_ref()?.lanes.get(lane)?;
+    Some((clock.sem,clock.completed.load(Ordering::Acquire)))
+}
+
 pub(crate) fn opened(cmd: VkCommandBuffer) -> u64 {
     if cmd == 0 {
         return 0;
@@ -607,6 +623,17 @@ pub(crate) fn hold<T: Send + 'static>(cmd: VkCommandBuffer, thing: T) {
         return;
     }
     KEPT.lock().unwrap_or_else(|e| e.into_inner()).entry(cmd).or_default().things.push(Box::new(thing));
+}
+
+pub(crate) fn hold_until_recording_cleanup<T: Send + 'static>(cmd: VkCommandBuffer, thing: T) {
+    debug_assert_ne!(cmd, 0);
+    KEPT.lock().unwrap_or_else(|e| e.into_inner()).entry(cmd).or_default().cleanup_holds.push(Box::new(thing));
+}
+
+pub(crate) fn allocator_has_deferred(cmds: &[VkCommandBuffer]) -> bool {
+    if cmds.is_empty() || DEFERRED_PENDING.load(Ordering::Acquire) == 0 { return false; }
+    let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    cmds.iter().any(|c| kept.get(c).is_some_and(|k| k.pending != 0 || k.submitting != 0))
 }
 
 fn release(freed: Vec<Kept>) {
@@ -906,7 +933,7 @@ fn forget_locked(cmds: &[VkCommandBuffer], sent: bool, cleanup: pengvin_probe::M
             ended.extend(open.remove(c).and_then(|o| o.scratch));
             if let Some(k) = kept.remove(c) {
                 removed_pending += k.pending + k.submitting;
-                if !k.things.is_empty() {
+                if !k.things.is_empty() || !k.cleanup_holds.is_empty() {
                     freed.push(k);
                 }
             }
@@ -1439,10 +1466,15 @@ fn finish_submit(
                 } else {
                     gone_abandoned.push((*c, recording.turn));
                 }
-                if let Some(k) = kept.remove(c)
-                    && !k.things.is_empty()
-                {
-                    freed.push(k);
+                // A quarantine owns the handle itself: do not release it before
+                // forget_generation removes SENT/OPEN/readback state. Ordinary
+                // holds retain their original retirement timing.
+                if k.cleanup_holds.is_empty() {
+                    if let Some(k) = kept.remove(c)
+                        && !k.things.is_empty()
+                    {
+                        freed.push(k);
+                    }
                 }
             }
         }
@@ -1454,6 +1486,92 @@ fn finish_submit(
     drop(ended);
     release(freed);
     (gone_abandoned, gone_discarded)
+}
+
+/// Cancel one Execute occurrence known not to have been accepted. The queue
+/// owns the occurrence and calls this only once on removal. A lost device is
+/// not proof of safe cancellation; its uncertain sends remain quarantined.
+pub(crate) fn cancel_deferred(cmds: &[VkCommandBuffer]) {
+    if cmds.is_empty() || DEFERRED_PENDING.load(Ordering::Acquire) == 0 { return; }
+    let (abandoned, discarded) = {
+        let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dec = 0usize;
+        let mut abandoned = Vec::new();
+        let mut discarded = Vec::new();
+        for &cmd in cmds {
+            let Some(k) = kept.get_mut(&cmd) else { continue; };
+            if k.pending == 0 { continue; }
+            k.pending -= 1;
+            dec += 1;
+            if k.gone && k.pending == 0 && k.submitting == 0 {
+                let recording = open.entry(cmd).or_insert_with(|| Open {
+                    closed: RECORDING,
+                    turn: OPENED.fetch_add(1, Ordering::AcqRel) + 1,
+                    cleanup_pending: true,
+                    scratch: None,
+                });
+                recording.cleanup_pending = true;
+                if k.discarded { discarded.push((cmd, recording.turn)); }
+                else { abandoned.push((cmd, recording.turn)); }
+            }
+        }
+        if dec != 0 { DEFERRED_PENDING.fetch_sub(dec, Ordering::Release); }
+        (abandoned, discarded)
+    };
+    // Generation cleanup discards unsubmitted readbacks without fabricating
+    // a submit point. Retired holds still wait on previously accepted LAST.
+    forget_generation(&abandoned, true, false);
+    forget_generation(&discarded, true, true);
+}
+
+#[cfg(test)]
+pub(crate) fn cleanup_hold_for_test<T: Send + Sync + 'static>(cmd: VkCommandBuffer) -> Option<Arc<T>> {
+    let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    kept.get(&cmd)?.cleanup_holds.iter().find_map(|t| t.downcast_ref::<Arc<T>>().cloned())
+}
+
+#[cfg(test)]
+pub(crate) fn begin_reserved_for_test(cmd: VkCommandBuffer, lane: usize, value: u64) -> Vec<VkCommandBuffer> {
+    begin_submit(&[cmd], lane, value)
+}
+
+#[cfg(test)]
+pub(crate) fn finish_reserved_for_test(moved: &[VkCommandBuffer], lane: usize, point: (VkSemaphore, u64), ok: bool) {
+    if !ok {
+        finish_submit(moved, lane, point.1, false);
+        return;
+    }
+    LAST[lane].fetch_max(point.1, Ordering::SeqCst);
+    record_points(&mut SENT.lock().unwrap_or_else(|e| e.into_inner()), moved, lane, point.1);
+    complete_submitted_cmds(moved, moved, lane, point, || {});
+}
+
+#[cfg(test)]
+pub(crate) fn cleanup_retirement_for_test<T: Send + Sync + 'static>(
+    needle: &std::sync::Weak<T>, done: Option<Points>,
+) -> Vec<Points> {
+    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut points = Vec::new();
+    let mut drop_after = Vec::new();
+    let mut i = 0;
+    while i < retired.len() {
+        let ours = retired[i]._thing.downcast_ref::<Vec<Kept>>().is_some_and(|ks|
+            ks.iter().flat_map(|k| &k.cleanup_holds).any(|t|
+                t.downcast_ref::<Arc<T>>().is_some_and(|a| std::sync::Weak::ptr_eq(needle, &Arc::downgrade(a)))));
+        if ours {
+            points.push(retired[i].points);
+            if done.is_some_and(|d| retired[i].points.iter().zip(d).all(|(&p, d)| p <= d)) {
+                drop_after.push(retired.swap_remove(i));
+                continue;
+            }
+        }
+        i += 1;
+    }
+    RETIRED_COUNT.store(retired.len(), Ordering::SeqCst);
+    drop(retired);
+    drop(drop_after);
+    points
 }
 
 fn complete_submitted_cmds(
@@ -1695,6 +1813,24 @@ fn image_barriers(inits: &[ImageInit]) -> Vec<VkImageMemoryBarrier2> {
             },
         })
         .collect()
+}
+
+/// A suspend marker inspects accepted points in already initialized clocks.
+/// Present uses the graphics lane; DMA can submit a dependent retile to the
+/// prologue lane. Urgent retiles have a separate accepted clock. Never
+/// initialize Vulkan or read a merely claimed point while holding ORDER.
+pub(crate) fn existing_suspend_points(lane: usize) -> Option<[(VkSemaphore, u64); 4]> {
+    let clocks = CLOCKS.get()?.as_ref()?;
+    let vk = backend::initialized()?;
+    let clock = clocks.lanes.get(lane)?;
+    let graphics = clocks.lanes.get(GRAPHICS)?;
+    let urgent = vk.kept_lane().and_then(|l| Some((clocks.lanes.get(l)?.sem, LAST[l].load(Ordering::Acquire))));
+    Some([
+        (clock.sem, LAST[lane].load(Ordering::Acquire)),
+        (graphics.sem, LAST[GRAPHICS].load(Ordering::Acquire)),
+        (clocks.prologue_sem, PROLOGUE_LAST.load(Ordering::Acquire)),
+        urgent.unwrap_or((0, 0)),
+    ])
 }
 
 pub(crate) fn last_point(lane: usize) -> Option<(VkSemaphore, u64)> {
@@ -1959,8 +2095,11 @@ fn record_prologue_body(
     mut compacts: Vec<crate::d3d12x::textures::CompactDone>,
     tail: Tail,
     streamed: bool,
-) -> RecordedPrologue {
-    vk.begin_command_buffer(cmd);
+) -> Option<RecordedPrologue> {
+    if !vk.begin_command_buffer(cmd) {
+        clear_urgent_init_pending(&inits);
+        return None;
+    }
     // Placed chunks' copies first: the retiles below may read a chunk placed since the last
     // prologue, from card memory. The upload ends with a barrier.
     let vram = match tail {
@@ -2016,8 +2155,11 @@ fn record_prologue_body(
             }
         }
     }
-    vk.end_command_buffer(cmd);
-    RecordedPrologue {
+    if !vk.end_command_buffer(cmd) {
+        clear_urgent_init_pending(&inits);
+        return None;
+    }
+    Some(RecordedPrologue {
         descriptors_only: descriptors_only && commits.is_some(),
         cmd,
         inits,
@@ -2027,7 +2169,7 @@ fn record_prologue_body(
         commits,
         vram,
         streamed,
-    }
+    })
 }
 
 #[expect(clippy::too_many_arguments, reason = "each is one list the prologue records")]
@@ -2044,11 +2186,18 @@ fn record_prologue_cmd(
 ) -> Option<RecordedPrologue> {
     if p.pools[lane] == VK_NULL_HANDLE {
         p.pools[lane] = vk.create_family_pool(vk.lane_family(lane)).unwrap_or(VK_NULL_HANDLE);
+        if p.pools[lane] == VK_NULL_HANDLE {
+            clear_urgent_init_pending(&inits);
+            return None;
+        }
     }
     let cmd = match p.spare.iter().position(|&(l, _, at)| l == lane && at <= done_lane) {
         Some(i) => {
             let (_, cmd, _) = p.spare.swap_remove(i);
-            vk.reset_command_buffer(cmd);
+            if !vk.reset_command_buffer(cmd) {
+                clear_urgent_init_pending(&inits);
+                return None;
+            }
             cmd
         }
         None => match vk.allocate_command_buffer(p.pools[lane], false) {
@@ -2061,7 +2210,7 @@ fn record_prologue_cmd(
     };
     let streamed = matches!(tail, Tail::Prologue | Tail::Streamed);
     debug_assert!(!(streamed && vk.lane_is_dma(lane)), "a prologue on DMA lane {lane}");
-    Some(record_prologue_body(vk, cmd, inits, zeros, retiles, compacts, tail, streamed))
+    record_prologue_body(vk, cmd, inits, zeros, retiles, compacts, tail, streamed)
 }
 
 fn record_urgent_cmd(
@@ -2075,11 +2224,18 @@ fn record_urgent_cmd(
 ) -> Option<RecordedPrologue> {
     if up.pool == VK_NULL_HANDLE {
         up.pool = vk.create_family_pool(vk.lane_family(lane)).unwrap_or(VK_NULL_HANDLE);
+        if up.pool == VK_NULL_HANDLE {
+            clear_urgent_init_pending(&inits);
+            return None;
+        }
     }
     let cmd = match up.spare.iter().position(|&(_, at)| at <= done_lane) {
         Some(i) => {
             let (cmd, _) = up.spare.swap_remove(i);
-            vk.reset_command_buffer(cmd);
+            if !vk.reset_command_buffer(cmd) {
+                clear_urgent_init_pending(&inits);
+                return None;
+            }
             cmd
         }
         None => match vk.allocate_command_buffer(up.pool, false) {
@@ -2090,7 +2246,7 @@ fn record_urgent_cmd(
             }
         },
     };
-    Some(record_prologue_body(
+    record_prologue_body(
         vk,
         cmd,
         inits,
@@ -2099,7 +2255,7 @@ fn record_urgent_cmd(
         Vec::new(),
         Tail::Urgent(copies),
         false,
-    ))
+    )
 }
 
 fn submit_standalone_prologue(
@@ -2238,7 +2394,9 @@ pub(crate) fn send_streamed_now() -> Result<(), VkResult> {
     let done = completed_lanes(clocks);
     let lane = work_lane(clocks, &done, GRAPHICS);
     let Some(rec) = record_prologue_cmd(vk, &mut p, lane, done[lane], Vec::new(), Vec::new(), Vec::new(), Vec::new(), Tail::Streamed) else {
-        return Ok(());
+        drop(p);
+        super::report_failure("streamed prologue recording failed", false);
+        return Err(VK_ERROR_INITIALIZATION_FAILED);
     };
     let streamed = submit_standalone_prologue(clocks, vk, &mut p, lane, rec, None)?;
     drop(p);
@@ -2281,7 +2439,8 @@ fn flush_after_dma(clocks: &'static Clocks, vk: &backend::VkBackend, from: usize
     };
     let tail = Tail::Prologue;
     let Some(rec) = record_prologue_cmd(vk, &mut p, lane, done[lane], inits, zeros, retiles, Vec::new(), tail) else {
-        return Ok(());
+        // The DMA send was accepted. Keep its point and fence ownership.
+        return Err(VK_ERROR_INITIALIZATION_FAILED);
     };
     URGENT_QUEUE.sync_before_submit(popped_batch, rec.commits.is_some());
     let streamed = submit_standalone_prologue(clocks, vk, &mut p, lane, rec, Some(after))?;
@@ -2695,7 +2854,8 @@ fn submit_urgent_batch(
                 order.urgent_failed(handle);
             }
         }
-        note_urgent(&URGENT_FALLBACKS, "fallback");
+        finish.finish();
+        super::report_failure("urgent prologue recording failed after slot staging", false);
         return;
     };
 
@@ -2785,7 +2945,7 @@ pub(crate) fn submit_tracked_signal(
     waits: &[(VkSemaphore, u64)],
     signal: (VkSemaphore, u64),
 ) -> Result<Option<(VkSemaphore, u64)>, VkResult> {
-    submit_inner(lane, &[], waits, &[signal], true, Vec::new(), false, None, false, None, None)
+    submit_inner(lane, &[], waits, &[signal], true, Vec::new(), false, None, false, None, None, None)
 }
 
 pub(crate) fn submit(
@@ -2794,7 +2954,23 @@ pub(crate) fn submit(
     waits: &[(VkSemaphore, u64)],
     signals: &[(VkSemaphore, u64)],
 ) -> Result<Option<(VkSemaphore, u64)>, VkResult> {
-    submit_inner(lane, cmds, waits, signals, false, Vec::new(), false, None, false, None, None)
+    submit_inner(lane, cmds, waits, signals, false, Vec::new(), false, None, false, None, None, None)
+}
+
+/// Distinguish a definitely-unaccepted, historically recoverable failure
+/// from a fatal refusal/lost device and an accepted send followed by an error.
+/// Never synthesize a rider signal for fatal or already accepted work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TitleSubmitDisposition {
+    RecoverableUnaccepted,
+    Terminal,
+    Accepted,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TitleSubmitError {
+    pub(crate) result: VkResult,
+    pub(crate) disposition: TitleSubmitDisposition,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2807,9 +2983,18 @@ pub(crate) fn submit_retaining_fences(
     signal: Option<(VkSemaphore, u64)>,
     mark: Option<crate::frame::PresentMark>,
     feed: QueuedFeed,
-) -> Result<Option<(VkSemaphore, u64)>, VkResult> {
+) -> Result<Option<(VkSemaphore, u64)>, TitleSubmitError> {
     let ordered = !fences.is_empty() || signal.is_some();
-    submit_inner(lane, cmds, waits, signal.as_slice(), ordered, fences, false, staged, true, mark, Some(feed))
+    let mut disposition = TitleSubmitDisposition::RecoverableUnaccepted;
+    submit_inner(lane, cmds, waits, signal.as_slice(), ordered, fences, false, staged, true, mark, Some(feed), Some(&mut disposition))
+        .map_err(|result| {
+            // Includes device loss in pre-submit work. An accepted send stays
+            // accepted even if a later DMA retile flush reports device loss.
+            if result == -4 && disposition != TitleSubmitDisposition::Accepted {
+                disposition = TitleSubmitDisposition::Terminal;
+            }
+            TitleSubmitError { result, disposition }
+        })
 }
 
 pub(crate) fn submit_present(
@@ -2818,7 +3003,7 @@ pub(crate) fn submit_present(
     fences: Vec<super::fence::FenceRef>,
     feed: QueuedFeed,
 ) -> Result<Option<(VkSemaphore, u64)>, VkResult> {
-    submit_inner(lane, &[], waits, &[], !fences.is_empty(), fences, true, None, false, None, Some(feed))
+    submit_inner(lane, &[], waits, &[], !fences.is_empty(), fences, true, None, false, None, Some(feed), None)
 }
 
 fn can_inline_prologue(
@@ -2831,6 +3016,30 @@ fn can_inline_prologue(
     !lane_is_dma
         && ((must_graphics && lane == GRAPHICS)
             || (!must_graphics && (lane_idle || inline_always)))
+}
+
+// An Execute popped from the queue can fail before begin_submit; after it
+// was accepted, DMA follow-up work can also fail. Cancellation must know the
+// difference rather than treating the final Result as acceptance evidence.
+struct CancelUnsent<'a> {
+    cmds: &'a [VkCommandBuffer],
+    armed: bool,
+}
+impl Drop for CancelUnsent<'_> {
+    fn drop(&mut self) {
+        if self.armed { cancel_deferred(self.cmds); }
+    }
+}
+
+// A title Execute needs a completion clock for readback staging, upload
+// slabs, query pools and command handle ownership. Reject before Vulkan;
+// without that clock, returning success and discarding recordings would
+// make their staging buffers reusable while the GPU still consumes them.
+fn unclocked_submit<T>(
+    title: bool, staged: bool, submit: impl FnOnce() -> Result<T, VkResult>,
+) -> Result<T, VkResult> {
+    if title || staged { return Err(VK_ERROR_INITIALIZATION_FAILED); }
+    submit()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2846,8 +3055,16 @@ fn submit_inner(
     title: bool,
     mark: Option<crate::frame::PresentMark>,
     feed: Option<QueuedFeed>,
+    mut title_disposition: Option<&mut TitleSubmitDisposition>,
 ) -> Result<Option<(VkSemaphore, u64)>, VkResult> {
+    let mut cancel = CancelUnsent { cmds, armed: title };
     let Some(vk) = backend::get() else {
+        if title {
+            if let Some(d) = title_disposition.as_deref_mut() {
+                *d = TitleSubmitDisposition::Terminal;
+            }
+            return Err(VK_ERROR_INITIALIZATION_FAILED);
+        }
         return Ok(None);
     };
     let _named = super::sends::naming(if present {
@@ -2858,20 +3075,22 @@ fn submit_inner(
         super::sends::Kind::Title
     });
     let Some(clocks) = clocks() else {
-        if staged.is_some() {
-            tracing::error!("cannot submit an A8 copy without a completion clock");
-            return Err(-3);
+        if title || staged.is_some() {
+            if let Some(d) = title_disposition.as_deref_mut() {
+                *d = TitleSubmitDisposition::Terminal;
+            }
+            tracing::error!("refusing title or staged submission without completion clocks");
+            crate::d3d12x::report_failure("title submission refused: completion clocks unavailable", false);
         }
-        crate::host_rt::submitting(lane, cmds, 0);
-        if title && !cmds.is_empty()
-            && let Some(mark) = mark
-        {
-            crate::frame::record_title_submission(mark, lane == GRAPHICS, None);
-        }
-        vk.queue_submit2(lane, cmds, waits, signals)?;
-        super::readback::discard_cmds(cmds);
-        super::fence::track_submitted_fences(wait_fences, None);
-        return Ok(None);
+        // CancelUnsent remains armed for title work. The closure is invoked
+        // only for non-title internal work, preserving its prior fallback.
+        return unclocked_submit(title, staged.is_some(), || {
+            crate::host_rt::submitting(lane, cmds, 0);
+            vk.queue_submit2(lane, cmds, waits, signals)?;
+            super::readback::discard_cmds(cmds);
+            super::fence::track_submitted_fences(wait_fences, None);
+            Ok(None)
+        });
     };
     let lane = lane.min(clocks.lanes.len() - 1);
     let prefixed;
@@ -2959,7 +3178,13 @@ fn submit_inner(
                 }
             } else {
                 drop(p);
-                URGENT_QUEUE.wait_batch_submitted(wait_urgent_batch);
+                // Work was consumed while preparing this prologue. Never submit
+                // its dependent commands or synthesize a rider signal.
+                if let Some(d) = title_disposition.as_deref_mut() {
+                    *d = TitleSubmitDisposition::Terminal;
+                }
+                super::report_failure("required queue prologue recording failed", false);
+                return Err(VK_ERROR_INITIALIZATION_FAILED);
             }
         }
     }
@@ -3035,6 +3260,10 @@ fn submit_inner(
     let sent_res;
     let mut inline_retire = None;
     let mut inline_streamed = None;
+    // Once reserved, a panic/error before the actual outcome must not
+    // cancel another queued occurrence. Rearm only after definite failure
+    // restores this occurrence's pending count.
+    cancel.armed = false;
     clocks.lanes[lane].claimed.store(value, Ordering::Release);
     let submitting = begin_submit(cmds, lane, value);
 
@@ -3118,10 +3347,14 @@ fn submit_inner(
     if let Some(streamed) = inline_streamed {
         streamed_submitted(streamed);
     }
-    if sent_res.is_err() {
+    if let Err(res) = &sent_res {
         finish_submit(&submitting, lane, value, false);
+        cancel.armed = title && *res != -4;
     }
     sent_res?;
+    if let Some(d) = title_disposition.as_deref_mut() {
+        *d = TitleSubmitDisposition::Accepted;
+    }
     if let Some(work) = transient {
         let mut points = [0; LANES];
         points[lane] = value;
@@ -3204,6 +3437,112 @@ mod tests {
             *said.lock().unwrap(),
             ["recording let go", "clocks.prologue let go"]
         );
+    }
+
+    #[test]
+    fn clock_creation_failure_refuses_title_before_submit_and_discards_only_unsent_readbacks() {
+        let cmd=0x1845_0001;
+        let (copy_id,val_id)=(0x1845_0011,0x1845_0012);
+        let mut copy=vec![0x55u8;16];let mut val=vec![0x77u8;16];
+        opened(cmd);closed(cmd);deferred(&[cmd]);
+        super::super::readback::record_synthetic_for_test(
+            cmd,0x1845_1000,copy_id,copy.as_mut_ptr(),0x1845_2000,val_id,val.as_mut_ptr());
+        discarded_queued(&[cmd]);
+        let called=std::cell::Cell::new(false);
+        {
+            let _cancel=CancelUnsent{cmds:&[cmd],armed:true};
+            // Inject a failed clocks() lookup; the exact production helper
+            // must not invoke the Vulkan-submit/readback-discard closure.
+            let r=unclocked_submit(true,false,||{
+                called.set(true);
+                super::super::readback::discard_cmds(&[cmd]);
+                Ok(())
+            });
+            assert_eq!(r,Err(VK_ERROR_INITIALIZATION_FAILED));
+            assert!(!called.get());
+            assert!(super::super::readback::recorded_on(&[cmd]));
+            assert_eq!(super::super::readback::pooled_counts_for_test(copy_id,val_id),(0,0));
+        }
+        assert!(!allocator_has_deferred(&[cmd]));
+        assert!(!super::super::readback::recorded_on(&[cmd]));
+        assert_eq!(super::super::readback::pooled_counts_for_test(copy_id,val_id),(1,1));
+        super::super::readback::purge_pooled_for_test(copy_id,val_id);
+        assert_eq!(unclocked_submit(false,false,||Ok(7)),Ok(7));
+        assert_eq!(unclocked_submit(false,true,||Ok(7)),Err(VK_ERROR_INITIALIZATION_FAILED));
+    }
+
+    #[test]
+    fn duplicate_deferred_cancel_keeps_submitting_occurrence_until_generation_cleanup() {
+        let cmd=0x1845_0002;
+        opened(cmd);closed(cmd);
+        deferred(&[cmd]);deferred(&[cmd]);
+        let payload=Arc::new(17u64);let weak=Arc::downgrade(&payload);
+        hold_until_recording_cleanup(cmd,payload);
+        discarded_queued(&[cmd]);
+        let moved=begin_submit(&[cmd],1,57);
+        assert_eq!(moved,[cmd]);
+        cancel_deferred(&[cmd]); // other queue removed one occurrence only
+        assert!(allocator_has_deferred(&[cmd]));
+        assert!(cleanup_hold_for_test::<u64>(cmd).is_some());
+        LAST[1].fetch_max(57,Ordering::SeqCst);
+        record_points(&mut SENT.lock().unwrap_or_else(|e|e.into_inner()),&[cmd],1,57);
+        let (abandoned,gone_discarded)=finish_submit(&moved,1,57,true);
+        assert!(abandoned.is_empty() && gone_discarded.len()==1);
+        assert!(!allocator_has_deferred(&[cmd]));
+        // Pause between finish_submit and forget_generation. The owner may
+        // already be dropped; the command owner must be kept by this cleanup.
+        assert!(cleanup_hold_for_test::<u64>(cmd).is_some());
+        assert!(cleanup_retirement_for_test(&weak,None).is_empty());
+        assert!(weak.upgrade().is_some());
+        abandon_list(&mut vec![(cmd,gone_discarded[0].1)]);
+        assert!(cleanup_hold_for_test::<u64>(cmd).is_some());
+        forget_generation(&gone_discarded,true,true);
+        let pts=cleanup_retirement_for_test(&weak,None);
+        assert_eq!(pts.len(),1);assert!(pts[0][1]>=57);
+        let mut early=[u64::MAX;LANES];early[1]=pts[0][1]-1;
+        cleanup_retirement_for_test(&weak,Some(early));
+        assert!(weak.upgrade().is_some());
+        cleanup_retirement_for_test(&weak,Some([u64::MAX;LANES]));
+        assert!(weak.upgrade().is_none());
+        let new_turn=opened(cmd);
+        deferred(&[cmd]);
+        assert_ne!(new_turn,gone_discarded[0].1);
+        forget_generation(&gone_discarded,true,true); // stale cleanup cannot remove new turn
+        assert!(allocator_has_deferred(&[cmd]));
+        cancel_deferred(&[cmd]);discarded(&[cmd]);
+    }
+
+    #[test]
+    fn accepted_dma_followup_error_does_not_cancel_next_execute_and_lost_reservation_retains() {
+        let cmd=0x1845_0003;
+        opened(cmd);closed(cmd);deferred(&[cmd]);deferred(&[cmd]);
+        let payload=Arc::new(19u64);let weak=Arc::downgrade(&payload);
+        hold_until_recording_cleanup(cmd,payload);
+        discarded_queued(&[cmd]);
+        let first=begin_submit(&[cmd],0,63);
+        LAST[0].fetch_max(63,Ordering::SeqCst);
+        record_points(&mut SENT.lock().unwrap_or_else(|e|e.into_inner()),&[cmd],0,63);
+        {
+            // Production guard is disarmed on reservation and remains
+            // disarmed on accepted submit even if later DMA retile fails.
+            let _cancel=CancelUnsent{cmds:&[cmd],armed:false};
+            complete_submitted_cmds(&[cmd],&first,0,(1,63),||{});
+            let _:Result<(),VkResult>=Err(-3); // post-acceptance follow-up error
+        }
+        assert!(allocator_has_deferred(&[cmd]));
+        assert!(cleanup_hold_for_test::<u64>(cmd).is_some());
+        let pending=begin_submit(&[cmd],1,900001);
+        {
+            let _cancel=CancelUnsent{cmds:&[cmd],armed:false};
+            finish_submit(&pending,1,900001,false); // device loss, uncertain
+        }
+        assert!(allocator_has_deferred(&[cmd]));
+        assert!(cleanup_retirement_for_test(&weak,None).is_empty());
+        assert!(weak.upgrade().is_some(),"device loss never authorizes recycling");
+        // Synthetic test teardown only: this fixture did not execute GPU work.
+        cancel_deferred(&[cmd]);
+        cleanup_retirement_for_test(&weak,Some([u64::MAX;LANES]));
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

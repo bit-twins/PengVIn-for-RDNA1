@@ -50,6 +50,16 @@ pub(super) struct QuerySlab {
     next: u32,
 }
 
+#[cfg(test)]
+pub(super) fn query_sentinel_for_test(pool: VkQueryPool, next: u32) -> QuerySlab {
+    QuerySlab { counter: Counter::Occlusion, pool, size: OCCLUSION_SLOTS, next }
+}
+
+#[cfg(test)]
+pub(super) fn query_sentinel_state_for_test(slab: &QuerySlab) -> (VkQueryPool, u32) {
+    (slab.pool, slab.next)
+}
+
 pub(super) type Slot = (VkQueryPool, u32);
 
 struct Active {
@@ -356,10 +366,14 @@ pub(super) fn reset_query_pools(pool: &mut AllocatorPool) {
 }
 
 pub(super) fn destroy_query_pools(pool: &mut AllocatorPool) {
+    destroy_query_slabs(&mut pool.query_pools);
+}
+
+pub(super) fn destroy_query_slabs(slabs: &mut Vec<QuerySlab>) {
     let Some(vk) = backend::get() else {
         return;
     };
-    for slab in pool.query_pools.drain(..) {
+    for slab in slabs.drain(..) {
         vk.destroy_query_pool(slab.pool);
     }
 }
@@ -998,26 +1012,23 @@ impl CommandList {
 
     pub(super) fn wait_memory(&mut self, at: u64, func: u32, reference: u64, mask: u64, wide: bool) {
         self.run_batch();
-        if !(2..=7).contains(&func) || at == 0 || self.cmd == 0 {
+        if !valid_memory_wait(at, func, self.cmd != 0) {
             return;
         }
-        match crate::d3d12x::queue::Gate::new(at, func, reference, mask, wide) {
-            Some(gate) if self.try_leading_wait(gate) || self.gate(gate) => return,
-            Some(_) => {}
-            None => {
-                static SEEN: std::sync::Once = std::sync::Once::new();
-                SEEN.call_once(|| tracing::error!(at, func, reference, wide, kind = self.kind, "a memory wait at an unaligned address cannot wait on the CPU: it waits on the GPU, and a page-mapping copy handed while it runs waits for it"));
-            }
+        let cpu = cpu_memory_wait(crate::d3d12x::queue::Gate::new(at, func, reference, mask, wide),
+            |gate| self.try_leading_wait(gate) || self.gate(gate));
+        // Never log a failed CPU gate before the provider route or driver outcome is known.
+        // Preserve the fast CPU path: never touch the Vulkan backend if the CPU gate succeeded.
+        let vk = if cpu == CpuWaitOutcome::Taken { None } else { backend::get() };
+        match memory_wait_route(cpu, vk.map(|vk| vk.ctx.host().provider), wide) {
+            MemoryWaitRoute::Cpu => return,
+            MemoryWaitRoute::Refuse(reason) => refuse_memory_wait(at, func, reference, mask, wide, self.kind, reason),
+            MemoryWaitRoute::Card => {}
         }
         self.seg_work = true;
-        let Some(vk) = backend::get() else {
-            return;
+        let Some(vk) = vk else {
+            refuse_memory_wait(at, func, reference, mask, wide, self.kind, "Vulkan backend unavailable");
         };
-        if !can_wait_memory_on_card(vk.ctx.host().provider, wide) {
-            static SKIPPED: std::sync::Once = std::sync::Once::new();
-            SKIPPED.call_once(|| tracing::error!(at, func, reference, wide, kind = self.kind, "a memory wait the CPU cannot take is skipped: this host cannot wait on memory on the card"));
-            return;
-        }
         let wait = VkUmWaitTagRADV {
             address: to_gpu_va(at),
             reference,
@@ -1025,12 +1036,19 @@ impl CommandList {
             compareOp: func - 1,
             wide: u32::from(wide),
         };
-        match vk.ctx.cmd_wait_memory(self.cmd, wait) {
-            Ok(_) => {
-                crate::d3d12x::sync::gpu_wait(self.cmd);
+        finish_card_memory_wait(vk.ctx.cmd_wait_memory(self.cmd, wait), || {
+            crate::d3d12x::sync::gpu_wait(self.cmd);
+            // These diagnostics describe a *recorded* fallback only. A failed driver tag must
+            // reach the nonblocking terminal path without waiting for a logger or Once.
+            match cpu {
+                CpuWaitOutcome::Unaligned => {
+                    static SEEN: std::sync::Once = std::sync::Once::new();
+                    SEEN.call_once(|| tracing::error!(at, func, reference, wide, kind = self.kind, "a memory wait at an unaligned address cannot wait on the CPU: it waits on the GPU, and a page-mapping copy handed while it runs waits for it"));
+                }
+                CpuWaitOutcome::CutUnavailable => tracing::error!(at, func, reference, mask, wide, kind = self.kind, "a memory wait has no command buffer to continue in: it waits on the GPU"),
+                CpuWaitOutcome::Taken => {}
             }
-            Err(why) => tracing::error!(%why, at, func, reference, wide, "memory wait not recorded"),
-        }
+        }, at, func, reference, mask, wide, self.kind);
     }
 
     fn run_records(&mut self, kernel: Kernel, args: &[u8], max: u32) -> bool {
@@ -1487,6 +1505,316 @@ pub(super) extern "win64" fn wait64(this: This, at: u64, func: u32, reference: u
 
 const fn can_wait_memory_on_card(provider: crate::vk::host::ProviderFacts, wide: bool) -> bool {
     if wide { provider.wide_memory_waits_on_card } else { provider.memory_waits_on_card }
+}
+
+const fn valid_memory_wait(at: u64, func: u32, recording: bool) -> bool {
+    func >= 2 && func <= 7 && at != 0 && recording
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CpuWaitOutcome {
+    Taken,
+    Unaligned,
+    CutUnavailable,
+}
+
+fn cpu_memory_wait(gate: Option<crate::d3d12x::queue::Gate>, take: impl FnOnce(crate::d3d12x::queue::Gate)->bool) -> CpuWaitOutcome {
+    match gate {
+        None => CpuWaitOutcome::Unaligned,
+        Some(gate) if take(gate) => CpuWaitOutcome::Taken,
+        Some(_) => CpuWaitOutcome::CutUnavailable,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemoryWaitRoute {
+    Cpu,
+    Card,
+    Refuse(&'static str),
+}
+
+const fn memory_wait_route(cpu: CpuWaitOutcome, provider: Option<crate::vk::host::ProviderFacts>, wide: bool) -> MemoryWaitRoute {
+    if matches!(cpu,CpuWaitOutcome::Taken) {
+        return MemoryWaitRoute::Cpu;
+    }
+    match provider {
+        Some(provider) if can_wait_memory_on_card(provider, wide) => MemoryWaitRoute::Card,
+        Some(_) => MemoryWaitRoute::Refuse(match cpu {
+            CpuWaitOutcome::Unaligned => "unaligned CPU gate; host lacks required card memory wait",
+            CpuWaitOutcome::CutUnavailable => "CPU gate cut unavailable; host lacks required card memory wait",
+            CpuWaitOutcome::Taken => unreachable!(),
+        }),
+        None => MemoryWaitRoute::Refuse(match cpu {
+            CpuWaitOutcome::Unaligned => "unaligned CPU gate; Vulkan backend unavailable",
+            CpuWaitOutcome::CutUnavailable => "CPU gate cut unavailable; Vulkan backend unavailable",
+            CpuWaitOutcome::Taken => unreachable!(),
+        }),
+    }
+}
+
+/// Only successful driver recording may notify the GPU-wait tracker and continue.
+fn finish_card_memory_wait<E: std::fmt::Display>(recorded: Result<(), E>, notify: impl FnOnce(), at: u64, func: u32, reference: u64, mask: u64, wide: bool, kind: u32) {
+    match recorded {
+        Ok(()) => notify(),
+        Err(why) => refuse_memory_wait(at, func, reference, mask, wide, kind, why),
+    }
+}
+
+/// Open an independent nonblocking writer to the *same* stderr pipe/FIFO. Never use dup/fcntl
+/// F_SETFL: those would change the open-file description shared by other threads/processes.
+/// Do not write to regular files/TTYs here: O_NONBLOCK is not a guaranteed bound for those.
+fn terminal_diagnostic_pipe(path: &std::ffi::CStr) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::{FromRawFd, AsRawFd};
+    // SAFETY: zeroed stat structs are valid outputs; open has no O_CREAT argument. The new fd,
+    // when valid, is independently owned and closes on every return from this helper.
+    unsafe {
+        let mut original:libc::stat=std::mem::zeroed();
+        if libc::fstat(libc::STDERR_FILENO,&mut original)!=0 || original.st_mode&libc::S_IFMT!=libc::S_IFIFO { return None; }
+        let fd=libc::open(path.as_ptr(),libc::O_WRONLY|libc::O_NONBLOCK|libc::O_CLOEXEC|libc::O_NOCTTY);
+        if fd<0 { return None; }
+        let fd=std::os::fd::OwnedFd::from_raw_fd(fd);
+        let mut opened:libc::stat=std::mem::zeroed();
+        if libc::fstat(fd.as_raw_fd(),&mut opened)!=0 || opened.st_mode&libc::S_IFMT!=libc::S_IFIFO ||
+            (original.st_dev,original.st_ino)!=(opened.st_dev,opened.st_ino) { return None; }
+        let flags=libc::fcntl(fd.as_raw_fd(),libc::F_GETFL);
+        if flags<0 || flags&libc::O_NONBLOCK==0 { return None; }
+        Some(fd)
+    }
+}
+
+struct TerminalDiagnostic { bytes:[u8;512], len:usize }
+impl std::fmt::Write for TerminalDiagnostic {
+    fn write_str(&mut self,s:&str)->std::fmt::Result {
+        let n=s.len().min(self.bytes.len()-self.len);
+        self.bytes[self.len..self.len+n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len+=n;
+        Ok(())
+    }
+}
+
+fn emit_terminal_diagnostic(at:u64,func:u32,reference:u64,mask:u64,wide:bool,kind:u32,reason:impl std::fmt::Display) {
+    use std::{fmt::Write,os::fd::AsRawFd};
+    let Some(fd)=terminal_diagnostic_pipe(c"/proc/self/fd/2") else { return; };
+    let mut message=TerminalDiagnostic{bytes:[0;512],len:0};
+    let _=writeln!(message,"PENGVIN_MEMORY_WAIT_UNREPRESENTABLE: at={at:#x} func={func} reference={reference:#x} mask={mask:#x} wide={wide} kind={kind}: {reason}");
+    // A reader may vanish after reopen. Block SIGPIPE only on this terminal thread, avoiding
+    // signal death instead of exit(1). The process terminates immediately after this helper.
+    // SAFETY: valid sigset storage; pthread_sigmask is thread-local. No shared fd flags mutate.
+    unsafe {
+        let mut mask:libc::sigset_t=std::mem::zeroed();
+        if libc::sigemptyset(&mut mask)!=0 || libc::sigaddset(&mut mask,libc::SIGPIPE)!=0 ||
+            libc::pthread_sigmask(libc::SIG_BLOCK,&mask,std::ptr::null_mut())!=0 { return; }
+        // Exactly one <=512 byte nonblocking pipe write, below Linux PIPE_BUF. Full pipe, no
+        // reader, EINTR, or any error: drop the optional diagnostic; never wait/retry.
+        let _=libc::write(fd.as_raw_fd(),message.bytes.as_ptr().cast(),message.len);
+    }
+}
+
+/// WaitMemory has a void guest ABI; dropping its list or returning would allow later Execute/Signal
+/// to pass the unrepresented dependency. Stop rather than inventing a CPU read or GPU spin.
+/// Normal exit joins Vulkan workers (fence watcher, list resetter, image memory), possibly needing
+/// locks held by the recording thread. Skip those handlers and any unsafe/blocking diagnostics.
+#[cold]
+fn refuse_memory_wait(at: u64, func: u32, reference: u64, mask: u64, wide: bool, kind: u32, reason: impl std::fmt::Display) -> ! {
+    emit_terminal_diagnostic(at,func,reference,mask,wide,kind,reason);
+    // SAFETY: _exit terminates the whole process without atexit joins or guest ABI unwind.
+    unsafe { libc::_exit(1) }
+}
+
+#[cfg(test)]
+mod fail_closed_wait_tests {
+    use super::*;
+    use crate::d3d12x::queue::Gate;
+    use crate::vk::host::ProviderFacts;
+
+    fn provider(narrow: bool, wide: bool) -> ProviderFacts {
+        ProviderFacts { memory_waits_on_card:narrow, wide_memory_waits_on_card:wide, rect_lists_on_card:false, quad_mask_on_card:false, shows_device_memory:false }
+    }
+
+    #[test]
+    fn valid_waits_preserve_supported_routes_and_refuse_unrepresentable_dependencies() {
+        for func in 0..=9 {
+            for (at, recording) in [(0,false),(0,true),(0x1000,false),(0x1000,true),(0x1004,true),(0x1002,true)] {
+                assert_eq!(valid_memory_wait(at,func,recording), (2..=7).contains(&func)&&at!=0&&recording);
+            }
+        }
+        let narrow=provider(true,false); // GFX10.1
+        let both=provider(true,true);
+        let neither=provider(false,false);
+        for wide in [false,true] {
+            for at in [0x1000,0x1004,0x1002] {
+                let gate=Gate::new(at,3,1,u64::MAX,wide);
+                assert_eq!(gate.is_some(),at % (if wide {8}else{4})==0);
+                for cpu_taken in [false,true] {
+                    if cpu_taken && gate.is_none() { continue; }
+                    for caps in [None,Some(narrow),Some(both),Some(neither)] {
+                        let mut called=0;
+                        let cpu=cpu_memory_wait(gate, |_| { called+=1; cpu_taken });
+                        assert_eq!(called,usize::from(gate.is_some()));
+                        assert_eq!(cpu,if gate.is_none(){CpuWaitOutcome::Unaligned}else if cpu_taken{CpuWaitOutcome::Taken}else{CpuWaitOutcome::CutUnavailable});
+                        let route=memory_wait_route(cpu,caps,wide);
+                        if cpu_taken {assert_eq!(route,MemoryWaitRoute::Cpu);}
+                        else if caps.is_some_and(|p| if wide {p.wide_memory_waits_on_card}else{p.memory_waits_on_card}) {assert_eq!(route,MemoryWaitRoute::Card);}
+                        else {assert!(matches!(route,MemoryWaitRoute::Refuse(_)));}
+                    }
+                }
+            }
+        }
+    }
+
+
+    #[test]
+    fn card_memory_wait_success_notifies_once() {
+        let mut notified=0;
+        finish_card_memory_wait(Ok::<(),&str>(()),||notified+=1,0x1000,3,1,u64::MAX,false,0);
+        assert_eq!(notified,1);
+    }
+
+    static BLOCKED_WORKER: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
+
+    extern "C" fn join_worker_at_exit() {
+        eprintln!("UNSAFE_ATEXIT_JOIN_ENTERED");
+        if let Some(worker)=BLOCKED_WORKER.lock().unwrap().take() { let _=worker.join(); }
+    }
+
+    #[test]
+    fn terminal_wait_refusal_exits_with_stable_diagnostic() {
+        use std::{io::{Read,Write},os::fd::AsRawFd};
+        const CHILD: &str = "PENGVIN_TEST_UNREPRESENTABLE_MEMORY_WAIT_CHILD";
+        if let Some(mode)=std::env::var_os(CHILD) {
+            let (ready_tx,ready_rx)=std::sync::mpsc::sync_channel(0);
+            let worker=std::thread::spawn(move || {
+                ready_tx.send(()).unwrap();
+                loop { std::thread::park(); }
+            });
+            ready_rx.recv().unwrap();
+            *BLOCKED_WORKER.lock().unwrap()=Some(worker);
+            // SAFETY: static C-ABI callback. Ordinary exit would join the permanently parked worker.
+            assert_eq!(unsafe{libc::atexit(join_worker_at_exit)},0);
+            if mode=="driver" {
+                let cpu=cpu_memory_wait(Gate::new(0x1004,3,0x100,u64::MAX,true), |_| panic!("unaligned gate must not call CPU taker"));
+                assert_eq!(memory_wait_route(cpu,Some(provider(true,true)),true),MemoryWaitRoute::Card);
+                finish_card_memory_wait(Err("injected cmd_wait_memory failure"),||eprintln!("UNSAFE_GPU_WAIT_NOTIFY_OR_FALLBACK_DIAGNOSTIC"),0x1004,3,0x100,u64::MAX,true,0);
+                eprintln!("UNSAFE_EXECUTE_SIGNAL_AFTER_WAIT");
+                std::process::exit(9);
+            }
+            if mode=="saturated" {
+                let flags=unsafe{libc::fcntl(libc::STDERR_FILENO,libc::F_GETFL)};
+                assert!(flags>=0 && flags&libc::O_NONBLOCK==0,"test requires blocking stderr");
+                let fd=terminal_diagnostic_pipe(c"/proc/self/fd/2").expect("independent nonblocking stderr");
+                assert_eq!(unsafe{libc::fcntl(libc::STDERR_FILENO,libc::F_GETFL)},flags);
+                assert!(terminal_diagnostic_pipe(c"/proc/self/nonexistent-stderr").is_none());
+                assert!(terminal_diagnostic_pipe(c"/proc/self/fd/1").is_none(),"must reject wrong pipe identity");
+                let data=[b'x';4096];
+                let mut n=0usize;
+                for size in [4096,1]{
+                    loop{
+                        let written=unsafe{libc::write(fd.as_raw_fd(),data.as_ptr().cast(),size)};
+                        if written<0{
+                            assert_eq!(std::io::Error::last_os_error().raw_os_error(),Some(libc::EAGAIN));
+                            break;
+                        }
+                        assert!(written>0);
+                        n+=written as usize;
+                    }
+                }
+                assert!(n>0);
+                assert_eq!(unsafe{libc::fcntl(libc::STDERR_FILENO,libc::F_GETFL)},flags);
+                println!("FILLED_BLOCKING_STDERR {n}");
+                std::io::stdout().flush().unwrap();
+            }
+            if mode=="closed_reader" {
+                // Parent drops the stderr read end before releasing this barrier.
+                let mut ready=[0u8;1];
+                std::io::stdin().read_exact(&mut ready).unwrap();
+                assert_eq!(ready,[1]);
+                unsafe{libc::signal(libc::SIGPIPE,libc::SIG_DFL);}
+                // Anonymous-pipe reopen may succeed without a reader: the write must then
+                // safely handle EPIPE rather than letting SIGPIPE replace our exit status.
+                println!("CLOSED_READER_READY");std::io::stdout().flush().unwrap();
+            }
+            if matches!(mode.to_str(),Some("unsupported_stderr"|"regular_stderr")) {
+                assert!(terminal_diagnostic_pipe(c"/proc/self/fd/2").is_none());
+                println!("UNSUPPORTED_STDERR_READY");std::io::stdout().flush().unwrap();
+            }
+            let at=if mode=="failed_cut"{0x1000}else{0x1004};
+            let mut called=0;
+            let cpu=cpu_memory_wait(Gate::new(at,3,0x100,u64::MAX,true), |_| {called+=1;false});
+            assert_eq!(called,usize::from(at%8==0));
+            match memory_wait_route(cpu,Some(provider(true,false)),true){
+                MemoryWaitRoute::Refuse(reason)=>refuse_memory_wait(at,3,0x100,u64::MAX,true,0,reason),
+                _=>panic!("unrepresentable predecessor continued"),
+            }
+        }
+        let name=format!("{}::terminal_wait_refusal_exits_with_stable_diagnostic",module_path!().split_once("::").unwrap().1);
+        for mode in ["unsupported","failed_cut","driver","saturated","closed_reader","unsupported_stderr","regular_stderr"] {
+            let start=std::time::Instant::now();
+            let mut cmd=std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact",&name,"--nocapture"]).env(CHILD,mode)
+                .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+            let regular_path=std::env::temp_dir().join(format!("pengvin-wait-stderr-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+            cmd.stderr(if mode=="regular_stderr" {
+                std::process::Stdio::from(std::fs::OpenOptions::new().create_new(true).write(true).open(&regular_path).unwrap())
+            }else if mode=="unsupported_stderr" {std::process::Stdio::null()}else{std::process::Stdio::piped()});
+            let mut child=cmd.spawn().unwrap();
+            if mode=="closed_reader" {
+                drop(child.stderr.take());
+                child.stdin.take().unwrap().write_all(&[1]).unwrap();
+            }
+            loop {
+                if child.try_wait().unwrap().is_some() { break; }
+                if start.elapsed()>std::time::Duration::from_secs(5) {
+                    let _=child.kill(); let _=child.wait();
+                    panic!("terminal wait refusal hung with active worker: {mode}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // In the saturated case this is the FIRST read: no reader consumed pipe bytes before exit.
+            let child=child.wait_with_output().unwrap();
+            assert_eq!(child.status.code(),Some(1),"{mode}");
+            let stderr=String::from_utf8_lossy(&child.stderr);
+            let stdout=String::from_utf8_lossy(&child.stdout);
+            if mode=="regular_stderr" {
+                let redirected=std::fs::read(&regular_path).unwrap();
+                std::fs::remove_file(&regular_path).unwrap();
+                assert!(redirected.is_empty(),"unsafe terminal diagnostic was written to regular file");
+            }
+            if matches!(mode,"unsupported"|"failed_cut"|"driver"){
+                assert_eq!(stderr.matches("PENGVIN_MEMORY_WAIT_UNREPRESENTABLE").count(),1);
+                assert!(stderr.contains(if mode=="failed_cut"{"at=0x1000"}else{"at=0x1004"})&&stderr.contains("wide=true"));
+                assert!(stderr.contains(match mode {"driver"=>"injected cmd_wait_memory failure","failed_cut"=>"CPU gate cut unavailable",_=>"unaligned CPU gate"}));
+                assert!(!stderr.contains("it waits on the GPU"),"terminal predecessor must not log normal fallback");
+            }else{
+                assert_eq!(stderr.matches("PENGVIN_MEMORY_WAIT_UNREPRESENTABLE").count(),0);
+                if mode=="saturated"{
+                    assert!(stdout.contains("FILLED_BLOCKING_STDERR") && !stderr.is_empty() && stderr.bytes().all(|b|b==b'x'));
+                }else if mode=="closed_reader"{assert!(stdout.contains("CLOSED_READER_READY"));}
+                else{assert!(stdout.contains("UNSUPPORTED_STDERR_READY"));}
+            }
+            for marker in ["UNSAFE_ATEXIT_JOIN_ENTERED","UNSAFE_GPU_WAIT_NOTIFY","UNSAFE_EXECUTE_SIGNAL_AFTER_WAIT"]{
+                assert!(!stderr.contains(marker)&&!stdout.contains(marker),"{mode}: {marker}");
+            }
+            eprintln!("{mode}: terminal status=1 elapsed_ms={}",start.elapsed().as_millis());
+        }
+    }
+
+    #[test]
+    fn unsupported_wait_cannot_release_consumer_before_producer() {
+        // An aligned 64-bit gate may fail to cut; an unaligned one cannot be constructed.
+        // In both cases GFX10.1 cannot represent it on the card. Neither may return success.
+        let gfx10_1=provider(true,false);
+        for at in [0x1000,0x1004] {
+            assert!(valid_memory_wait(at,3,true));
+            let mut called=0;
+            let cpu=cpu_memory_wait(Gate::new(at,3,1,u64::MAX,true), |_| { called+=1; false });
+            assert_eq!(called,usize::from(at%8==0));
+            let reason=if at%8==0 {"CPU gate cut unavailable; host lacks required card memory wait"}else{"unaligned CPU gate; host lacks required card memory wait"};
+            assert_eq!(memory_wait_route(cpu,Some(gfx10_1),true),MemoryWaitRoute::Refuse(reason));
+        }
+        // Positive controls: successful CPU gate or supported 32-bit card route.
+        assert_eq!(memory_wait_route(CpuWaitOutcome::Taken,Some(gfx10_1),true),MemoryWaitRoute::Cpu);
+        assert_eq!(memory_wait_route(CpuWaitOutcome::CutUnavailable,Some(gfx10_1),false),MemoryWaitRoute::Card);
+    }
 }
 
 fn run_each(cmd: VkCommandBuffer, vk: &backend::VkBackend, run: &[Recorded], grids: bool) {

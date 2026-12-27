@@ -5,6 +5,7 @@ pub(crate) mod barriers;
 pub(crate) mod bindless_split;
 pub(crate) mod bound;
 pub(crate) mod last_binds;
+mod submit_witness;
 pub(crate) mod marks;
 pub(crate) mod capture;
 mod c2;
@@ -287,6 +288,7 @@ pub(crate) fn report_failure(why: &'static str, device_lost: bool) {
 
 #[cold]
 fn finish_failure(_claim: FailureClaim, why: &'static str, device_lost: bool) {
+    submit_witness::report(why,device_lost);
     let told = if device_lost {
         let card = accounts::refresh_budget_sample(std::time::Duration::ZERO);
         ram_side_full(why, card.gtt_used, card.gtt_total, crate::um::card_unreached())
