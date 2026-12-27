@@ -1,5 +1,9 @@
 //! Physical chunks the card never reads from its own memory, handed out in RAM
-//! (card memory): external allocations' and texture dictionaries'.
+//! (card memory): external allocations', texture dictionaries' and BVH stores'.
+//!
+//! **BVH stores.** These host-only ray structures receive no card copy. RDNA 1 reads
+//! the title's BVH through window B, and the title rewrites it after placement without
+//! notifying the pager. Route physical chunks to CPU blocks up front, as for dictionaries.
 //!
 //! **Texture dictionaries.** The texture dictionary store's placements are `host_only`: no card
 //! copy is made of them, because the title's textures are read from the title's own memory (our
@@ -65,9 +69,13 @@ pub(super) enum Store {
     External = 0,
     /// The texture dictionary store: chunks placed `host_only`, never copied to the card.
     Txd = 1,
+    /// The ray-tracing structure store, read by RDNA 1 at window B.
+    Bvh = 2,
+    /// The second store placed via the same BVH place function.
+    Bvh2 = 3,
 }
 
-const STORES: usize = 2;
+const STORES: usize = 4;
 
 /// The size of the one physical chunk of `map`, if that is all it holds.
 fn one_physical(map: &[u8]) -> Option<u64> {
@@ -89,19 +97,21 @@ fn in_module(index: u32, first: u32, slots: u32) -> bool {
 
 /// The sizes of the physical chunks of the request of `index` with `map` to hand out in RAM, in
 /// the order the allocator allocates them, and whose store the request is: an external
-/// request's one physical chunk, or every physical chunk of a texture dictionary's request.
+/// request's one physical chunk, or every physical chunk of a dictionary or BVH request.
 /// `ranges` are the stores' (`first`, `slots`), by [`Store`].
 fn in_ram(index: u32, map: &[u8], ranges: [(u32, u32); STORES]) -> Option<(Store, Vec<u64>)> {
-    let (external, txd) = (ranges[Store::External as usize], ranges[Store::Txd as usize]);
+    let external = ranges[Store::External as usize];
     if in_module(index, external.0, external.1) {
         return one_physical(map).map(|size| (Store::External, vec![size]));
     }
-    if !in_module(index, txd.0, txd.1) {
-        return None;
-    }
+    // The verified title stores have disjoint ranges. Preserve the old External/Txd priority.
+    let store = [Store::Txd, Store::Bvh, Store::Bvh2].into_iter().find(|&s| {
+        let (first, slots) = ranges[s as usize];
+        in_module(index, first, slots)
+    })?;
     let virtuals = usize::from(*map.first()?);
     let sizes: Vec<u64> = super::map_chunks(map)?.skip(virtuals).map(|(_, size)| size).collect();
-    (!sizes.is_empty()).then_some((Store::Txd, sizes))
+    (!sizes.is_empty()).then_some((store, sizes))
 }
 
 /// What a chunk allocation took of what its thread announced.
@@ -249,11 +259,13 @@ static STORE_AT: [AtomicUsize; STORES] = [const { AtomicUsize::new(0) }; STORES]
 static STOCK: AtomicUsize = AtomicUsize::new(0);
 
 /// Sets the stores whose requests [`allocating`] looks for (the external allocations' and the
-/// texture dictionaries') and the stock test it runs, before the allocator's first call is
+/// texture dictionaries' and BVH stores') and the stock test, before the allocator's first call is
 /// pointed at [`entry`].
-pub(super) fn set_stock(external: usize, txd: usize, slab_test: usize) {
+pub(super) fn set_stock(external: usize, txd: usize, bvh: [usize; 2], slab_test: usize) {
     STORE_AT[Store::External as usize].store(external, Relaxed);
     STORE_AT[Store::Txd as usize].store(txd, Relaxed);
+    STORE_AT[Store::Bvh as usize].store(bvh[0], Relaxed);
+    STORE_AT[Store::Bvh2 as usize].store(bvh[1], Relaxed);
     STOCK.store(slab_test, Relaxed);
 }
 
@@ -280,7 +292,7 @@ fn store_range(store: Store) -> (u32, u32) {
 
 /// In place of the streaming allocator's first call (`fn(map) -> bool`, whether the map's small
 /// chunks go to the tiny slab), with the request's map: announces the physical chunks of an
-/// external request or a texture dictionary's for this thread's next chunk allocations, clears
+/// external, dictionary or BVH request for this thread's next chunk allocations, clears
 /// what was announced for any other request, then answers as the stock test does.
 extern "win64" fn allocating(map: *const u8) -> u8 {
     // SAFETY: the map of a request (the allocator's one caller passes the request `+8`) of at
@@ -290,7 +302,8 @@ extern "win64" fn allocating(map: *const u8) -> u8 {
         let len = super::map_len(std::slice::from_raw_parts(map, 2)).unwrap();
         (map.sub(REQUEST_MAP).cast::<u32>().read_unaligned(), std::slice::from_raw_parts(map, len))
     };
-    let announced = in_ram(index, bytes, [store_range(Store::External), store_range(Store::Txd)]);
+    let ranges = [Store::External, Store::Txd, Store::Bvh, Store::Bvh2].map(store_range);
+    let announced = in_ram(index, bytes, ranges);
     if let Some((store, _)) = &announced {
         count(*store, ASKED, 1);
     }
@@ -300,6 +313,18 @@ extern "win64" fn allocating(map: *const u8) -> u8 {
     // SAFETY: the stock test, checked with the allocator's code before its call was pointed here.
     let stock: extern "win64" fn(*const u8) -> u8 = unsafe { std::mem::transmute(STOCK.load(Relaxed)) };
     stock(map)
+}
+
+// Use the real classifier and announcer for the owner's independent CPU-backing test.
+// No global/module state is needed, so this can run concurrently with the entry test.
+#[cfg(test)]
+pub(super) fn test_route_single_physical(index: u32, bytes: &[u8]) -> Option<Store> {
+    let next = Next::new();
+    next.announce(in_ram(index, bytes, [(0x5000, 0x200), (0x7000, 0x200), (0xB000, 0x200), (0xD000, 0x200)]));
+    match next.map(bytes) {
+        Taken::InRam(store) => Some(store),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -332,7 +357,7 @@ mod tests {
 
     /// The stores' ranges as the tests lay them out: external from 0x5000, texture dictionaries
     /// from 0x7000, 0x200 slots each.
-    const RANGES: [(u32, u32); STORES] = [(0x5000, 0x200), (0x7000, 0x200)];
+    const RANGES: [(u32, u32); STORES] = [(0x5000, 0x200), (0x7000, 0x200), (0xB000, 0x200), (0xD000, 0x200)];
 
     #[test]
     fn an_index_is_the_stores_from_its_first_for_its_slot_count_flags_aside() {
@@ -374,6 +399,29 @@ mod tests {
         for (name, index, built, want) in cases {
             assert_eq!(in_ram(index, &built, RANGES), want, "{name}");
         }
+    }
+
+    #[test]
+    fn bvh_ranges_include_only_announced_physical_chunks_and_keep_old_policy() {
+        for (index, store) in [(0x8000_B000, Store::Bvh), (0xB1FF, Store::Bvh), (0xD000, Store::Bvh2), (0xD1FF, Store::Bvh2)] {
+            assert_eq!(in_ram(index, &map_of(&[0x1000], &[0x20000, 0x400]), RANGES),
+                Some((store, vec![0x20000, 0x400])));
+            assert_eq!(in_ram(index, &map_of(&[0x1000], &[]), RANGES), None);
+            assert_eq!(in_ram(index, &[0, 1], RANGES), None, "truncated map cannot announce");
+        }
+        for index in [0xAFFF, 0xB200, 0xCFFF, 0xD200, 0x9001] {
+            assert_eq!(in_ram(index, &map_of(&[], &[0x20000]), RANGES), None);
+        }
+        let mut absent = RANGES;
+        absent[Store::Bvh as usize] = (0, 0);
+        assert_eq!(in_ram(0xB000, &map_of(&[], &[0x20000]), absent), None);
+        let mut overlap = RANGES;
+        overlap[Store::Bvh as usize] = RANGES[Store::Txd as usize];
+        assert_eq!(in_ram(0x7000, &map_of(&[], &[0x20000]), overlap), Some((Store::Txd, vec![0x20000])));
+        overlap[Store::Bvh as usize] = RANGES[Store::External as usize];
+        assert_eq!(in_ram(0x5000, &map_of(&[], &[0x20000]), overlap), Some((Store::External, vec![0x20000])));
+        assert_eq!(in_ram(0x5000, &map_of(&[], &[0x1000, 0x20000]), overlap), None,
+            "External's existing one-physical restriction is not overridden");
     }
 
     #[test]
@@ -450,6 +498,8 @@ mod tests {
     /// `+0x10`.
     static EXTERNAL_MODULE: [u32; 6] = [0, 0, 0x5000, 7, 0x200, 0];
     static TXD_MODULE: [u32; 6] = [0, 0, 0x7000, 7, 0x200, 0];
+    static BVH_MODULE: [u32; 6] = [0, 0, 0xB000, 7, 0x200, 0];
+    static BVH2_MODULE: [u32; 6] = [0, 0, 0xD000, 7, 0x200, 0];
 
     /// The stock test's stand-in: tells the map it was given by its first chunk's size.
     extern "win64" fn slab_test(map: *const u8) -> u8 {
@@ -470,7 +520,8 @@ mod tests {
     // The one test on the module's statics (the stores, the counts, the stock function).
     #[test]
     fn from_the_allocators_entry_only_the_announced_stores_chunks_are_handed_out_in_ram() {
-        set_stock(EXTERNAL_MODULE.as_ptr() as usize, TXD_MODULE.as_ptr() as usize, slab_test as *const () as usize);
+        set_stock(EXTERNAL_MODULE.as_ptr() as usize, TXD_MODULE.as_ptr() as usize,
+            [BVH_MODULE.as_ptr() as usize, BVH2_MODULE.as_ptr() as usize], slab_test as *const () as usize);
         // Three of the external store's requests (a physical chunk, a virtual one, another
         // physical one, the first busy) and a streamed resource's request of the first one's very
         // shape.
@@ -529,5 +580,34 @@ mod tests {
             [ASKED, IN_RAM, IN_RAM_TINY, DROPPED, IN_RAM_BYTES].map(|w| of(Store::Txd, w)),
             [1, 2, 1, 0, 0x50300]
         );
+
+        // Exercise the actual ABI entry, map and tiny dispatch for both stores, not just a helper.
+        let bvh = request(0xB004, map_of(&[0x1000], &[0x20000, 0x400]));
+        assert_eq!(enter_the_allocator(&bvh), 0, "unchanged stock slab test");
+        assert_eq!(takes_map(&map(false, 0x1000)), None);
+        assert_eq!(takes_map(&map(true, 0x20000)), Some(Store::Bvh));
+        handed_out_in_ram(Store::Bvh, false, 0x20000);
+        assert_eq!(takes_tiny(0x400, true), Some(Store::Bvh));
+        handed_out_in_ram(Store::Bvh, true, 0x400);
+        let bvh2 = request(0xD010, map_of(&[], &[0x10000]));
+        assert_eq!(enter_the_allocator(&bvh2), 0);
+        assert_eq!(takes_map(&map(true, 0x10000)), Some(Store::Bvh2));
+        handed_out_in_ram(Store::Bvh2, false, 0x10000);
+        assert_eq!(enter_the_allocator(&streamed), 0);
+        assert_eq!(takes_map(&map(true, 0x6000)), None);
+        assert_eq!([ASKED, IN_RAM, IN_RAM_TINY, DROPPED, IN_RAM_BYTES].map(|w| of(Store::Bvh, w)),
+            [1, 1, 1, 0, 0x20400]);
+        assert_eq!([ASKED, IN_RAM, IN_RAM_TINY, DROPPED, IN_RAM_BYTES].map(|w| of(Store::Bvh2, w)),
+            [1, 1, 0, 0, 0x10000]);
+        assert_eq!(of(Store::Txd, ASKED), 1, "BVH requests do not count as Txd");
+        // A mismatched physical or a new unrelated request must not leak a prior BVH announcement.
+        assert_eq!(enter_the_allocator(&bvh), 0);
+        assert_eq!(takes_map(&map(true, 0x9999)), None);
+        assert_eq!(takes_map(&map(true, 0x20000)), None);
+        assert_eq!(of(Store::Bvh, DROPPED), 1);
+        assert_eq!(enter_the_allocator(&bvh2), 0);
+        assert_eq!(enter_the_allocator(&streamed), 0);
+        assert_eq!(takes_map(&map(true, 0x10000)), None);
+        assert_eq!(of(Store::Bvh2, DROPPED), 1);
     }
 }

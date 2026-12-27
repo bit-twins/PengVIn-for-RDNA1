@@ -204,9 +204,9 @@ pub(super) struct Sample {
     /// External allocations: chunks announced to the allocation, handed out in RAM by the map
     /// allocation and by the tiny one, announced and not allocated next
     /// ([`super::external::counts`]).
-    /// Texture dictionaries' physical chunks the same way, and the bytes of each store's handed
-    /// out in RAM (`[external, txd]`).
-    external: [[u64; 5]; 2],
+    /// Texture dictionaries' and BVH stores' physical chunks the same way, and bytes of each
+    /// handed out in RAM (`[external, txd, bvh, bvh2]`).
+    external: [[u64; 5]; 4],
 }
 
 pub(super) fn sample(tally: &Tally, unplaced: (u64, u64), blocks: Blocks) -> Sample {
@@ -297,6 +297,8 @@ pub(super) fn line(s: &Sample, window_ms: u64) -> String {
          external_asked={} external_in_ram={} external_in_ram_tiny={} \
          external_dropped={} \
          txd_asked={} txd_in_ram={} txd_in_ram_tiny={} txd_in_ram_mib={} txd_dropped={} \
+         bvh_asked={} bvh_in_ram={} bvh_in_ram_tiny={} bvh_in_ram_mib={} bvh_dropped={} \
+         bvh2_asked={} bvh2_in_ram={} bvh2_in_ram_tiny={} bvh2_in_ram_mib={} bvh2_dropped={} \
          staged={} staged_kib={} staged_now={} \
          cancelled={} uploads={} upload_mib={} upload_failed={} reuse_waits={} fenced={} \
          unretired={} stale_vram={} maps_unread={} \
@@ -377,6 +379,16 @@ pub(super) fn line(s: &Sample, window_ms: u64) -> String {
         s.external[1][2],
         mib(s.external[1][4]),
         s.external[1][3],
+        s.external[2][0],
+        s.external[2][1],
+        s.external[2][2],
+        mib(s.external[2][4]),
+        s.external[2][3],
+        s.external[3][0],
+        s.external[3][1],
+        s.external[3][2],
+        mib(s.external[3][4]),
+        s.external[3][3],
         c.staged,
         kib(c.staged_bytes),
         c.pending,
@@ -581,7 +593,7 @@ mod tests {
         };
         s.unplaced = (2, 64 << 10);
         s.tally.unplaced_peak_bytes = 128 << 10;
-        s.external = [[6, 3, 2, 1, 0], [40, 90, 12, 2, 3 << 20]];
+        s.external = [[6, 3, 2, 1, 0], [40, 90, 12, 2, 3 << 20], [9, 11, 2, 3, 5 << 20], [4, 6, 1, 0, 7 << 20]];
         s.blocks.backing.vram_reclaimed = 11;
         s.blocks.backing.vram_rebound = 3;
         s.card.slabs_freed = 2;
@@ -600,6 +612,8 @@ mod tests {
             "unplaced_in_vram_now=2", "unplaced_in_vram_kib=64", "unplaced_in_vram_peak_kib=128",
             "external_asked=6", "external_in_ram=3", "external_in_ram_tiny=2", "external_dropped=1",
             "txd_asked=40", "txd_in_ram=90", "txd_in_ram_tiny=12", "txd_in_ram_mib=3", "txd_dropped=2",
+            "bvh_asked=9", "bvh_in_ram=11", "bvh_in_ram_tiny=2", "bvh_in_ram_mib=5", "bvh_dropped=3",
+            "bvh2_asked=4", "bvh2_in_ram=6", "bvh2_in_ram_tiny=1", "bvh2_in_ram_mib=7", "bvh2_dropped=0",
             "staged_kib=4", "reuse_waits=7", "unretired=4", "reclaimed=11", "rebound=3", "slabs_freed=2",
             "drift_chunks=commit:0,host_only:0,map_data:4,post_fixup:0,other:0",
             "hash_drift_kib=commit:8,host_only:0,map_data:0,post_fixup:0,other:0",

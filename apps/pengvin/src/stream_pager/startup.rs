@@ -550,7 +550,7 @@ extern "win64" fn init(window_size: u64, pool_size: u64) -> u64 {
 }
 
 extern "win64" fn alloc_map(_commands: usize, map: *mut u8) -> u64 {
-    // The chunk an external request's or a texture dictionary's allocation announced on this
+    // The chunk an external, dictionary or BVH request announced on this
     // thread: the card never reads it from its own memory, so it goes to a CPU block.
     let ram = if super::ledger::on() {
         // SAFETY: the map the title passed, live for this call.
@@ -585,7 +585,7 @@ extern "win64" fn alloc_map(_commands: usize, map: *mut u8) -> u64 {
         // SAFETY: the map the title passed, live for this call, its destinations just written.
         let bytes = unsafe { std::slice::from_raw_parts(map, resource_map_len(map)) };
         // A map's physical chunks (after its virtual ones) go to blocks in card memory, but an
-        // external allocation's and a texture dictionary's.
+        // external, dictionary and BVH allocations'.
         let virtuals = usize::from(bytes[0]);
         for (i, (at, size)) in super::ledger::map_chunks(bytes).into_iter().enumerate() {
             super::ledger::handed_out(at, size, i >= virtuals && !in_ram);
@@ -853,7 +853,7 @@ extern "win64" fn allocate_tiny(slab: *mut u8, size: u64, _alignment: usize) -> 
     assert!(!slab.is_null(), "NV05 received a null slab");
     let class = unsafe { slab.add(0x30).read() };
     assert!(class <= 1, "NV05 received an unknown slab class");
-    // An external request's or a texture dictionary's tiny chunk, announced on this thread: in a
+    // An external, dictionary or BVH tiny chunk announced on this thread: in a
     // CPU block, as its larger ones are (`alloc_map`).
     let ram = if super::ledger::on() { super::external::takes_tiny(size, class != 0) } else { None };
     let in_ram = ram.is_some();
@@ -870,7 +870,7 @@ extern "win64" fn allocate_tiny(slab: *mut u8, size: u64, _alignment: usize) -> 
         super::external::handed_out_in_ram(store, true, size);
     }
     // A physical tiny chunk is a map's, in a block in card memory as the map's others, but an
-    // external allocation's and a texture dictionary's.
+    // external, dictionary and BVH allocations'.
     super::ledger::handed_out(at, size as usize, class != 0 && !in_ram);
     at
 }
@@ -1149,6 +1149,8 @@ struct ExternalPlan {
     store: usize,
     /// The texture dictionary store, whose requests' physical chunks go to RAM too.
     txd: usize,
+    /// Both verified BVH stores, whose physical chunks must use RAM from allocation.
+    bvh: [usize; 2],
 }
 
 /// What [`install`] places, every byte of it checked against the image before anything is written.
@@ -1217,6 +1219,7 @@ fn plan(hash: &str, image: &dyn pengvin_game::hooks::Image, base: usize) -> anyh
         stock: base + entry.target(),
         store: base + p.external_maps.store(),
         txd: base + p.txd_store.store(),
+        bvh: [base + p.bvh_store.store(), base + p.bvh_store2.store()],
     };
     let vram = VramPlan {
         make_handle_index: base + p.post_fixup_calls[0].target(),
@@ -1244,17 +1247,19 @@ pub(crate) unsafe fn install(
     let v = &plan.vram;
     MAKE_HANDLE_INDEX.store(v.make_handle_index, std::sync::atomic::Ordering::Release);
     super::ledger::set_callers(v.families);
-    super::external::set_stock(v.external.store, v.external.txd, v.external.stock);
+    super::external::set_stock(v.external.store, v.external.txd, v.external.bvh, v.external.stock);
     unsafe { pengvin_loader::replace::replace_all(&plan.entries, &plan.calls) }?;
     tracing::info!(
         "pager vram: external allocations: the streaming allocator's first call at {:#x} \
          ({:#x} -> {:#x}) patched; the physical chunks of the external store's requests (at \
-         {:#x}) and the texture dictionary store's (at {:#x}) go to RAM blocks",
+         {:#x}), the texture dictionary store's (at {:#x}) and BVH stores' (at {:#x} and {:#x}) go to RAM blocks",
         v.external.call,
         v.external.stock,
         super::external::entry(),
         v.external.store,
-        v.external.txd
+        v.external.txd,
+        v.external.bvh[0],
+        v.external.bvh[1]
     );
     unsafe { place_slab_tripwire(base, plan.streamed) }?;
     // SAFETY: the verified retail image at base, before any title thread (this function's
@@ -1423,6 +1428,17 @@ mod tests {
             (0x501_420B, super::super::external::entry(), 0xF_7BD0, 0x764_A920)
         );
         assert_eq!(e.txd - base, 0xAB4_2E88, "the texture dictionary store");
+        assert_eq!(e.bvh.map(|at| at - base), [0x842_08C0, 0x842_0980], "both verified BVH stores");
+        let hooks = pengvin_game::hooks::for_build(hash, &image).unwrap();
+        let place = hooks.place_count.as_ref().unwrap();
+        let sites = [place.bvh_store.init, place.bvh_store.vtable() + 0x18,
+            place.bvh_store2.init, place.bvh_store2.vtable() + 0x18];
+        for at in sites {
+            image.0[at] ^= 1;
+            assert!(plan(hash, &image, base).is_err(), "a changed BVH store byte must refuse startup");
+            image.0[at] ^= 1;
+        }
+        assert!(plan(hash, &image, base).is_ok(), "the original verified bytes still plan successfully");
         // The image as `replace_all` leaves it, each call pointing elsewhere: checked only now, the
         // table refuses it (the launch stopped so before the check moved ahead of the writes).
         for c in &planned.calls {
