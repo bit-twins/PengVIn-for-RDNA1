@@ -784,6 +784,21 @@ pub(crate) fn mask_for_queue(
     let stage_widened = stage != VK_PIPELINE_STAGE_2_NONE && masked_stage == VK_PIPELINE_STAGE_2_NONE;
     if stage_widened {
         masked_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    } else if matches!(queue, QueueKind::Compute) {
+        const STRICT_SHADER_ACCESS: VkAccessFlags2 = VK_ACCESS_2_UNIFORM_READ_BIT
+            | VK_ACCESS_2_SHADER_WRITE_BIT
+            | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+            | VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+            | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        let needs_compute_stage = masked_access & STRICT_SHADER_ACCESS != 0
+            || (masked_access & VK_ACCESS_2_SHADER_READ_BIT != 0
+                && masked_stage & VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR == 0);
+        if masked_stage != VK_PIPELINE_STAGE_2_NONE
+            && masked_stage & (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) == 0
+            && needs_compute_stage
+        {
+            masked_stage |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        }
     }
     let stripped_access = access & !masked_access;
     if fallback_access == VK_ACCESS_2_MEMORY_WRITE_BIT {
@@ -2690,5 +2705,28 @@ mod tests {
         assert!(before_records_masks(&mut color_only).is_none());
         assert_ne!(color_only.0 & DirtyStages::COLOR_ATT, 0);
         assert_ne!(color_only.0 & DirtyStages::DEPTH_ATT, 0);
+    }
+
+    #[test]
+    fn legacy_mask_for_queue_keeps_legal_stage_for_compute_shader_access() {
+        let (raw_s, raw_a, _) = state_to_vk_for(STATE_PIXEL_SHADER_RESOURCE | STATE_COPY_SOURCE, false);
+        let (s, a) = mask_for_queue(QueueKind::Compute, raw_s, raw_a, VK_ACCESS_2_MEMORY_READ_BIT);
+        assert_ne!(
+            a & (VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
+            0
+        );
+        assert_ne!(
+            s & (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT),
+            0,
+            "compute queue barrier with shader read access must include a legal shader stage, got stage={s:#x} access={a:#x}"
+        );
+
+        let (raw_s2, raw_a2, _) = state_to_vk_for(STATE_PIXEL_SHADER_RESOURCE | STATE_INDIRECT_ARGUMENT, false);
+        let (s2, a2) = mask_for_queue(QueueKind::Compute, raw_s2, raw_a2, VK_ACCESS_2_MEMORY_READ_BIT);
+        assert_ne!(
+            s2 & (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT),
+            0,
+            "compute queue indirect+psr barrier must include a legal shader stage, got stage={s2:#x} access={a2:#x}"
+        );
     }
 }
