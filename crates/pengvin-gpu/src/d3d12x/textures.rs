@@ -406,6 +406,7 @@ impl TrackedTexture {
         let twins = self.twin.iter().chain(&self.stencil_twin).map(|(_, image)| image);
         for image in self.vk_image.iter().chain(twins) {
             image.set_returning(on);
+            super::readback::set_retired(image.image, on);
         }
     }
 
@@ -1765,7 +1766,9 @@ impl Store {
         if !was_husk {
             self.bucket_remove(id, va, size);
         }
-        crate::d3d12x::slot_map::gone(&images_of(&gone.1, &gone.2, &gone.3));
+        let images = images_of(&gone.1, &gone.2, &gone.3);
+        images.iter().copied().for_each(super::readback::retired);
+        crate::d3d12x::slot_map::gone(&images);
         sync::retire_since((gone, pins), born);
         if held == 0 {
             crate::d3d12x::slot_map::res_note(|r| r.husks_empty += 1);
@@ -2760,21 +2763,16 @@ fn ensure_reaching_urgent(
     let stencil_twin =
         made.as_ref().and_then(|_| stencil_twin_desc(&image_desc)).and_then(|d| allocate_native_image(&d, None, false, true));
     let mut store = write_store();
-    if !store.entries.contains_key(&id) {
+    let placed = store.entries.get(&id).map(|e| e.native);
+    if !matches!(placed, Some(None)) {
+        made.iter().chain(&twin).chain(&stencil_twin)
+            .for_each(|(h, _, _)| super::readback::retired(h.image));
         sync::retire_unrecorded((
             made.map(|(h, i, _)| (h, i)),
             twin.map(|(h, i, _)| (h, i)),
             stencil_twin.map(|(h, i, _)| (h, i)),
         ));
-        return None;
-    }
-    if let Some(native) = store.entries[&id].native {
-        sync::retire_unrecorded((
-            made.map(|(h, i, _)| (h, i)),
-            twin.map(|(h, i, _)| (h, i)),
-            stencil_twin.map(|(h, i, _)| (h, i)),
-        ));
-        return Some((native, None));
+        return placed?.map(|native| (native, None));
     }
     let (native, image, primary_init) = made?;
     let (twin, twin_init) = match twin {
@@ -2804,6 +2802,10 @@ fn ensure_reaching_urgent(
     e.mark_unsynced();
     e.twin = twin;
     e.stencil_twin = stencil_twin;
+    if e.released {
+        images_of(&e.vk_image, &e.twin, &e.stencil_twin)
+            .into_iter().for_each(super::readback::retired);
+    }
     e.shared_shadow = shared_shadow;
     e.residency = crate::um::keep(e.va as usize, e.reach as usize, e.keep());
     if e.written_by_gpu() || e.desc.flags & 0x4 != 0 {

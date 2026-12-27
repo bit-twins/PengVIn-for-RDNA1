@@ -30,14 +30,56 @@ const VK_ACCESS_2_HOST_READ_BIT: u64 = 0x0000_2000;
 const POOL_MAX_BUFFERS: usize = 128;
 const POOL_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-#[derive(Clone)]
-struct RegisteredTarget {
+struct RegisteredTarget<I = NativeImage> {
     seq: u64,
     va: u64,
     format: u32,
     flags: u32,
     layout: ConsoleLinearLayout,
-    image: Weak<NativeImage>,
+    image: Weak<I>,
+    /// A retired generation remains valid for lists that already marked it,
+    /// but is no longer discoverable through raw VA or global UAV scans.
+    retired: bool,
+}
+
+impl<I> Clone for RegisteredTarget<I> {
+    fn clone(&self) -> Self {
+        Self {
+            seq: self.seq, va: self.va, format: self.format, flags: self.flags,
+            layout: self.layout, image: self.image.clone(), retired: self.retired,
+        }
+    }
+}
+
+impl<I> RegisteredTarget<I> {
+    fn discoverable(&self) -> bool {
+        !self.retired && self.image.strong_count() > 0
+    }
+
+    // Explicit marks predate retirement; an earlier list must still copy them.
+    fn marked(&self) -> Option<(Self, Arc<I>)> {
+        self.image.upgrade().map(|image| (self.clone(), image))
+    }
+}
+
+fn set_retired_in<I>(targets: &mut HashMap<VkImage, RegisteredTarget<I>>, image: VkImage, retired: bool) {
+    if let Some(target) = targets.get_mut(&image) {
+        target.retired = retired;
+    }
+}
+
+fn image_at_va_in<I>(targets: &HashMap<VkImage, RegisteredTarget<I>>, va: u64) -> Option<VkImage> {
+    targets.iter()
+        .filter(|(_, t)| t.va == va && t.discoverable())
+        .max_by_key(|(_, t)| t.seq)
+        .map(|(&img, _)| img)
+}
+
+fn uav_targets_in<I>(targets: &HashMap<VkImage, RegisteredTarget<I>>) -> Vec<VkImage> {
+    targets.iter()
+        .filter(|(_, t)| (t.flags & 0x4) != 0 && t.discoverable())
+        .map(|(&img, _)| img)
+        .collect()
 }
 
 struct PendingCopy {
@@ -234,6 +276,7 @@ pub(crate) fn register(
         flags: desc.flags,
         layout,
         image: Arc::downgrade(image),
+        retired: false,
     };
     {
         let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
@@ -285,6 +328,20 @@ pub(crate) fn unregister(image: VkImage) {
     }
 }
 
+/// Hide a released generation from later discovery, without unregistering it or
+/// invalidating exact image handles already named by a command list.
+pub(crate) fn set_retired(image: VkImage, retired: bool) {
+    if image == 0 || TARGET_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    set_retired_in(&mut targets, image, retired);
+}
+
+pub(crate) fn retired(image: VkImage) {
+    set_retired(image, true);
+}
+
 pub(crate) fn register_uav_descriptor(words: [u32; 8], image: VkImage) {
     if image == 0 || words.iter().all(|&w| w == 0) {
         return;
@@ -328,11 +385,7 @@ pub(crate) fn image_at_va(va: u64) -> Option<VkImage> {
         return None;
     }
     let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
-    targets
-        .iter()
-        .filter(|(_, t)| t.va == va && t.image.strong_count() > 0)
-        .max_by_key(|(_, t)| t.seq)
-        .map(|(&img, _)| img)
+    image_at_va_in(&targets, va)
 }
 
 pub(crate) fn uav_targets() -> Vec<VkImage> {
@@ -340,11 +393,7 @@ pub(crate) fn uav_targets() -> Vec<VkImage> {
         return Vec::new();
     }
     let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
-    targets
-        .iter()
-        .filter(|(_, t)| (t.flags & 0x4) != 0 && t.image.strong_count() > 0)
-        .map(|(&img, _)| img)
-        .collect()
+    uav_targets_in(&targets)
 }
 
 fn acquire_staging(ctx: &VkContext, min_bytes: u64) -> Option<VkBufferAlloc> {
@@ -396,8 +445,8 @@ pub(crate) fn record_copies_marked_for_cmd(
             }
             seen.push(img);
             if let Some(t) = targets.get(&img) {
-                if let Some(arc) = t.image.upgrade() {
-                    resolved.push((t.clone(), arc, dispatch_only));
+                if let Some((target, arc)) = t.marked() {
+                    resolved.push((target, arc, dispatch_only));
                 } else {
                     stale.push(img);
                 }
@@ -1328,6 +1377,73 @@ mod tests {
             layout: 1,
             flags,
         }
+    }
+
+    fn generation(seq: u64, va: u64, image: &Arc<u64>, flags: u32) -> RegisteredTarget<u64> {
+        RegisteredTarget {
+            seq, va, flags, format: 41,
+            layout: ConsoleLinearLayout {
+                width: 1, height: 1, element_bytes: 4, pitch_texels: 1,
+                pitch_bytes: 4, copy_bytes: 4, buffer_bytes: 16,
+            },
+            image: Arc::downgrade(image),
+            retired: false,
+        }
+    }
+
+    #[test]
+    fn retired_generation_hidden_from_raw_scans_but_earlier_mark_survives() {
+        let old = Arc::new(10);
+        let new = Arc::new(20);
+        let other = Arc::new(30);
+        let va = 0x10000;
+        let mut targets = HashMap::from([
+            (1, generation(1, va, &old, 4)),
+            (3, generation(3, 0x20000, &other, 0)),
+        ]);
+        assert_eq!(image_at_va_in(&targets, va), Some(1));
+        assert_eq!(uav_targets_in(&targets), [1]);
+        let (earlier, held) = targets[&1].marked().unwrap();
+        set_retired_in(&mut targets, 1, true);
+        assert_eq!(image_at_va_in(&targets, va), None);
+        assert!(uav_targets_in(&targets).is_empty());
+        targets.insert(2, generation(2, va, &new, 4));
+        assert_eq!(image_at_va_in(&targets, va), Some(2));
+        assert_eq!(uav_targets_in(&targets), [2]);
+        assert!(Arc::ptr_eq(&held, &old));
+        assert_eq!(earlier.va, va);
+        // Even a list that reaches Close after release may name the exact old generation.
+        assert!(Arc::ptr_eq(&targets[&1].marked().unwrap().1, &old));
+        set_retired_in(&mut targets, 2, true);
+        assert_eq!(image_at_va_in(&targets, va), None);
+        assert!(uav_targets_in(&targets).is_empty());
+        // Adopt only the exact original image, not other generations at the same VA.
+        set_retired_in(&mut targets, 1, false);
+        assert_eq!(image_at_va_in(&targets, va), Some(1));
+        assert_eq!(uav_targets_in(&targets), [1]);
+        assert!(targets[&2].retired);
+        assert_eq!(image_at_va_in(&targets, 0x20000), Some(3));
+        drop(earlier);
+        drop(held);
+        drop(old);
+        assert_eq!(image_at_va_in(&targets, va), None);
+        assert!(targets[&1].marked().is_none());
+    }
+
+    #[test]
+    fn retire_unknown_is_noop_and_newest_live_generation_wins() {
+        let old = Arc::new(10);
+        let new = Arc::new(20);
+        let mut targets = HashMap::from([
+            (1, generation(1, 0x10000, &old, 4)),
+            (2, generation(2, 0x10000, &new, 4)),
+        ]);
+        set_retired_in(&mut targets, 99, true);
+        assert_eq!(image_at_va_in(&targets, 0x10000), Some(2));
+        set_retired_in(&mut targets, 2, true);
+        assert_eq!(image_at_va_in(&targets, 0x10000), Some(1));
+        drop(old);
+        assert_eq!(image_at_va_in(&targets, 0x10000), None);
     }
 
     #[test]
