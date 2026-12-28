@@ -600,15 +600,23 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
-/// A burst of compressed requests can occupy the whole CPU while the
-/// title is simulating. Give one queue half the physical core count on
-/// shared CPUs, at least two workers. Use the full pool when it has its own partition.
-fn simulation_width() -> usize {
-    if pengvin_gpu::topology::worker_cpus().is_some() {
+fn simulation_width_for(cores: usize, partitioned: bool) -> usize {
+    if partitioned {
         return WORKERS;
     }
+    cores.div_ceil(2).clamp(3, WORKERS)
+}
+
+/// A burst of compressed requests can occupy the whole CPU while the
+/// title is simulating. Give one queue at least half the physical core count
+/// (minimum 3 workers so high-speed texture streaming does not fall behind),
+/// or the full pool when it has its own partition.
+fn simulation_width() -> usize {
+    if pengvin_gpu::topology::worker_cpus().is_some() {
+        return simulation_width_for(0, true);
+    }
     let (topology, placement) = pengvin_linux::cpu::host();
-    topology.cores_in(&placement.all()).div_ceil(2).clamp(2, WORKERS)
+    simulation_width_for(topology.cores_in(&placement.all()), false)
 }
 
 fn scheduler() -> Option<&'static Scheduler> {
@@ -706,13 +714,14 @@ pub fn use_fast_bcpack(on: bool) {
     bcpack::use_fast(on);
 }
 
-// Keep worker 0 at default nice so real-time/high-priority requests and `wait_for_lane`
-// always make forward progress under full CPU saturation, while burst workers yield to title threads.
-const WORKER_NICE: i32 = 10;
+// Keep workers 0..2 at default nice so real-time/high-priority requests and high-speed
+// texture streaming bursts always make forward progress under 6C/12T saturation, while
+// overflow burst workers yield slightly to title threads.
+const WORKER_NICE: i32 = 5;
 
 fn work(scheduler: &'static Scheduler, index: usize) {
     pengvin_gpu::topology::pin_background_worker();
-    if index > 0 {
+    if index >= 2 {
         pengvin_linux::thread::lower_current(WORKER_NICE);
     }
     let mut lanes = scheduler.lock();
@@ -2461,6 +2470,16 @@ mod tests {
                 into: Destination::Title,
                 destination: None,
             }));
+    }
+
+    #[test]
+    fn simulation_width_keeps_at_least_three_streaming_workers() {
+        assert_eq!(simulation_width_for(4, false), 3);
+        assert_eq!(simulation_width_for(6, false), 3);
+        assert_eq!(simulation_width_for(8, false), 4);
+        assert_eq!(simulation_width_for(12, false), 6);
+        assert_eq!(simulation_width_for(16, false), WORKERS);
+        assert_eq!(simulation_width_for(6, true), WORKERS);
     }
 
     #[test]

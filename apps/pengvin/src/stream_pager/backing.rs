@@ -638,6 +638,12 @@ impl<V: Views> ProviderBacking<V> {
     }
 
     pub(crate) fn reclaim_vram(&mut self, now: Instant, most: usize, pressure: Pressure) -> usize {
+        // While VRAM is comfortably Open, keep empty GPU-placed blocks bound in HBM2 instead of
+        // unbinding them after `VRAM_IDLE` (which strands returning `live > 0` blocks in PCIe GTT).
+        // `OnDemand`, `Tight`, and `Drain` still reclaim unused/idle blocks normally.
+        if pressure == Pressure::Open {
+            return 0;
+        }
         let idle: Vec<usize> = self
             .blocks
             .iter()
@@ -2382,14 +2388,19 @@ mod tests {
         assert!(host.pregrow(Kind::Gpu));
         let grown = host.views.vram_calls.len();
         assert_eq!(grown, 3);
-        // Not idle long enough yet; a live block never.
+        // Open never unbinds warm HBM2 blocks, even past VRAM_IDLE (keeps them off the GTT pin trap).
         assert_eq!(host.reclaim_vram(emptied, 16, Pressure::Open), 0);
         let later = emptied + VRAM_IDLE + std::time::Duration::from_secs(1);
-        assert_eq!(host.reclaim_vram(later, 16, Pressure::Open), 1);
+        assert_eq!(host.reclaim_vram(later, 16, Pressure::Open), 0);
+        assert!(host.views.bound.contains(&b1), "Open retains empty block in HBM2");
+        assert!(host.views.bound.contains(&b2), "the live block keeps its card memory");
+        // Under Tight/OnDemand: not idle long enough yet -> 0; past VRAM_IDLE -> reclaims emptied block (live never).
+        assert_eq!(host.reclaim_vram(emptied, 16, Pressure::OnDemand), 0);
+        assert_eq!(host.reclaim_vram(later, 16, Pressure::OnDemand), 1);
         assert_eq!(host.views.vram_calls[grown..], [(false, b1)]);
         assert!(host.views.bound.contains(&b2), "the live block keeps its card memory");
         assert!(host.views.shows(block(1), GRAIN), "the card reads the block's RAM again");
-        assert_eq!(host.reclaim_vram(later, 16, Pressure::Open), 0, "once");
+        assert_eq!(host.reclaim_vram(later, 16, Pressure::OnDemand), 0, "once");
         // A placed chunk back there binds it again before its placement's copy.
         assert!(host.commit(block(1), PAGE, Kind::Gpu));
         assert_eq!(host.views.vram_calls[grown..], [(false, b1), (true, b1)]);
@@ -2399,17 +2410,17 @@ mod tests {
         assert!(host.decommit(block(1), PAGE));
         assert!(host.decommit(block(2), PAGE));
         let later = Instant::now() + VRAM_IDLE + std::time::Duration::from_secs(1);
-        assert_eq!(host.reclaim_vram(later, 1, Pressure::Open), 1);
-        assert_eq!(host.reclaim_vram(later, 1, Pressure::Open), 1);
-        assert_eq!(host.reclaim_vram(later, 1, Pressure::Open), 0);
+        assert_eq!(host.reclaim_vram(later, 1, Pressure::Tight), 1);
+        assert_eq!(host.reclaim_vram(later, 1, Pressure::Tight), 1);
+        assert_eq!(host.reclaim_vram(later, 1, Pressure::Tight), 0);
         // A block whose card memory would not go is stuck, never tried again.
         let mut host = vram_backing(Fake { refuse_unbind: true, ..Fake::default() });
         assert!(host.commit(block(1), PAGE, Kind::Gpu));
         assert!(host.decommit(block(1), PAGE));
         let later = Instant::now() + VRAM_IDLE + std::time::Duration::from_secs(1);
-        assert_eq!(host.reclaim_vram(later, 16, Pressure::Open), 0);
+        assert_eq!(host.reclaim_vram(later, 16, Pressure::Tight), 0);
         assert_eq!(host.counts().vram_unbind_failed, 1);
-        assert_eq!(host.reclaim_vram(later, 16, Pressure::Open), 0);
+        assert_eq!(host.reclaim_vram(later, 16, Pressure::Tight), 0);
         assert_eq!(host.counts().vram_unbind_failed, 1);
     }
 
@@ -2603,7 +2614,7 @@ mod tests {
         assert_eq!(at, block(1) - PAGE);
         give_back(&mut p, &mut t, at, PAGE);
         let later = Instant::now() + VRAM_IDLE + std::time::Duration::from_secs(1);
-        assert_eq!(p.host_mut().reclaim_vram(later, 16, Pressure::Open), 0);
+        assert_eq!(p.host_mut().reclaim_vram(later, 16, Pressure::Tight), 0);
         assert_eq!(p.host().counts().stuck, 1);
         p.host_mut().views.refuse_unbind = false;
         give_back(&mut p, &mut t, block(1), GRAIN);
@@ -2621,7 +2632,7 @@ mod tests {
         assert_eq!(at, block(4) - PAGE);
         give_back(&mut p, &mut budget, at, PAGE);
         let later = Instant::now() + VRAM_IDLE + std::time::Duration::from_secs(1);
-        assert_eq!(p.host_mut().reclaim_vram(later, 16, Pressure::Open), 0);
+        assert_eq!(p.host_mut().reclaim_vram(later, 16, Pressure::Tight), 0);
         assert_eq!(p.host().counts().stuck, 1);
         // The emptied block is the highest free region, the first a placed chunk takes: stuck, it
         // is passed over, and the hand-outs fill the block below.

@@ -867,6 +867,27 @@ pub fn record_title_submission(
     true
 }
 
+/// Decrements `title_outstanding` for `count` non-empty `Op::Execute` batches folded into
+/// another batch with the exact same [`PresentMark`].
+pub fn settle_coalesced_title_submission(mark: PresentMark, count: u64) {
+    if count == 0 {
+        return;
+    }
+    let mut slot = present_sampler();
+    let Some(sampler) = slot
+        .as_mut()
+        .filter(|sampler| sampler.run.generation == mark.epoch)
+    else {
+        return;
+    };
+    if let Some(outstanding) = sampler.title_outstanding.get_mut(&mark.boundary) {
+        *outstanding = outstanding.saturating_sub(count);
+        if *outstanding == 0 {
+            sampler.title_outstanding.remove(&mark.boundary);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct TitleQuery {
     graphics: bool,
@@ -1990,5 +2011,40 @@ mod tests {
         title.summarize(1_100, true, &mut mismatched);
         assert_eq!(mismatched.gpu_busy_ns, None);
         assert_eq!(mismatched.gpu_status, GpuTimingStatus::NoCommonDomain);
+    }
+
+    #[test]
+    fn settle_coalesced_title_submission_reaches_zero_outstanding() {
+        let _exclusive = SAMPLE_TEST.lock().unwrap();
+        start_test_run("coalesced", 10);
+        let mark = present_boundary(3).expect("sampled");
+        assert_eq!(
+            present_sampler()
+                .as_ref()
+                .unwrap()
+                .title_outstanding
+                .get(&mark.boundary)
+                .copied(),
+            Some(3)
+        );
+        settle_coalesced_title_submission(mark, 2);
+        assert_eq!(
+            present_sampler()
+                .as_ref()
+                .unwrap()
+                .title_outstanding
+                .get(&mark.boundary)
+                .copied(),
+            Some(1)
+        );
+        assert!(record_title_submission(mark, true, None));
+        assert!(
+            present_sampler()
+                .as_ref()
+                .unwrap()
+                .title_outstanding
+                .is_empty()
+        );
+        let _ = stop_present_sampling("coalesced");
     }
 }

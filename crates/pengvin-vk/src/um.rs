@@ -1333,9 +1333,30 @@ impl Um {
 
     fn mapped_memory(&self, bytes: u64, memory_type: u32, site: crate::footprint::Site) -> Option<(u64, usize)> {
         use crate::vk::ffi::*;
+        const VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT: VkStructureType = 1000238001;
+        #[repr(C)]
+        struct MemoryPriorityAllocateInfo {
+            s_type: VkStructureType,
+            p_next: *const std::ffi::c_void,
+            priority: f32,
+        }
+        let priority_value = match site {
+            crate::footprint::Site::BindlessPool => 0.85,
+            crate::footprint::Site::PagerSlab => 0.25,
+            _ => 0.5,
+        };
+        let priority = MemoryPriorityAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT,
+            p_next: std::ptr::null(),
+            priority: priority_value,
+        };
         let export = VkExportMemoryAllocateInfo {
             sType: VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
-            pNext: std::ptr::null(),
+            pNext: if self.ctx.extensions.memory_priority {
+                (&raw const priority).cast()
+            } else {
+                std::ptr::null()
+            },
             handleTypes: VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
         };
         let info = VkMemoryAllocateInfo {
@@ -2421,13 +2442,26 @@ pub fn pager_heap() -> Option<PagerHeap> {
     })
 }
 
-pub fn pager_memory(bytes: usize) -> Option<(u64, usize)> {
-    let um = get()?;
-    let room = pager_heap()?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PagerAllocError {
+    /// Free card memory dipped below the reserve before allocation ran (budget race, not driver OOM).
+    Budget,
+    /// The driver could not allocate or map the requested card memory.
+    NoMemory,
+}
+
+pub fn pager_memory_checked(bytes: usize) -> Result<(u64, usize), PagerAllocError> {
+    let um = get().ok_or(PagerAllocError::NoMemory)?;
+    let room = pager_heap().ok_or(PagerAllocError::Budget)?;
     if room.free.saturating_sub(room.reserve) < bytes as u64 {
-        return None;
+        return Err(PagerAllocError::Budget);
     }
-    um.mapped_memory(bytes as u64, um.vram?, crate::footprint::Site::PagerSlab)
+    um.mapped_memory(bytes as u64, um.vram.ok_or(PagerAllocError::NoMemory)?, crate::footprint::Site::PagerSlab)
+        .ok_or(PagerAllocError::NoMemory)
+}
+
+pub fn pager_memory(bytes: usize) -> Option<(u64, usize)> {
+    pager_memory_checked(bytes).ok()
 }
 
 /// Device-local, exportable, mapped memory from the host-visible card type (resizable BAR): `(VkDeviceMemory, CPU address)`.

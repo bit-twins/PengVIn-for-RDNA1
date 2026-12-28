@@ -21,6 +21,17 @@
 
 spirv_instruction(id = 80) TSharp makeTSharp(
     uint a0, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6, uint a7);
+#ifdef PENGVIN_GFX101
+TSharp makeCheckedTSharp(
+    uint a0, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6, uint a7) {
+    bool is_image = (a3 >> 28u) >= 8u;
+    return makeTSharp(
+        is_image ? a0 : 0u, is_image ? a1 : 0u, is_image ? a2 : 0u, is_image ? a3 : 0u,
+        is_image ? a4 : 0u, is_image ? a5 : 0u, is_image ? a6 : 0u, is_image ? a7 : 0u
+    );
+}
+#define makeTSharp makeCheckedTSharp
+#endif
 
 spirv_instruction(set = "RADV.alu", id = 1) float sine_turns(float angle);
 spirv_instruction(set = "RADV.alu", id = 2) float cosine_turns(float angle);
@@ -91,7 +102,11 @@ const uvec4 S_WRAP_LIN_18    = uvec4(0x00000000u, SAMPLER_MAX_LOD, SAMPLER_CUBE_
 const uvec4 S_CMP_CLAMP_18   = uvec4(0x00003092u, SAMPLER_MAX_LOD, SAMPLER_CUBE_WRAP | 0x08500000u, 0u);
 const uvec4 S_CLAMP_POINT_14 = uvec4(0x00000092u, SAMPLER_MAX_LOD, SAMPLER_CUBE_WRAP | 0x04000000u, 0u);
 
+#ifdef PENGVIN_GFX101
+const uint RAW_W3_OOB = 0x31000000u;
+#else
 const uint RAW_W3_OOB = 0x30000000u;
+#endif
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 

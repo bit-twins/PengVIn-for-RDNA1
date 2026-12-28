@@ -7,6 +7,7 @@ use pengvin_shader::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Architecture {
+    Rdna1,
     Rdna2,
     Rdna3,
     Rdna4,
@@ -21,7 +22,7 @@ impl Architecture {
         match (target.nvidia_shapes, target.addresses, target.descriptors) {
             (true, Addresses::Rebased, Descriptors::Indexed) => Some(Self::Nvidia),
             (false, Addresses::Identity, Descriptors::Raw) => Some(match target.gfx {
-                HostGfx::Gfx10_1 => return None,
+                HostGfx::Gfx10_1 => Self::Rdna1,
                 HostGfx::Gfx10_3 => Self::Rdna2,
                 HostGfx::Gfx11 => Self::Rdna3,
                 HostGfx::Gfx12 => Self::Rdna4,
@@ -602,5 +603,29 @@ mod tests {
         ] {
             assert!(select(&mesh, &s19_ms_opts(target), &pixel, &s19_ps_opts(target)).is_none());
         }
+    }
+
+    #[test]
+    fn rdna1_native_allowlist_only_enables_lossless_non_rt_non_mesh_shaders() {
+        let r1 = Target { gfx: HostGfx::Gfx10_1, ..Target::default() };
+        assert!(matches!(Architecture::of(&r1), Some(Architecture::Rdna1)));
+        let r1_off = Target { fast_shaders: false, ..r1 };
+        assert!(Architecture::of(&r1_off).is_none());
+        let enabled: Vec<&str> = SHADERS
+            .iter()
+            .filter(|s| s.architectures.contains(&Architecture::Rdna1))
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(
+            enabled,
+            vec![
+                "vehicle_pixel_rdna1",
+                "vehicle_nodeform_pixel_rdna1",
+                "ped_skinning_gfx103",
+                "rigid_skinning_velocity_gfx103",
+                "final_gather_rdna1",
+                "irradiance_cache_shade_verify_rdna1",
+            ]
+        );
     }
 }

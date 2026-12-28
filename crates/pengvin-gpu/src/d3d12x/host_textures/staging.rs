@@ -11,8 +11,8 @@ use crate::vk::texture_heap::ranges::{Fit, Place, Ranges};
 
 pub(super) const BLOCK: u64 = 16 << 20;
 pub(super) const GUARD: u64 = 64 << 10;
-pub(super) const SPARE: usize = 4;
-pub(super) const HELD_FOR: Duration = Duration::from_secs(300);
+pub(super) const SPARE: usize = 2;
+pub(super) const HELD_FOR: Duration = Duration::from_secs(30);
 /// Where a range starts: the staging buffer's start keeps the alignment the retiler's reads have at
 /// a title address (`staged::ALIGN`).
 pub(super) const ALIGN: u64 = 256;
@@ -159,6 +159,14 @@ impl Most {
     }
 }
 
+fn keep_blocks(busy: usize, held: usize, pressure_level: u8, gtt_tight: bool) -> usize {
+    match pressure_level {
+        2 => busy,
+        1 if gtt_tight => busy + 1,
+        _ => held.max(busy + SPARE),
+    }
+}
+
 impl<M> State<M> {
     fn fit(&mut self, size: u64, card: bool) -> Option<Fit> {
         if card && let Some(block) = self.card_block {
@@ -179,7 +187,8 @@ impl<M> State<M> {
             self.busy -= 1;
         }
         self.most.note(self.busy, Instant::now());
-        let keep = self.most.held().max(self.busy + SPARE);
+        let gtt_tight = crate::d3d12x::accounts::cached_budget_sample().gtt_deficit() != 0;
+        let keep = keep_blocks(self.busy, self.most.held(), crate::pager_vram::pressure_level(), gtt_tight);
         let mut freed = Vec::new();
         for block in (0..self.blocks.len()).rev() {
             if self.live <= keep {
@@ -472,5 +481,22 @@ mod tests {
         for range in [first, spill, next_spill, quiet] {
             pool.give(range);
         }
+    }
+
+    #[test]
+    fn keep_blocks_trims_idle_spares_only_on_drain_or_gtt_pressure() {
+        // Calm: keep recent peak or busy + SPARE.
+        assert_eq!(keep_blocks(2, 10, 0, false), 10);
+        assert_eq!(keep_blocks(2, 1, 0, false), 2 + SPARE);
+        // VRAM-only Tight with free GTT: keep host staging warm (no GTT churn).
+        assert_eq!(keep_blocks(2, 10, 1, false), 10);
+        assert_eq!(keep_blocks(2, 1, 1, false), 2 + SPARE);
+        // GTT pressure during Tight: trim host spares to busy + 1.
+        assert_eq!(keep_blocks(2, 10, 1, true), 3);
+        assert_eq!(keep_blocks(0, 10, 1, true), 1);
+        // Drain: drop all idle spares regardless of GTT pressure.
+        assert_eq!(keep_blocks(2, 10, 2, false), 2);
+        assert_eq!(keep_blocks(0, 10, 2, false), 0);
+        assert_eq!(keep_blocks(2, 10, 2, true), 2);
     }
 }

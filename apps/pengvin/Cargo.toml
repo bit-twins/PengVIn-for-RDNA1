@@ -54,6 +54,7 @@ launcher = ["dep:pengvin-gui", "dep:pengvin-experiments", "dep:pulldown-cmark"]
 # The debugging switches (frame capture, stack dumps, the host debug layer).
 # Off in a plain release build.
 diagnostics = [
+    "pengvin-gpu/diagnostics",
     "pengvin-hle/diagnostics",
     "pengvin-loader/diagnostics",
 ]

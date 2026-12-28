@@ -1051,32 +1051,31 @@ pub(crate) fn copy(
     };
     // With `run --profiling`: the cpu that recording the mini line's copy takes, a frame, and its region count.
     let _copying = regions.map(|regions| pengvin_probe::span!("hud: the mini line is copied onto a frame", regions.len()));
-    let transition = |old, new, src_access, dst_access| {
-        crate::vk::retile::cmd_transition_image(
-            ctx,
-            cmd,
-            image,
-            VK_IMAGE_ASPECT_COLOR_BIT,
-            old,
-            new,
-            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            src_access,
-            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            dst_access,
-        );
-    };
-    transition(
+    let (_, dst_stage, dst_access) = crate::vk::compose::shown_dst(layout);
+    crate::vk::retile::cmd_transition_image(
+        ctx,
+        cmd,
+        image,
+        VK_IMAGE_ASPECT_COLOR_BIT,
         layout,
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        VK_ACCESS_2_MEMORY_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COPY_BIT,
         VK_ACCESS_2_TRANSFER_WRITE_BIT,
     );
     record_copies(ctx, cmd, buffer, image, copies.regions());
-    transition(
+    crate::vk::retile::cmd_transition_image(
+        ctx,
+        cmd,
+        image,
+        VK_IMAGE_ASPECT_COLOR_BIT,
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         layout,
+        VK_PIPELINE_STAGE_2_COPY_BIT,
         VK_ACCESS_2_TRANSFER_WRITE_BIT,
-        VK_ACCESS_2_MEMORY_READ_BIT,
+        dst_stage,
+        dst_access,
     );
 }
 

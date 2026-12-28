@@ -688,7 +688,10 @@ impl<'a> LoweringCtx<'a> {
             "s_ff1_i32_b64" | "s_ff0_i32_b64" | "s_flbit_i32_b64"
                 if self.wave64
                     && self.opts.stage == super::ShaderStage::Compute
-                    && matches!(self.opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
+                    && matches!(
+                        self.opts.target.gfx,
+                        super::HostGfx::Gfx10_1 | super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12
+                    )
                     && self.opts.target.wave64 == super::Wave64::Native
                     && !self.wave_halves =>
             {
@@ -1658,6 +1661,7 @@ impl<'a> LoweringCtx<'a> {
         } else {
             let mut words = self.load_words(addr_base, usize::from(dwords), true);
             self.loaded_tsharps(inst.offset, dst_code, &mut words);
+            self.store_checked_tsharps(inst.offset, dst_code, &words);
             for (k, val) in words.iter().copied().enumerate() {
                 let reg = dst_code.saturating_add(k as u8);
                 self.write_sgpr(reg, val);

@@ -204,18 +204,100 @@ impl Composer {
         overlays: &[Option<PerfHud<'_>>],
         generated: bool,
     ) {
+        self.record_shown_sampled(
+            cmd,
+            (frame.0, frame.1, None),
+            output,
+            extent,
+            over,
+            layered,
+            overlays,
+            generated,
+        );
+    }
+
+    /// Composite UI overlays over `frame` into `output`. When `frame.2` supplies a compatible sampled
+    /// `VkImageView`, reads `frame` directly with `OpImageFetch` + `LOAD_OP_DONT_CARE`, avoiding the
+    /// full-screen `copy_shown` copy and `LOAD_OP_LOAD` bandwidth.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_shown_sampled(
+        &self,
+        cmd: VkCommandBuffer,
+        frame: (VkImage, VkImageLayout, Option<VkImageView>),
+        output: (VkImage, VkImageView, VkImageLayout),
+        extent: VkExtent2D,
+        over: &Over,
+        layered: Option<PerfHud<'_>>,
+        overlays: &[Option<PerfHud<'_>>],
+        generated: bool,
+    ) {
+        let (frame_image, frame_layout, frame_view) = frame;
         let remaining = if generated { 0.5 } else { 0.0 };
+        let sampled_done = (
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            VK_ACCESS_2_NONE,
+        );
         if let Some((source, view)) = over.cached.as_ref().and_then(|layer| layer.copy) {
             if over.moving() {
                 self.record_layer(cmd, extent, over, Overlays { layered, ..Default::default() }, overlays, remaining);
             }
-            copy_shown(self.ctx, cmd, frame, (source, SAMPLED), extent);
+            if let Some(src_view) = frame_view {
+                let restore = frame_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                self.barrier(cmd, None, &[transition(frame_image, frame_in(frame_layout), SAMPLED)]);
+                self.combine_layer(cmd, (src_view, SAMPLED.0), output, extent, over);
+                if restore {
+                    self.barrier(cmd, None, &[transition(frame_image, sampled_done, frame_out(frame_layout))]);
+                }
+                return;
+            }
+            copy_shown(self.ctx, cmd, (frame_image, frame_layout), (source, SAMPLED), extent);
             self.combine_layer(cmd, (view, SAMPLED.0), output, extent, over);
             return;
         }
         let (image, view, layout) = output;
-        copy_shown(self.ctx, cmd, frame, (image, DRAWN), extent);
-        self.barrier(cmd, Some(&WRITTEN), &[]);
+        if let Some(src_view) = frame_view {
+            let restore = frame_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            let to_draw = transition(image, OUTPUT_FRESH, DRAWN);
+            self.barrier(cmd, None, &[transition(frame_image, frame_in(frame_layout), SAMPLED), to_draw]);
+            let whole = Placed {
+                viewport: VkViewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: extent.width as f32,
+                    height: extent.height as f32,
+                    minDepth: 0.0,
+                    maxDepth: 1.0,
+                },
+                uv: [0.0, 0.0, 1.0, 1.0],
+                footprint: [1.0, 1.0],
+            };
+            self.begin(cmd, view, extent, VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+            self.draw(
+                cmd,
+                self.unchanged,
+                src_view,
+                SAMPLED.0,
+                (extent.width, extent.height),
+                &whole,
+                None,
+            );
+            self.draw_over(cmd, 0, over, remaining);
+            if let Some(layered) = layered {
+                self.draw_perf_hud(cmd, 0, extent, layered);
+            }
+            for overlay in overlays.iter().flatten() {
+                self.draw_perf_hud(cmd, 0, extent, *overlay);
+            }
+            self.finish_frame(cmd, image, layout);
+            if restore {
+                self.barrier(cmd, None, &[transition(frame_image, sampled_done, frame_out(frame_layout))]);
+            }
+            return;
+        }
+        copy_shown(self.ctx, cmd, (frame_image, frame_layout), (image, DRAWN), extent);
+        // Prior UI/overlay planes were already synchronized to FRAGMENT_SHADER/SAMPLED_READ before
+        // `show_frame` (by `record_scene` + `render_done_sem` / upload barriers); no global WRITTEN stall needed.
         self.begin(cmd, view, extent, VK_ATTACHMENT_LOAD_OP_LOAD);
         self.draw_over(cmd, 0, over, remaining);
         if let Some(layered) = layered {
@@ -271,15 +353,7 @@ impl Composer {
         layout: VkImageLayout,
     ) {
         unsafe { (self.ctx.dev.cmd_end_rendering)(cmd) };
-        let shown = transition(
-            image,
-            DRAWN,
-            (
-                layout,
-                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                VK_ACCESS_2_MEMORY_READ_BIT,
-            ),
-        );
+        let shown = transition(image, DRAWN, shown_dst(layout));
         self.barrier(cmd, None, &[shown]);
     }
 }

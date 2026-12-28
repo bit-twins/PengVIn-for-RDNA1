@@ -552,6 +552,10 @@ const INDEX_BLOCKS: u64 = 1 << (3 * INDEX_LEVEL);
 struct IndexBlock {
     ours: [AtomicU64; 4],
     spill: AtomicU64,
+    /// Bits written by lock-free `written_resolved(None)` on unoccupied slots.
+    /// Kept separate from `spill` so lock-free `peek_since()` on clean non-image
+    /// drain batches avoids forcing `lock_slot` / `drain_dirty_sorted`.
+    non_image_spill: AtomicU64,
     named: AtomicU64,
     outside: AtomicU64,
     slots: AtomicPtr<SlotBlock>,
@@ -680,8 +684,14 @@ impl IndexBlock {
     #[inline]
     fn since(&self, prev_epoch: u64) -> u64 {
         let mut ours = Written::read(&self.ours);
+        let mut bits = 0u64;
         if self.spill.load(Ordering::Acquire) != 0 {
-            let bits = self.spill.swap(0, Ordering::Acquire);
+            bits |= self.spill.swap(0, Ordering::Acquire);
+        }
+        if self.non_image_spill.load(Ordering::Acquire) != 0 {
+            bits |= self.non_image_spill.swap(0, Ordering::Acquire);
+        }
+        if bits != 0 {
             ours.mark(DRAIN_EPOCH.load(Ordering::SeqCst), bits);
             let raced = ours.since(prev_epoch);
             ours.write(&self.ours);
@@ -693,6 +703,16 @@ impl IndexBlock {
             self.ours[3].store(ours.older, Ordering::Relaxed);
         }
         raced
+    }
+
+    #[inline]
+    fn peek_since(&self, prev_epoch: u64) -> u64 {
+        if self.spill.load(Ordering::Acquire) != 0 {
+            return u64::MAX;
+        }
+        let ours = Written::read(&self.ours);
+        let older = if ours.older_ep < prev_epoch { 0 } else { ours.older };
+        older | if ours.ep >= prev_epoch { ours.mask } else { 0 }
     }
 
     #[inline]
@@ -1219,11 +1239,61 @@ impl Written {
 }
 
 struct SlotShardSlot {
-    /// Sequence counter bumped (Release) after every store / slot mutation in this shard so
+    /// Sequence counter bumped (Release/SeqCst) after every store / slot mutation in this shard so
     /// `table_copied` and `title_freed` can peek and resolve outside all locks and detect any
     /// concurrent mutation in the same 2 KiB block.
     view_gen: AtomicU64,
+    /// Atomic mirror of `!shard.unknown_slots.is_empty()` for lock-free fast paths.
+    has_unknown: AtomicBool,
+    /// Atomic mirror of `shard.unaligned_slots` for lock-free fast paths.
+    unaligned_slots: AtomicUsize,
+    /// Atomic mirror of `shard.all_written_epoch` for lock-free `drain_compact_copies` pre-checks.
+    all_written_epoch: AtomicU64,
+    /// Set under `inner` by exclusive drain/free paths while reading heap bytes or committing
+    /// tracked image updates, preventing lock-free non-image writes from overlapping them.
+    draining: AtomicBool,
+    /// Number of lock-free non-image descriptor writes currently executing on this shard.
+    non_image_in_flight: AtomicUsize,
     inner: Mutex<SlotShard>,
+}
+
+/// RAII guard for `SlotShardSlot::inner` that automatically drains active lock-free non-image
+/// writes on acquire and syncs atomic mirrors (`has_unknown`, `unaligned_slots`,
+/// `all_written_epoch`) before clearing `draining` on drop.
+struct SlotGuard<'a> {
+    slot: &'a SlotShardSlot,
+    guard: pengvin_probe::MutexGuard<'a, SlotShard>,
+}
+
+impl std::ops::Deref for SlotGuard<'_> {
+    type Target = SlotShard;
+    #[inline]
+    fn deref(&self) -> &SlotShard {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for SlotGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut SlotShard {
+        &mut self.guard
+    }
+}
+
+impl Drop for SlotGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.slot
+            .has_unknown
+            .store(!self.guard.unknown_slots.is_empty(), Ordering::Release);
+        self.slot
+            .unaligned_slots
+            .store(self.guard.unaligned_slots, Ordering::Release);
+        self.slot
+            .all_written_epoch
+            .store(self.guard.all_written_epoch, Ordering::Release);
+        self.slot.draining.store(false, Ordering::Release);
+    }
 }
 
 #[derive(Default)]
@@ -1868,6 +1938,11 @@ impl SlotMap {
             slots: Box::new(std::array::from_fn(|index| {
                 Padded(SlotShardSlot {
                     view_gen: AtomicU64::new(0),
+                    has_unknown: AtomicBool::new(false),
+                    unaligned_slots: AtomicUsize::new(0),
+                    all_written_epoch: AtomicU64::new(0),
+                    draining: AtomicBool::new(false),
+                    non_image_in_flight: AtomicUsize::new(0),
                     inner: Mutex::new(SlotShard::new(
                         Arc::clone(&empty_heaps),
                         Arc::clone(&holder_shards),
@@ -1915,12 +1990,14 @@ impl SlotMap {
     }
 
     #[inline]
-    fn lock_slot(&self, idx: usize) -> pengvin_probe::MutexGuard<'_, SlotShard> {
-        self.slots[idx]
-            .0
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+    fn lock_slot(&self, idx: usize) -> SlotGuard<'_> {
+        let slot = &self.slots[idx].0;
+        let guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+        slot.draining.store(true, Ordering::SeqCst);
+        while slot.non_image_in_flight.load(Ordering::SeqCst) != 0 {
+            std::hint::spin_loop();
+        }
+        SlotGuard { slot, guard }
     }
 
     #[inline]
@@ -1954,6 +2031,10 @@ impl SlotMap {
 
     fn note_unknown(&self, shard: &mut SlotShard, at: u64) {
         self.note_unknown_slot(&mut shard.unknown_slots, at);
+        self.slots[self.slot_shard(at)]
+            .0
+            .has_unknown
+            .store(!shard.unknown_slots.is_empty(), Ordering::Release);
     }
 
     fn note_unknown_slot(&self, unknown: &mut FastSet<u64>, at: u64) {
@@ -1966,6 +2047,12 @@ impl SlotMap {
     fn clear_unknown(&self, shard: &mut SlotShard, at: u64) {
         if !shard.unknown_slots.is_empty() && shard.unknown_slots.remove(&at) {
             self.unknown_slots_count.fetch_sub(1, Ordering::Release);
+            if shard.unknown_slots.is_empty() {
+                self.slots[self.slot_shard(at)]
+                    .0
+                    .has_unknown
+                    .store(false, Ordering::Release);
+            }
         }
     }
 
@@ -2127,7 +2214,14 @@ impl SlotMap {
                     if shard.get_slot(at) == Some(slot) {
                         return true;
                     }
-                    shard.insert_slot(at, slot)
+                    let old = shard.insert_slot(at, slot);
+                    if !keyed(at) {
+                        self.slots[self.slot_shard(at)]
+                            .0
+                            .unaligned_slots
+                            .store(shard.unaligned_slots, Ordering::Release);
+                    }
+                    old
                 } else if let Some(existing) = shard.outside.get_mut(&at) {
                     if existing.image == slot.image
                         && existing.first == slot.first
@@ -2145,7 +2239,14 @@ impl SlotMap {
             }
             None => {
                 let old = if in_heap {
-                    shard.remove_slot(at)
+                    let old = shard.remove_slot(at);
+                    if !keyed(at) {
+                        self.slots[self.slot_shard(at)]
+                            .0
+                            .unaligned_slots
+                            .store(shard.unaligned_slots, Ordering::Release);
+                    }
+                    old
                 } else {
                     shard.remove_outside(at)
                 };
@@ -2204,6 +2305,36 @@ impl SlotMap {
     fn written_resolved(&self, handle: u64, now: Option<Slot>, store: impl FnOnce()) -> bool {
         let s_idx = self.slot_shard(handle);
         let block = self.blocks.block(slot_block(handle));
+        if let Some(block) = block
+            && now.is_none()
+            && handle.is_multiple_of(SLOT)
+        {
+            let bit = slot_bit(handle);
+            let slot = &self.slots[s_idx].0;
+            if !slot.has_unknown.load(Ordering::Acquire)
+                && !slot.draining.load(Ordering::Acquire)
+                && (block.occupied() & bit) == 0
+            {
+                slot.non_image_in_flight.fetch_add(1, Ordering::SeqCst);
+                if !slot.draining.load(Ordering::SeqCst)
+                    && !slot.has_unknown.load(Ordering::Acquire)
+                    && (block.occupied() & bit) == 0
+                {
+                    store();
+                    // Mark slot dirty in `non_image_spill` atomically so clean non-image
+                    // drain batches skip locking via `peek_since()`, while image/locked drains
+                    // still observe and stamp it with `DRAIN_EPOCH` in `IndexBlock::since()`.
+                    block.non_image_spill.fetch_or(bit, Ordering::Release);
+                    self.bump_view_gen(s_idx);
+                    slot.non_image_in_flight.fetch_sub(1, Ordering::Release);
+                    if pengvin_probe::ON {
+                        self.lock_slot(s_idx).stats.viewed(false);
+                    }
+                    return true;
+                }
+                slot.non_image_in_flight.fetch_sub(1, Ordering::Release);
+            }
+        }
         let mut shard = self.lock_slot(s_idx);
         if let Some(block) = block
             && now.is_none()
@@ -2219,13 +2350,14 @@ impl SlotMap {
                 return true;
             }
         }
-        self.write_tracked(shard, s_idx, handle, now, store)
+        let ok = self.write_tracked(shard, s_idx, handle, now, store);
+        ok
     }
 
     #[inline(never)]
     fn write_tracked(
         &self,
-        mut shard: pengvin_probe::MutexGuard<'_, SlotShard>,
+        mut shard: SlotGuard<'_>,
         s_idx: usize,
         handle: u64,
         now: Option<Slot>,
@@ -2682,6 +2814,7 @@ impl SlotMap {
                     } else {
                         complete = false;
                         self.note_unknown_slot(unknown_slots, at);
+                        self.slots[s].0.has_unknown.store(true, Ordering::Release);
                     }
                 }
             }
@@ -3179,6 +3312,10 @@ impl SlotMap {
                 shard.heaps = Arc::clone(&snapshot);
                 self.bump_view_gen(s);
                 shard.mark_all_written();
+                self.slots[s]
+                    .0
+                    .all_written_epoch
+                    .store(shard.all_written_epoch, Ordering::Release);
                 if shard.outside.is_empty() {
                     continue;
                 }
@@ -3235,6 +3372,10 @@ impl SlotMap {
                 shard.heaps = Arc::clone(&snapshot);
                 self.bump_view_gen(s);
                 shard.mark_all_written();
+                self.slots[s]
+                    .0
+                    .all_written_epoch
+                    .store(shard.all_written_epoch, Ordering::Release);
                 if !shard.unknown_slots.is_empty() {
                     let before = shard.unknown_slots.len();
                     shard.unknown_slots.retain(|&at| at < start || at >= end);
@@ -3242,6 +3383,10 @@ impl SlotMap {
                     if removed != 0 {
                         self.unknown_slots_count
                             .fetch_sub(removed, Ordering::Release);
+                        self.slots[s]
+                            .0
+                            .has_unknown
+                            .store(!shard.unknown_slots.is_empty(), Ordering::Release);
                     }
                 }
                 if shard.slot_count() == 0 {
@@ -3397,12 +3542,37 @@ impl SlotMap {
             }
         }
 
-        const DRAIN_LOCK_CHUNK: usize = 4;
+        const DRAIN_LOCK_CHUNK: usize = 1;
         for (s_idx, list) in shard_blocks.iter_mut().enumerate() {
             if list.is_empty() {
                 continue;
             }
+            let slot_meta = &self.slots[s_idx].0;
             for chunk in list.chunks(DRAIN_LOCK_CHUNK) {
+                // Lock-free fast-skip for clean non-image blocks: avoids contending with recording
+                // threads when `apply == 0 && again == 0` (~99%+ of `table_copies` records).
+                if chunk.len() == 1
+                    && !slot_meta.has_unknown.load(Ordering::Acquire)
+                    && slot_meta.unaligned_slots.load(Ordering::Acquire) == 0
+                    && slot_meta.all_written_epoch.load(Ordering::Acquire) < prev_epoch
+                {
+                    let acc = &accs[chunk[0] as usize];
+                    if acc.images == 0 && (acc.seen & (acc.conflict | acc.late)) == 0 {
+                        let gen1 = slot_meta.view_gen.load(Ordering::Acquire);
+                        let block = self.blocks.block(acc.blk);
+                        let occ = block.map_or(0, IndexBlock::occupied);
+                        let raced = block.map_or(0, |b| b.peek_since(prev_epoch));
+                        let gen2 = slot_meta.view_gen.load(Ordering::Acquire);
+                        if gen1 == gen2
+                            && !slot_meta.has_unknown.load(Ordering::Acquire)
+                            && slot_meta.unaligned_slots.load(Ordering::Acquire) == 0
+                            && slot_meta.all_written_epoch.load(Ordering::Acquire) < prev_epoch
+                            && (acc.seen & (occ | raced)) == 0
+                        {
+                            continue;
+                        }
+                    }
+                }
                 let mut shard = self.lock_slot(s_idx);
                 let deltas = &mut CompactDeltas {
                     incs: inc_buckets,
@@ -6087,6 +6257,136 @@ mod tests {
         assert!(m.rescan_impl());
         assert_eq!(m.named_of_impl(&[0x8101]), vec![(0, false, None)]);
 
+        crate::d3d12x::release_slots::forget(&[id]);
+    }
+
+    #[test]
+    fn lock_free_non_image_write_and_drain_compact_stay_consistent_under_contention() {
+        let mut heap_mem = vec![AlignedSlot([0u32; 8]); 64];
+        let base = heap_mem.as_mut_ptr() as u64;
+        assert_eq!(base % 32, 0);
+        let handle = 0x8201u64;
+        let va = 0x9000_0000u64;
+        let img = [0x4455_6677, 0x8899_aabb, 0xccdd_eeff, 0x9000_0031, 9, 8, 7, 6];
+        let m = std::sync::Arc::new(SlotMap::new());
+        m.next_id.store(32_000, Ordering::Relaxed);
+        let id = m.image_born_impl(handle);
+        crate::d3d12x::release_slots::view_written(&img, va, 0, id);
+        m.heap_made_impl(
+            base,
+            Heap {
+                bytes: (heap_mem.len() * 32) as u64,
+                visible: true,
+                placed: false,
+            },
+        );
+        // Ensure block exists so lock-free `written_resolved` fast path runs.
+        m.blocks.block_made(super::slot_block(base));
+        // Seed slot 0 with an image via drain; slots 1..64 remain non-image/empty.
+        heap_mem[0] = AlignedSlot(img);
+        let ep1 = super::begin_table_drain();
+        m.table_copied_compact_impl(&[(base, img)], 0, 1, false, false, ep1);
+        assert_eq!(m.named_of_impl(&[handle]), vec![(1, false, Some(0))]);
+
+        // Spawn 4 threads hammering `written_resolved(None)` on disjoint slots 1..33 concurrently with
+        // `table_copied_compact_impl` (non-image fast-skip + occasional image on slot 0) and `title_freed`.
+        let non_img = [0x1111_0001u32, 0, 0, 0, 0, 0, 0, 0];
+        let base_addr = base;
+        std::thread::scope(|scope| {
+            for t in 0..4u64 {
+                let m = std::sync::Arc::clone(&m);
+                scope.spawn(move || {
+                    for iter in 0..400u64 {
+                        let idx = 1 + t * 8 + (iter % 8);
+                        let at = base_addr + idx * super::SLOT;
+                        m.written_resolved(at, None, || {
+                            // SAFETY: Each thread `t` owns disjoint 32B aligned slots `1+t*8..9+t*8` in `heap_mem`.
+                            let val = [non_img[0] ^ (iter as u32), 0, 0, 0, 0, 0, 0, 0];
+                            unsafe { (at as *mut [u32; 8]).write_unaligned(val) };
+                        });
+                    }
+                });
+            }
+            let m_drain = std::sync::Arc::clone(&m);
+            let drain = scope.spawn(move || {
+                let mut prev = ep1;
+                for iter in 0..100u64 {
+                    let ep = super::begin_table_drain();
+                    let mut batch = Vec::with_capacity(9);
+                    for i in 1..9u64 {
+                        batch.push((base_addr + i * super::SLOT, non_img));
+                    }
+                    if iter % 5 == 0 {
+                        batch.push((base_addr, img));
+                    }
+                    m_drain.table_copied_compact_impl(&batch, 0, iter + 2, false, false, prev);
+                    prev = ep;
+                }
+            });
+            let m_free = std::sync::Arc::clone(&m);
+            let freer = scope.spawn(move || {
+                for iter in 0..60u64 {
+                    let idx = 1 + (iter % 31);
+                    m_free.title_freed_impl(base_addr + idx * super::SLOT);
+                }
+            });
+            drain.join().unwrap();
+            freer.join().unwrap();
+        });
+
+        // Slot 0 image count must remain exact (1), and zero unknown slots leaked.
+        assert_eq!(m.named_of_impl(&[handle]), vec![(1, false, Some(0))]);
+        assert_eq!(m.unknown_slots_count.load(Ordering::Acquire), 0);
+
+        // Now overwrite slot 0 via `written_resolved(None)` (must take slow locked path since occupied bit is 1).
+        m.written_resolved(base, None, || {
+            heap_mem[0] = AlignedSlot(non_img);
+        });
+        assert_eq!(m.named_of_impl(&[handle]), vec![(0, false, None)]);
+        crate::d3d12x::release_slots::forget(&[id]);
+    }
+
+    #[test]
+    fn non_image_spill_skips_non_image_drain_reread_but_catches_image_drain() {
+        let mut heap_mem = vec![AlignedSlot([0u32; 8]); 64];
+        let base = heap_mem.as_mut_ptr() as u64;
+        assert_eq!(base % 32, 0);
+        let handle = 0x8202u64;
+        let va = 0x9100_0000u64;
+        let img = [0x1234_5678, 0x9abc_def0, 0x2468_ace0, 0x9100_0031, 1, 2, 3, 4];
+        let non_img = [0x1111_2222u32, 0, 0, 0, 0, 0, 0, 0];
+        let m = SlotMap::new();
+        m.next_id.store(33_000, Ordering::Relaxed);
+        let id = m.image_born_impl(handle);
+        crate::d3d12x::release_slots::view_written(&img, va, 0, id);
+        m.heap_made_impl(
+            base,
+            Heap {
+                bytes: (heap_mem.len() * 32) as u64,
+                visible: true,
+                placed: false,
+            },
+        );
+        let block = m.blocks.block_made(super::slot_block(base));
+        let prev_epoch = super::begin_table_drain();
+        let target = base + 4 * super::SLOT;
+
+        // Lock-free non-image write marks `non_image_spill`, not `spill`.
+        heap_mem[4] = AlignedSlot(non_img);
+        assert!(m.written_resolved(target, None, || {}));
+        assert_eq!(block.spill.load(Ordering::Acquire), 0);
+        assert_ne!(block.non_image_spill.load(Ordering::Acquire) & super::slot_bit(target), 0);
+
+        // Clean non-image drain batch skips `lock_slot` and does 0 rereads.
+        let reread = m.table_copied_compact_impl(&[(target, non_img)], 0, 2, false, false, prev_epoch);
+        assert_eq!(reread, 0, "non_image_spill must not force reread for non-image drain");
+        assert_ne!(block.non_image_spill.load(Ordering::Acquire) & super::slot_bit(target), 0);
+
+        // Stale image drain on the same slot locks, drains `non_image_spill`, rereads heap, and keeps image absent.
+        let reread = m.table_copied_compact_impl(&[(target, img)], 0, 3, false, false, prev_epoch);
+        assert_eq!(reread, 1, "image drain must observe non_image_spill and reread heap");
+        assert_eq!(block.non_image_spill.load(Ordering::Acquire), 0);
+        assert_eq!(m.named_of_impl(&[handle]), vec![(0, false, None)]);
         crate::d3d12x::release_slots::forget(&[id]);
     }
 

@@ -13,6 +13,10 @@ struct Slot {
 pub(crate) struct Registry {
     slots: [Slot; SLOTS],
     filled: AtomicUsize,
+    /// Conservative bounding box covering all occupied slots (widened before `filled`
+    /// is published, tightened only after cleared bits are published).
+    min_start: AtomicUsize,
+    max_end: AtomicUsize,
     write: Mutex<()>,
 }
 
@@ -26,8 +30,28 @@ impl Registry {
                 }
             }; SLOTS],
             filled: AtomicUsize::new(0),
+            min_start: AtomicUsize::new(usize::MAX),
+            max_end: AtomicUsize::new(0),
             write: Mutex::new(()),
         }
+    }
+
+    fn recompute_bounds_locked(&self) {
+        let mut min = usize::MAX;
+        let mut max = 0usize;
+        let mut mask = self.filled.load(Ordering::Relaxed);
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let start = self.slots[i].start.load(Ordering::Relaxed);
+            let end = self.slots[i].end.load(Ordering::Relaxed);
+            if start != 0 {
+                min = min.min(start);
+                max = max.max(end);
+            }
+        }
+        self.min_start.store(min, Ordering::Release);
+        self.max_end.store(max, Ordering::Release);
     }
 
     fn vacant(&self) -> Option<(usize, &Slot)> {
@@ -36,8 +60,7 @@ impl Registry {
     }
 
     #[inline]
-    fn occupied(&self) -> impl Iterator<Item = &Slot> {
-        let mut mask = self.filled.load(Ordering::Acquire);
+    fn occupied_in(&self, mut mask: usize) -> impl Iterator<Item = &Slot> {
         std::iter::from_fn(move || {
             if mask == 0 {
                 return None;
@@ -59,6 +82,9 @@ impl Registry {
         let Some((i, slot)) = self.vacant() else {
             return false;
         };
+        // Widen conservative bounds BEFORE publishing the slot and `filled` bit.
+        self.min_start.fetch_min(at, Ordering::Release);
+        self.max_end.fetch_max(end, Ordering::Release);
         slot.end.store(end, Ordering::Relaxed);
         slot.start.store(at, Ordering::Release);
         self.filled.fetch_or(1 << i, Ordering::Release);
@@ -100,14 +126,24 @@ impl Registry {
                 gone.push((s, e - s));
             }
         }
+        if !gone.is_empty() {
+            self.recompute_bounds_locked();
+        }
         gone
     }
 
     pub(crate) fn holds(&self, at: usize, len: usize) -> bool {
+        let mask = self.filled.load(Ordering::Acquire);
+        if mask == 0 {
+            return false;
+        }
         let Some(end) = at.checked_add(len) else {
             return false;
         };
-        self.occupied().any(|slot| {
+        if at < self.min_start.load(Ordering::Acquire) || end > self.max_end.load(Ordering::Acquire) {
+            return false;
+        }
+        self.occupied_in(mask).any(|slot| {
             let start = slot.start.load(Ordering::Acquire);
             start != 0 && start <= at && end <= slot.end.load(Ordering::Relaxed)
         })
@@ -115,18 +151,32 @@ impl Registry {
 
     /// Whether `[at, at + len)` is exactly one registered range, no more and no less.
     pub(crate) fn is(&self, at: usize, len: usize) -> bool {
+        let mask = self.filled.load(Ordering::Acquire);
+        if mask == 0 {
+            return false;
+        }
         let Some(end) = at.checked_add(len).filter(|_| at != 0 && len != 0) else {
             return false;
         };
-        self.occupied().any(|slot| {
+        if at < self.min_start.load(Ordering::Acquire) || end > self.max_end.load(Ordering::Acquire) {
+            return false;
+        }
+        self.occupied_in(mask).any(|slot| {
             slot.start.load(Ordering::Acquire) == at && slot.end.load(Ordering::Relaxed) == end
         })
     }
 
     /// Whether any byte of `[at, at + len)` (at least one byte) is in a registered range.
     pub(crate) fn touches(&self, at: usize, len: usize) -> bool {
+        let mask = self.filled.load(Ordering::Acquire);
+        if mask == 0 {
+            return false;
+        }
         let end = at.saturating_add(len.max(1));
-        self.occupied().any(|slot| {
+        if end <= self.min_start.load(Ordering::Acquire) || at >= self.max_end.load(Ordering::Acquire) {
+            return false;
+        }
+        self.occupied_in(mask).any(|slot| {
             let start = slot.start.load(Ordering::Acquire);
             start != 0 && start < end && at < slot.end.load(Ordering::Relaxed)
         })
@@ -276,5 +326,67 @@ mod tests {
         assert!(r.holds(source, PAGE));
         assert_eq!(card_step(r.holds(destination, PAGE), true, true), CardStep::Queue);
         assert_eq!(card_step(r.holds(destination, PAGE), false, true), CardStep::Reveal);
+    }
+
+    #[test]
+    fn bounds_track_add_carve_split_and_empty_reset() {
+        let r = Registry::new();
+        assert_eq!(r.min_start.load(Ordering::Relaxed), usize::MAX);
+        assert_eq!(r.max_end.load(Ordering::Relaxed), 0);
+
+        assert!(r.add(CPU + 0x10_0000, 0x20_0000));
+        assert_eq!(r.min_start.load(Ordering::Relaxed), CPU + 0x10_0000);
+        assert_eq!(r.max_end.load(Ordering::Relaxed), CPU + 0x30_0000);
+
+        // Disjoint lower slot widens min_start; disjoint higher slot widens max_end.
+        assert!(r.add(0x1_0000_0000, PAGE));
+        assert_eq!(r.min_start.load(Ordering::Relaxed), 0x1_0000_0000);
+        assert_eq!(r.max_end.load(Ordering::Relaxed), CPU + 0x30_0000);
+        assert!(r.add(GPU, PAGE));
+        assert_eq!(r.max_end.load(Ordering::Relaxed), GPU + PAGE);
+
+        // Overlap refused must not change bounds.
+        assert!(!r.add(CPU + 0x15_0000, PAGE));
+        assert_eq!(r.min_start.load(Ordering::Relaxed), 0x1_0000_0000);
+        assert_eq!(r.max_end.load(Ordering::Relaxed), GPU + PAGE);
+
+        // Out-of-bounds and boundary edge queries (including len == 0).
+        assert!(!r.touches(0x1_0000_0000 - PAGE, PAGE));
+        assert!(!r.touches(GPU + PAGE, PAGE));
+        assert!(r.touches(0x1_0000_0000, 0));
+        assert!(r.holds(0x1_0000_0000, 0));
+        assert!(!r.holds(0x1_0000_0000 - 1, 0));
+        assert!(!r.is(0x1_0000_0000, 0));
+        assert!(r.is(0x1_0000_0000, PAGE));
+
+        // Zero-length gap between disjoint slots still returns false.
+        assert!(!r.touches(CPU, 0x10_0000));
+        assert!(!r.holds(CPU, 0x10_0000));
+
+        // Carve low edge narrows min_start; carve high edge narrows max_end.
+        assert_eq!(r.carve(0x1_0000_0000, PAGE), vec![(0x1_0000_0000, PAGE)]);
+        assert_eq!(r.min_start.load(Ordering::Relaxed), CPU + 0x10_0000);
+        assert_eq!(r.max_end.load(Ordering::Relaxed), GPU + PAGE);
+
+        assert_eq!(r.carve(GPU, PAGE), vec![(GPU, PAGE)]);
+        assert_eq!(r.min_start.load(Ordering::Relaxed), CPU + 0x10_0000);
+        assert_eq!(r.max_end.load(Ordering::Relaxed), CPU + 0x30_0000);
+
+        // Carving middle splits slot and keeps outer bounds exact.
+        assert_eq!(r.carve(CPU + 0x15_0000, 0x5_0000), vec![(CPU + 0x15_0000, 0x5_0000)]);
+        assert_eq!(r.min_start.load(Ordering::Relaxed), CPU + 0x10_0000);
+        assert_eq!(r.max_end.load(Ordering::Relaxed), CPU + 0x30_0000);
+        assert!(r.holds(CPU + 0x10_0000, 0x5_0000));
+        assert!(!r.touches(CPU + 0x15_0000, 0x5_0000));
+        assert!(r.holds(CPU + 0x1a_0000, 0x16_0000));
+
+        // Emptying resets bounds to (MAX, 0).
+        assert_eq!(
+            r.carve(CPU + 0x10_0000, 0x20_0000),
+            vec![(CPU + 0x10_0000, 0x5_0000), (CPU + 0x1a_0000, 0x16_0000)]
+        );
+        assert_eq!(r.filled.load(Ordering::Relaxed), 0);
+        assert_eq!(r.min_start.load(Ordering::Relaxed), usize::MAX);
+        assert_eq!(r.max_end.load(Ordering::Relaxed), 0);
     }
 }

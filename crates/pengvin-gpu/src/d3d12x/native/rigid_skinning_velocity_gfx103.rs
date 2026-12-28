@@ -47,7 +47,8 @@ fn matches_options(opts: &ShaderOptions, gfx: HostGfx) -> bool {
 }
 
 pub(super) fn matches(code: &[u8], opts: &ShaderOptions) -> bool {
-    matches_for(code, opts, HostGfx::Gfx10_3)
+    matches!(opts.target.gfx, HostGfx::Gfx10_1 | HostGfx::Gfx10_3)
+        && matches_for(code, opts, opts.target.gfx)
 }
 
 pub(super) fn matches_for(code: &[u8], opts: &ShaderOptions, gfx: HostGfx) -> bool {

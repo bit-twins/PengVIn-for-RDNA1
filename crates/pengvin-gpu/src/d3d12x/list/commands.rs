@@ -128,7 +128,16 @@ impl Streams {
         self.records + kernels::STREAM_RECORD * u64::from(row)
     }
 
-    fn place(&self, cmd: VkCommandBuffer, vk: &backend::VkBackend) {
+    fn place(&mut self, cmd: VkCommandBuffer, vk: &backend::VkBackend) {
+        // Group equal `group_bytes` into contiguous runs (largest first) without reading back
+        // write-combined upload memory: each RegionArgs carries its explicit destination record VA.
+        if self.region_args.len() > 1 {
+            self.region_args.sort_by_key(|a| std::cmp::Reverse(a.group_bytes));
+        }
+        for (slot, args) in self.region_args.iter().enumerate() {
+            // SAFETY: `self.table` holds at least `self.rows` contiguous `RegionArgs` slots.
+            unsafe { (self.table as *mut kernels::RegionArgs).add(slot).write_unaligned(*args) };
+        }
         let table = to_gpu_va(self.table);
         let push = [table as u32, (table >> 32) as u32, self.rows, self.size];
         if bind_kernel(cmd, Kernel::MeshRegions, bytes_of(&push)) {
@@ -144,44 +153,95 @@ impl Streams {
         let push = |first: u32, words: &[u32]| unsafe {
             (vk.fns.cmd_push_constants)(cmd, vk.pipeline_layout, VK_SHADER_STAGE_ALL, 4 * first, 4 * words.len() as u32, words.as_ptr().cast());
         };
-        self.encode(
+        let draw_count = self.draws.len() as u64;
+        let binds = self.encode(
             vk.rdna1() && crate::settings::settings().rdna1_stream_pushes,
             to_gpu_va,
             |shader| vk.cmd_bind_shaders(cmd, &[backend::VK_SHADER_STAGE_COMPUTE_BIT], &[shader]),
             push,
-            |va| {
-                deferred::emit(vk, cmd, DrawCall::DispatchIndirect { va, stride: 12, count: 1 }, None, None);
+            |va, direct| {
+                let call = if direct != 0 {
+                    DrawCall::Dispatch([direct, 1, 1])
+                } else {
+                    DrawCall::DispatchIndirect { va, stride: 12, count: 1 }
+                };
+                deferred::emit(vk, cmd, call, None, None);
             },
         );
+        STREAM_STATS.batches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        STREAM_STATS.draws.fetch_add(draw_count, std::sync::atomic::Ordering::Relaxed);
+        STREAM_STATS.rows.fetch_add(u64::from(self.rows), std::sync::atomic::Ordering::Relaxed);
+        STREAM_STATS.binds.fetch_add(binds.actual, std::sync::atomic::Ordering::Relaxed);
+        STREAM_STATS.binds_saved.fetch_add(binds.saved, std::sync::atomic::Ordering::Relaxed);
+        let (dst_stage, dst_access) = Self::post_barrier_masks(self.has_compact);
         barriers::emit(
             cmd,
             backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            backend::VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
-            backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+            dst_stage,
+            dst_access,
         );
+    }
+
+    fn post_barrier_masks(has_compact: bool) -> (u64, u64) {
+        if has_compact {
+            (
+                backend::VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT
+                    | backend::VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                backend::VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT
+                    | backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+            )
+        } else {
+            (
+                backend::VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+            )
+        }
+    }
+
+    fn place_dst_access(storage: u64, has_compact: bool) -> u64 {
+        backend::VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT
+            | if storage != 0 { backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT } else { 0 }
+            | if has_compact { backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT } else { 0 }
     }
 
     // All dispatches here use the same pipeline layout. Start with a full push on
     // every batch, including when a command buffer or a draw allocation is reused.
+    // Batched draws are side-effect-free and write disjoint stream regions, so sorting
+    // by shader handle cuts redundant shader binds and shrinks push-constant diffs.
     fn encode(
         &mut self,
         compact: bool,
         to_gpu_va: impl Fn(u64) -> u64,
         mut bind: impl FnMut(crate::vk::ffi::VkShaderEXT),
         mut push: impl FnMut(u32, &[u32]),
-        mut dispatch: impl FnMut(u64),
-    ) {
+        mut dispatch: impl FnMut(u64, u32),
+    ) -> StreamBinds {
         use pengvin_shader::spirv::STREAM_BASE;
+        let mut unsorted_binds = 0u64;
+        let mut prev_unsorted = None;
+        for d in &self.draws {
+            if prev_unsorted.replace(d.shader) != Some(d.shader) {
+                unsorted_binds += 1;
+            }
+        }
+        if self.draws.len() > 1 {
+            // Co-sort by (shader, push words) to minimize shader binds and push-constant diffs.
+            self.draws.sort_unstable_by(|a, b| a.shader.cmp(&b.shader).then_with(|| a.words.cmp(&b.words)));
+        }
+        let direct_only = self.direct_only;
+        let mut actual_binds = 0u64;
         let mut bound = None;
         let mut previous = None;
         for draw in &mut self.draws {
             if bound.replace(draw.shader) != Some(draw.shader) {
                 bind(draw.shader);
+                actual_binds += 1;
             }
             if !compact {
                 push(0, &draw.words);
             }
+            let direct = if direct_only { draw.direct_groups } else { 0 };
             for row in draw.rows.clone() {
                 let va = self.records + kernels::STREAM_RECORD * u64::from(row);
                 let base = to_gpu_va(va + kernels::STREAM_RECORD - 4);
@@ -199,11 +259,18 @@ impl Streams {
                 } else {
                     push(0, &draw.words);
                 }
-                dispatch(va);
+                dispatch(va, direct);
             }
             previous = Some(&draw.words);
         }
+        StreamBinds { actual: actual_binds, saved: unsorted_binds.saturating_sub(actual_binds) }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StreamBinds {
+    actual: u64,
+    saved: u64,
 }
 
 impl Recorded {
@@ -236,13 +303,17 @@ struct Streams {
     rows: u32,
     size: u32,
     reserved: u64,
+    has_compact: bool,
+    direct_only: bool,
     draws: Vec<StreamDraw>,
+    region_args: Vec<kernels::RegionArgs>,
 }
 
 struct StreamDraw {
     shader: crate::vk::ffi::VkShaderEXT,
     words: [u32; 64],
     rows: std::ops::Range<u32>,
+    direct_groups: u32,
 }
 
 /// The rows batches of one list take for their mesh draws, and the records written for them.
@@ -252,13 +323,26 @@ pub(super) struct StreamRows {
     records: u64,
     used: u32,
     spare: Vec<StreamDraw>,
+    spare_args: Vec<kernels::RegionArgs>,
 }
 
 impl StreamRows {
-    fn recycle(&mut self, mut draws: Vec<StreamDraw>, reuse: bool) {
+    /// Holds four full batches before rolling over, cutting mid-batch slab-wrap flushes.
+    const SLAB_ROWS: u32 = 4 * kernels::REGION_ROWS;
+
+    fn recycle(
+        &mut self,
+        mut draws: Vec<StreamDraw>,
+        mut region_args: Vec<kernels::RegionArgs>,
+        reuse: bool,
+    ) {
         if reuse && draws.capacity() <= kernels::REGION_ROWS as usize {
             draws.clear();
             self.spare = draws;
+        }
+        if reuse && region_args.capacity() <= kernels::REGION_ROWS as usize {
+            region_args.clear();
+            self.spare_args = region_args;
         }
     }
 
@@ -266,15 +350,19 @@ impl StreamRows {
         std::mem::take(&mut self.spare)
     }
 
+    fn take_region_args(&mut self) -> Vec<kernels::RegionArgs> {
+        std::mem::take(&mut self.spare_args)
+    }
+
     const fn left(&self) -> u32 {
-        if self.table == 0 { 0 } else { kernels::REGION_ROWS - self.used }
+        if self.table == 0 { 0 } else { Self::SLAB_ROWS - self.used }
     }
 
     const fn holds(&self, n: u32) -> bool {
         n <= self.left()
     }
 
-    /// `n` rows next to each other and their records; `fresh` gives memory for [`kernels::REGION_ROWS`] of both.
+    /// `n` rows next to each other and their records; `fresh` gives memory for [`Self::SLAB_ROWS`] of both.
     fn take(&mut self, n: u32, fresh: impl FnOnce() -> Option<(u64, u64)>) -> Option<(u64, u64)> {
         if !self.holds(n) {
             let (table, records) = fresh()?;
@@ -287,6 +375,47 @@ impl StreamRows {
         Some((self.table + size_of::<kernels::RegionArgs>() as u64 * row, self.records + kernels::STREAM_RECORD * row))
     }
 }
+
+struct StreamStats {
+    batches: std::sync::atomic::AtomicU64,
+    draws: std::sync::atomic::AtomicU64,
+    rows: std::sync::atomic::AtomicU64,
+    binds: std::sync::atomic::AtomicU64,
+    binds_saved: std::sync::atomic::AtomicU64,
+    fb_memory: std::sync::atomic::AtomicU64,
+    fb_stats: std::sync::atomic::AtomicU64,
+    fb_pred: std::sync::atomic::AtomicU64,
+    fb_limit: std::sync::atomic::AtomicU64,
+    fb_size: std::sync::atomic::AtomicU64,
+    fl_room: std::sync::atomic::AtomicU64,
+    fl_limit: std::sync::atomic::AtomicU64,
+    fl_wrap: std::sync::atomic::AtomicU64,
+    frames: std::sync::atomic::AtomicU64,
+}
+
+impl StreamStats {
+    const fn new() -> Self {
+        use std::sync::atomic::AtomicU64;
+        Self {
+            batches: AtomicU64::new(0),
+            draws: AtomicU64::new(0),
+            rows: AtomicU64::new(0),
+            binds: AtomicU64::new(0),
+            binds_saved: AtomicU64::new(0),
+            fb_memory: AtomicU64::new(0),
+            fb_stats: AtomicU64::new(0),
+            fb_pred: AtomicU64::new(0),
+            fb_limit: AtomicU64::new(0),
+            fb_size: AtomicU64::new(0),
+            fl_room: AtomicU64::new(0),
+            fl_limit: AtomicU64::new(0),
+            fl_wrap: AtomicU64::new(0),
+            frames: AtomicU64::new(0),
+        }
+    }
+}
+
+static STREAM_STATS: StreamStats = StreamStats::new();
 
 /// How many mesh draws one batch may place in the stream, from the room the batches of past frames asked for.
 /// Over three quarters of the stream cuts it to five eighths, before rising demand loses a draw. Too much cuts it to
@@ -931,10 +1060,25 @@ impl CommandList {
             self.cmd,
             backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            backend::VK_ACCESS_2_MEMORY_READ_BIT | backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
+            backend::VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
+                | barriers::PRE_RASTERIZATION_STAGE
+                | backend::VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                | backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            backend::VK_ACCESS_2_TRANSFER_READ_BIT
+                | backend::VK_ACCESS_2_TRANSFER_WRITE_BIT
+                | backend::VK_ACCESS_2_SHADER_READ_BIT
+                | backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+                | backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+                | backend::VK_ACCESS_2_UNIFORM_READ_BIT,
+        );
+        let mut dirty = self.dirty_stages;
+        dirty.mark(barriers::DirtyStages::COMPUTE);
+        dirty.update_after_emit(
+            backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
         );
         self.compute_clobbered();
+        self.dirty_stages = dirty;
     }
 
     fn resolve_queries(&mut self, heap: This, kind: u32, start: u32, n: u32, dst: u64) {
@@ -980,13 +1124,7 @@ impl CommandList {
         if value == 0 {
             return;
         }
-        barriers::emit(
-            self.cmd,
-            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
-            backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
-        );
+        barriers::before_records(self.cmd, &mut self.dirty_stages);
         let args = kernels::PredicateArgs {
             source: to_gpu_va(at),
             destination: to_gpu_va(value),
@@ -1006,7 +1144,14 @@ impl CommandList {
             backend::VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT,
             backend::VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT,
         );
+        let mut dirty = self.dirty_stages;
+        dirty.mark(barriers::DirtyStages::COMPUTE);
+        dirty.update_after_emit(
+            backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        );
         self.compute_clobbered();
+        self.dirty_stages = dirty;
         self.predicate.value = value;
     }
 
@@ -1091,16 +1236,9 @@ impl CommandList {
             return;
         };
         let (cmd, vk) = (batch.cmd, batch.vk);
-        let streams = batch.streams.take();
+        let mut streams = batch.streams.take();
         if streams.is_some() {
-            // The draws before this one may still read the stream, in this list or in one submitted before it.
-            barriers::emit(
-                cmd,
-                backend::VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
-                backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                backend::VK_ACCESS_2_MEMORY_READ_BIT | backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
-            );
+            barriers::before_streams(cmd, &mut batch.dirty);
         } else {
             barriers::before_records(cmd, &mut batch.dirty);
         }
@@ -1110,9 +1248,10 @@ impl CommandList {
                 run_each(cmd, vk, run, grids);
             }
         }
-        if let Some(streams) = &streams {
+        if let Some(streams) = &mut streams {
             streams.place(cmd, vk);
         }
+        let has_compact = streams.as_ref().is_some_and(|s| s.has_compact);
         let storage = if batch.grids { STAGE_MESH_SHADER } else { 0 }
             | if streams.is_some() { backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT } else { 0 };
         barriers::emit(
@@ -1120,11 +1259,15 @@ impl CommandList {
             backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
             backend::VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | storage,
-            backend::VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | if storage != 0 { backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT } else { 0 },
+            Streams::place_dst_access(storage, has_compact),
         );
         if let Some(mut streams) = streams {
             streams.run(cmd, vk);
-            self.stream_rows.recycle(streams.draws, vk.rdna1() && crate::settings::settings().rdna1_reuse_batches);
+            self.stream_rows.recycle(
+                streams.draws,
+                streams.region_args,
+                vk.rdna1() && crate::settings::settings().rdna1_reuse_batches,
+            );
         }
         vk.end_command_buffer(cmd);
         crate::d3d12x::sync::closed(cmd);
@@ -1212,7 +1355,14 @@ impl CommandList {
             backend::VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
             backend::VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
         );
+        let mut dirty = self.dirty_stages;
+        dirty.mark(barriers::DirtyStages::COMPUTE);
+        dirty.update_after_emit(
+            backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        );
         self.compute_clobbered();
+        self.dirty_stages = dirty;
         true
     }
 
@@ -1267,11 +1417,21 @@ impl CommandList {
         words: &[u32; 64],
         call: DrawCall,
     ) -> Option<(u64, u32)> {
-        if layout.writes_memory() || self.counting_statistics() || self.predicate.open || self.predicate.value != 0 {
+        use std::sync::atomic::Ordering::Relaxed;
+        if layout.writes_memory() {
+            STREAM_STATS.fb_memory.fetch_add(1, Relaxed);
             return None;
         }
-        let limit = BATCH_DRAWS.load(std::sync::atomic::Ordering::Relaxed);
-        let (source, stride, count, max) = match call {
+        if self.counting_statistics() {
+            STREAM_STATS.fb_stats.fetch_add(1, Relaxed);
+            return None;
+        }
+        if self.predicate.open || self.predicate.value != 0 {
+            STREAM_STATS.fb_pred.fetch_add(1, Relaxed);
+            return None;
+        }
+        let limit = BATCH_DRAWS.load(Relaxed);
+        let (source, stride, count, max, direct_groups) = match call {
             DrawCall::Mesh([n, ..]) if n <= kernels::MESH_GROUPS && limit != 0 => {
                 let at = self.transient(12);
                 if at == 0 {
@@ -1279,22 +1439,39 @@ impl CommandList {
                 }
                 // SAFETY: `at` is 12 bytes of the list's upload memory.
                 unsafe { (at as *mut [u32; 3]).write([n, 1, 1]) };
-                (at, 12, 0, 1)
+                (at, 12, 0, 1, n)
             }
             DrawCall::Indirect { range, count, max, .. } if (1..=limit).contains(&max) => {
-                (range.address, range.stride, count.address, max)
+                (range.address, range.stride, count.address, max, 0)
             }
-            _ => return None,
+            _ => {
+                STREAM_STATS.fb_limit.fetch_add(1, Relaxed);
+                return None;
+            }
         };
         let bytes = u64::from(layout.group_bytes());
-        let needed = known_groups(&call) * bytes;
+        let needed = known_groups(&call).checked_mul(bytes)?;
         if bytes == 0 || needed > size {
+            STREAM_STATS.fb_size.fetch_add(1, Relaxed);
             return None;
         }
         let mut reserved = needed;
         if let Some(stream) = self.batch.as_ref().and_then(|b| b.streams.as_ref()) {
-            let end = stream.reserved.next_multiple_of(bytes) + needed;
-            if end > size || stream.rows + max > limit || !self.stream_rows.holds(max) {
+            // Do not inflate `reserved` with alignment padding for indirect draws (`needed == 0`);
+            // `Streams::place` groups equal `group_bytes` largest-first and `BatchLimit` bounds indirect demand.
+            let end = if needed == 0 {
+                stream.reserved
+            } else {
+                stream.reserved.checked_next_multiple_of(bytes)?.checked_add(needed)?
+            };
+            if end > size {
+                STREAM_STATS.fl_room.fetch_add(1, Relaxed);
+                self.run_batch();
+            } else if stream.rows + max > limit {
+                STREAM_STATS.fl_limit.fetch_add(1, Relaxed);
+                self.run_batch();
+            } else if !self.stream_rows.holds(max) {
+                STREAM_STATS.fl_wrap.fetch_add(1, Relaxed);
                 self.run_batch();
             } else {
                 reserved = end;
@@ -1306,7 +1483,7 @@ impl CommandList {
         }
         let mut rows = std::mem::take(&mut self.stream_rows);
         let taken = rows.take(max, || {
-            const ROWS: usize = kernels::REGION_ROWS as usize;
+            const ROWS: usize = StreamRows::SLAB_ROWS as usize;
             let table = self.alloc_list_upload(super::Writer::Cpu, ROWS * size_of::<kernels::RegionArgs>(), 16);
             let records = self.gpu_output(ROWS * kernels::STREAM_RECORD as usize);
             (table != 0 && records != 0).then_some((table, records))
@@ -1315,9 +1492,20 @@ impl CommandList {
         let (table, records) = taken?;
         // A batch's later draws take the rows right after its first, or it would have run above.
         let streams = self.batch.as_mut()?.streams.get_or_insert_with(|| Streams {
-            table, records, rows: 0, size: size as u32, reserved: 0, draws: self.stream_rows.take_draws(),
+            table,
+            records,
+            rows: 0,
+            size: size as u32,
+            reserved: 0,
+            has_compact: false,
+            direct_only: true,
+            draws: self.stream_rows.take_draws(),
+            region_args: self.stream_rows.take_region_args(),
         });
         streams.reserved = reserved;
+        let compact = layout.compact_prims();
+        streams.has_compact |= compact;
+        streams.direct_only &= direct_groups != 0;
         let first = streams.rows;
         streams.rows += max;
         for index in 0..max {
@@ -1330,12 +1518,11 @@ impl CommandList {
                 index,
                 vertices: layout.draw_vertices(),
                 group_bytes: layout.group_bytes(),
-                pad: 0,
+                pad: u32::from(compact),
             };
-            // SAFETY: `take` gave this batch its rows next to each other, and `row` is one of them.
-            unsafe { (streams.table as *mut kernels::RegionArgs).add(row as usize).write_unaligned(args) };
+            streams.region_args.push(args);
         }
-        streams.draws.push(StreamDraw { shader, words: *words, rows: first..streams.rows });
+        streams.draws.push(StreamDraw { shader, words: *words, rows: first..streams.rows, direct_groups });
         Some((streams.record(first), max))
     }
 
@@ -1447,7 +1634,48 @@ pub(crate) fn report_refused() {
         let mib = |units: u32| (u64::from(units) * kernels::WANTED_UNIT) >> 20;
         tracing::warn!("{dropped} mesh groups did not fit the mesh stream and were not drawn: a batch asked for {} MiB of {}, and now holds {} draws", mib(wanted), mib(room), limit.draws);
     }
+    let batch_draws_limit = limit.draws;
     drop(limit);
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        let frames = STREAM_STATS.frames.fetch_add(1, Relaxed) + 1;
+        if frames % 300 == 0 {
+            let batches = STREAM_STATS.batches.swap(0, Relaxed);
+            let draws = STREAM_STATS.draws.swap(0, Relaxed);
+            let rows = STREAM_STATS.rows.swap(0, Relaxed);
+            let binds = STREAM_STATS.binds.swap(0, Relaxed);
+            let binds_saved = STREAM_STATS.binds_saved.swap(0, Relaxed);
+            let fb_memory = STREAM_STATS.fb_memory.swap(0, Relaxed);
+            let fb_stats = STREAM_STATS.fb_stats.swap(0, Relaxed);
+            let fb_pred = STREAM_STATS.fb_pred.swap(0, Relaxed);
+            let fb_limit = STREAM_STATS.fb_limit.swap(0, Relaxed);
+            let fb_size = STREAM_STATS.fb_size.swap(0, Relaxed);
+            let fl_room = STREAM_STATS.fl_room.swap(0, Relaxed);
+            let fl_limit = STREAM_STATS.fl_limit.swap(0, Relaxed);
+            let fl_wrap = STREAM_STATS.fl_wrap.swap(0, Relaxed);
+            if batches != 0 || fb_memory != 0 || fb_stats != 0 || fb_pred != 0 || fb_limit != 0 || fb_size != 0 {
+                tracing::info!(
+                    batches,
+                    draws,
+                    rows,
+                    binds,
+                    binds_saved,
+                    fb_memory,
+                    fb_stats,
+                    fb_pred,
+                    fb_limit,
+                    fb_size,
+                    fl_room,
+                    fl_limit,
+                    fl_wrap,
+                    batch_draws_limit,
+                    wanted_mib = (u64::from(wanted) * kernels::WANTED_UNIT) >> 20,
+                    room_mib = (u64::from(room) * kernels::WANTED_UNIT) >> 20,
+                    "stats: mesh_stream"
+                );
+            }
+        }
+    }
     for (k, (block, was)) in blocks.iter().zip(&before).enumerate() {
         let refused = block[stat::REFUSED].wrapping_sub(was[stat::REFUSED]);
         let capped = if k >= Records::Draw as usize { block[stat::WIDE].wrapping_sub(was[stat::WIDE]) } else { 0 };
@@ -1992,7 +2220,7 @@ unsafe fn record_clock_query(
     barriers::emit(
         cmd,
         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
+        backend::VK_ACCESS_2_NONE,
         backend::VK_PIPELINE_STAGE_2_COPY_BIT,
         backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
     );
@@ -2017,8 +2245,21 @@ unsafe fn record_clock_query(
         cmd,
         backend::VK_PIPELINE_STAGE_2_COPY_BIT,
         backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        backend::VK_ACCESS_2_MEMORY_READ_BIT | backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
+        backend::VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
+            | backend::VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT
+            | backend::VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT
+            | backend::VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT
+            | barriers::PRE_RASTERIZATION_STAGE
+            | backend::VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+            | backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        backend::VK_ACCESS_2_TRANSFER_READ_BIT
+            | backend::VK_ACCESS_2_TRANSFER_WRITE_BIT
+            | backend::VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT
+            | backend::VK_ACCESS_2_INDEX_READ_BIT
+            | backend::VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT
+            | backend::VK_ACCESS_2_SHADER_READ_BIT
+            | backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+            | backend::VK_ACCESS_2_UNIFORM_READ_BIT,
     );
 }
 
@@ -2043,7 +2284,7 @@ unsafe fn flush_clock_queries(
     barriers::emit(
         cmd,
         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
+        backend::VK_ACCESS_2_NONE,
         backend::VK_PIPELINE_STAGE_2_COPY_BIT,
         backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
     );
@@ -2079,8 +2320,21 @@ unsafe fn flush_clock_queries(
         cmd,
         backend::VK_PIPELINE_STAGE_2_COPY_BIT,
         backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        backend::VK_ACCESS_2_MEMORY_READ_BIT | backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
+        backend::VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
+            | backend::VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT
+            | backend::VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT
+            | backend::VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT
+            | barriers::PRE_RASTERIZATION_STAGE
+            | backend::VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+            | backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        backend::VK_ACCESS_2_TRANSFER_READ_BIT
+            | backend::VK_ACCESS_2_TRANSFER_WRITE_BIT
+            | backend::VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT
+            | backend::VK_ACCESS_2_INDEX_READ_BIT
+            | backend::VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT
+            | backend::VK_ACCESS_2_SHADER_READ_BIT
+            | backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+            | backend::VK_ACCESS_2_UNIFORM_READ_BIT,
     );
     for (pool, first, count) in coalesce_query_resets(pending) {
         // SAFETY: `cmd` is outside a render pass; `vkCmdResetQueryPool` establishes an implicit

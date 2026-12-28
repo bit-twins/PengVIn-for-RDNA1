@@ -122,10 +122,24 @@ shaders! {
         lds_dwords: 0,
         uses_raw_desc: true,
     }
+    vehicle_pixel_rdna1("vehicle.frag", ["-DPENGVIN_GFX101"]) {
+        stage: Pixel,
+        matches: vehicle_pixel_rdna1::matches,
+        architectures: &[Architecture::Rdna1],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+    }
     vehicle_nodeform_pixel("vehicle.frag", ["-DPENGVIN_NO_DEFORM"]) {
         stage: Pixel,
         matches: vehicle_nodeform_pixel::matches,
         architectures: &[Architecture::Rdna2],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+    }
+    vehicle_nodeform_pixel_rdna1("vehicle.frag", ["-DPENGVIN_GFX101", "-DPENGVIN_NO_DEFORM"]) {
+        stage: Pixel,
+        matches: vehicle_nodeform_pixel_rdna1::matches,
+        architectures: &[Architecture::Rdna1],
         lds_dwords: 0,
         uses_raw_desc: true,
     }
@@ -241,7 +255,7 @@ shaders! {
     ped_skinning_gfx103("ped_skinning.comp", ["-DPED_GFX103"]) {
         stage: Compute(Raw, F32),
         matches: ped_skinning_gfx103::matches,
-        architectures: &[Architecture::Rdna2],
+        architectures: &[Architecture::Rdna1, Architecture::Rdna2],
         lds_dwords: 0,
         uses_raw_desc: true,
     }
@@ -289,7 +303,7 @@ shaders! {
     rigid_skinning_velocity_gfx103("rigid_skinning_velocity.comp", ["-DPENGVIN_GFX103"]) {
         stage: Compute(Raw, F32),
         matches: rigid_skinning_velocity_gfx103::matches,
-        architectures: &[Architecture::Rdna2],
+        architectures: &[Architecture::Rdna1, Architecture::Rdna2],
         lds_dwords: 0,
         uses_raw_desc: true,
     }
@@ -365,6 +379,14 @@ shaders! {
         uses_raw_desc: true,
     }
 
+    final_gather_rdna1("final_gather.comp", ["-DPENGVIN_GFX101"]) {
+        stage: Compute(Raw, F32),
+        matches: final_gather_rdna1::matches,
+        architectures: &[Architecture::Rdna1],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+    }
+
     final_gather_gfx103("final_gather.comp", ["-DPENGVIN_GFX103"]) {
         stage: Compute(Raw, F32),
         matches: final_gather_gfx103::matches,
@@ -401,6 +423,14 @@ shaders! {
         stage: Compute(Raw, F32),
         matches: final_gather_gfx12::matches,
         architectures: &[Architecture::Rdna4],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+    }
+
+    irradiance_cache_shade_verify_rdna1("irradiance_cache_shade_verify.comp", ["-DPENGVIN_GFX101"]) {
+        stage: Compute(Raw, F32),
+        matches: irradiance_cache_shade_verify_rdna1::matches,
+        architectures: &[Architecture::Rdna1],
         lds_dwords: 0,
         uses_raw_desc: true,
     }

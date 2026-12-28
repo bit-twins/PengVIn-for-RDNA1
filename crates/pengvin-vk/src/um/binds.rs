@@ -299,6 +299,9 @@ impl Pending {
     }
 
     pub(crate) fn requeue(&self, from: Order, to: Order) {
+        if !self.busy() {
+            return;
+        }
         let mut queue = self.queue();
         let Some(queue) = queue.as_mut() else {
             return;
@@ -311,8 +314,11 @@ impl Pending {
         }
     }
 
-        /// The count of `bind`s applied when no entry waits; read under the lock the entries leave under.
+    /// The count of `bind`s applied when no entry waits; read under the lock the entries leave under.
     pub(crate) fn settled(&self) -> Option<u64> {
+        if !self.busy() {
+            return Some(self.told.load(Ordering::Acquire));
+        }
         let queue = self.queue();
         let idle = queue.as_ref().is_none_or(|q| q.entries.0.is_empty() && q.in_flight.is_empty());
         idle.then(|| self.told.load(Ordering::Acquire))

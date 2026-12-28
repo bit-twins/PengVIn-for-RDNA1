@@ -2,7 +2,7 @@ use pengvin_shader::{Addresses, Descriptors, HostGfx, ShaderOptions, ShaderStage
 
 fn matches_options(opts: &ShaderOptions) -> bool {
     opts.stage == ShaderStage::Compute
-        && opts.target.gfx == HostGfx::Gfx10_3
+        && matches!(opts.target.gfx, HostGfx::Gfx10_1 | HostGfx::Gfx10_3)
         && opts.target.descriptors == Descriptors::Raw
         && opts.target.addresses == Addresses::Identity
         && super::ped_skinning_gfx12::matches_options(opts)

@@ -934,7 +934,7 @@ const LIST_UPLOAD_CHUNK: usize = 8 << 10;
 const GRAPHICS_RESOLVED: usize = 32;
 const COMPUTE_RESOLVED: usize = 16;
 const UNRESOLVED: u8 = u8::MAX;
-const USED_PAGE_SLOTS: usize = 16;
+const USED_PAGE_SLOTS: usize = 128;
 
 struct Slot<K> {
     pso: usize,
@@ -1641,7 +1641,7 @@ impl CommandList {
             return;
         }
         let page = va >> 16;
-        let slot = ((page ^ (page >> 4)) as usize) & (USED_PAGE_SLOTS - 1);
+        let slot = ((page ^ (page >> 7)) as usize) & (USED_PAGE_SLOTS - 1);
         if self.used_pages[slot] != page {
             self.used_pages[slot] = page;
             crate::um::used("a page a recorded call names", va, 1);
@@ -2532,8 +2532,7 @@ impl CommandList {
             self.cmd_pushed_pso = 0;
         }
         let id = held.bound.id();
-        if let Some(first) = id.bind_start(self.graphics.bound.as_ref()) {
-            held.bound.bind_from(vk, self.cmd, first);
+        if held.bound.bind_diff(vk, self.cmd, self.graphics.bound.as_ref()) {
             let witness_ids = held.bound.programs();
             self.binds.bound(id.word(), true, self.draws_recorded, witness_ids);
             if super::submit_witness::enabled()
@@ -3320,7 +3319,10 @@ impl CommandList {
             return;
         }
         self.seg_work = true;
-        self.run_batch();
+        // Top-of-pipe markers never wait for prior GPU writes, and `self.cmd` executes after `batch.cmd`.
+        if bottom {
+            self.run_batch();
+        }
         if self.queries.has_pending_clocks() {
             self.end_rendering();
         }
@@ -4235,15 +4237,87 @@ extern "win64" fn targets(this: This, count: u32, rtv_handles: *const u64, singl
     l.targets_dirty_cleared = false;
 }
 
+/// Returns `true` when every legacy resource barrier only orders rasterization / attachment /
+/// pixel-shader / resolve stages and therefore cannot reorder against compute dispatches hoisted
+/// into `batch.cmd` (`batch.records` or `mesh_stream`).
+pub(super) fn barriers_gfx_only(slice: &[D3d12ResourceBarrier]) -> bool {
+    const GFX_STATES: u32 = barriers::STATE_RENDER_TARGET
+        | barriers::STATE_DEPTH_WRITE
+        | barriers::STATE_DEPTH_READ
+        | barriers::STATE_PIXEL_SHADER_RESOURCE
+        | barriers::STATE_RESOLVE_SOURCE
+        | barriers::STATE_RESOLVE_DEST;
+    slice.iter().all(|b| {
+        b.ty == 0
+            && b.flags == 0
+            && b.transition.state_before != 0
+            && b.transition.state_after != 0
+            && (b.transition.state_before & !GFX_STATES) == 0
+            && (b.transition.state_after & !GFX_STATES) == 0
+    })
+}
+
+/// Returns `true` when every Enhanced Barrier group contains only texture barriers whose sync and
+/// access masks stay strictly within rasterization / attachment / pixel-shader / resolve stages
+/// (excluding `SYNC_NONE`, compute, non-pixel shading, copies, indirect, CBV/VB/IB, and UAV).
+pub(super) fn barrier_groups_gfx_only(groups: &[D3d12BarrierGroup]) -> bool {
+    const SYNC_PIXEL_SHADING: u32 = 0x10;
+    const SYNC_DEPTH_STENCIL: u32 = 0x20;
+    const SYNC_RENDER_TARGET: u32 = 0x40;
+    const SYNC_RESOLVE: u32 = 0x400;
+    const GFX_SYNC: u32 = SYNC_PIXEL_SHADING | SYNC_DEPTH_STENCIL | SYNC_RENDER_TARGET | SYNC_RESOLVE;
+
+    const ACCESS_RENDER_TARGET: u32 = 0x8;
+    const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
+    const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
+    const ACCESS_SHADER_RESOURCE: u32 = 0x80;
+    const ACCESS_RESOLVE_DEST: u32 = 0x1000;
+    const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
+    const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+    const GFX_ACCESS: u32 = ACCESS_RENDER_TARGET
+        | ACCESS_DEPTH_STENCIL_WRITE
+        | ACCESS_DEPTH_STENCIL_READ
+        | ACCESS_SHADER_RESOURCE
+        | ACCESS_RESOLVE_DEST
+        | ACCESS_RESOLVE_SOURCE
+        | ACCESS_NO_ACCESS;
+
+    groups.iter().all(|g| {
+        if g.ty != 1 || g.ptr.is_null() || g.count > 4096 {
+            return false;
+        }
+        for k in 0..g.count as usize {
+            // SAFETY: caller guarantees `g.count` entries of `TEXTURE_BARRIER_BYTES` each.
+            let words = unsafe { g.ptr.add(k * barriers::TEXTURE_BARRIER_BYTES).cast::<u32>() };
+            let sync_before = unsafe { words.add(0).read_unaligned() };
+            let sync_after = unsafe { words.add(1).read_unaligned() };
+            let access_before = unsafe { words.add(2).read_unaligned() };
+            let access_after = unsafe { words.add(3).read_unaligned() };
+            if sync_before == 0
+                || sync_after == 0
+                || (sync_before & !GFX_SYNC) != 0
+                || (sync_after & !GFX_SYNC) != 0
+                || (access_before & !GFX_ACCESS) != 0
+                || (access_after & !GFX_ACCESS) != 0
+            {
+                return false;
+            }
+        }
+        true
+    })
+}
+
 extern "win64" fn barrier(this: This, n: u32, ptr: *const D3d12ResourceBarrier) -> u32 {
     if n == 0 || ptr.is_null() {
         return 0;
     }
     let l = list(this);
-    l.run_batch();
+    let slice = unsafe { std::slice::from_raw_parts(ptr, n as usize) };
+    if super::texture_layers::any() || !barriers_gfx_only(slice) {
+        l.run_batch();
+    }
     l.pause_rendering();
     l.barriers += 1;
-    let slice = unsafe { std::slice::from_raw_parts(ptr, n as usize) };
     if super::readback::has_targets() {
         const WRITE_STATES: u32 = barriers::STATE_RENDER_TARGET
             | barriers::STATE_UNORDERED_ACCESS
@@ -4284,7 +4358,10 @@ extern "win64" fn barrier_groups(this: This, n: u32, groups: *const D3d12Barrier
         return;
     }
     let l = list(this);
-    l.run_batch();
+    let slice = unsafe { std::slice::from_raw_parts(groups, n as usize) };
+    if super::texture_layers::any() || !barrier_groups_gfx_only(slice) {
+        l.run_batch();
+    }
     let paused_pass = l.rendering;
     let empty_range = VkImageSubresourceRange {
         aspect_mask: 0,
@@ -4346,7 +4423,6 @@ extern "win64" fn barrier_groups(this: This, n: u32, groups: *const D3d12Barrier
     };
     l.pause_rendering();
     l.barriers += 1;
-    let slice = unsafe { std::slice::from_raw_parts(groups, n as usize) };
     if super::texture_layers::any() {
         barriers::left_by_groups(slice, |res| l.lay_over(res));
     }
@@ -4421,7 +4497,6 @@ fn clear_attachment(
     let (Some(begin_fn), Some(end_fn)) = (vk.fns.cmd_begin_rendering, vk.fns.cmd_end_rendering) else {
         return false;
     };
-    l.run_batch();
     let full = matches!(rects, [r] if r.offset.x == 0 && r.offset.y == 0 && r.extent.width == att.width && r.extent.height == att.height);
     let layers = att.layer_count.max(1);
     let packed4 = att.packed4.is_some();
@@ -4459,6 +4534,7 @@ fn clear_attachment(
         });
         return true;
     }
+    l.run_batch();
     l.pause_rendering();
     let need_twin_in = att.shared_shadow
         || !full

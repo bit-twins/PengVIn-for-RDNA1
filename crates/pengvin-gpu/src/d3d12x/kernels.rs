@@ -899,11 +899,12 @@ fn mesh_streams(tabled: bool) -> Vec<u32> {
 pub(crate) const WANTED_UNIT: u64 = 4096;
 
 /// The most draws one batch places.
-pub(crate) const REGION_ROWS: u32 = 256;
+pub(crate) const REGION_ROWS: u32 = 512;
 
 /// One draw of a batch: its record as [`RecordArgs`] has it, the `index`th under the count, and the
 /// [`STREAM_RECORD`] written for it.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct RegionArgs {
     pub source: u64,
     pub destination: u64,
@@ -918,13 +919,18 @@ pub(crate) struct RegionArgs {
 const _: () = assert!(size_of::<RegionArgs>() as u64 == RECORD_ROW);
 
 /// Gives each draw of a batch its own part of the mesh stream. One workgroup: every invocation reads its
-/// row's groups, the first lays them out one after the other, each from a whole multiple of its own group
-/// size so that the draw's first instance names its first group, and every invocation writes its record. A
-/// draw past the end of the stream runs nothing and is counted in [`stat::DROPPED`]; [`stat::WANTED`] keeps the room all of them asked for.
+/// row's groups; when `parallel` is set, all 256 invocations run a Hillis-Steele segmented inclusive scan
+/// over contiguous equal-`group_bytes` runs (plus a parallel `wanted` sum) and compute reciprocals/capacities
+/// per segment head in parallel, so invocation 0 steps once per distinct `group_bytes` run instead of per row
+/// (falling back to per-row placement only inside a segment that overflows `room`). A draw past the end of the
+/// stream runs nothing and is counted in [`stat::DROPPED`]; [`stat::WANTED`] keeps the room all of them asked for.
 ///
 /// Push: the table of [`RegionArgs`] (64 bits), its rows, the stream's bytes.
 fn mesh_regions(parallel: bool) -> Vec<u32> {
-    let columns = if parallel { 4 } else { 2 };
+    const OP_IEQUAL: u16 = 170;
+    const OP_LOGICAL_AND: u16 = 167;
+    const OP_UMUL_EXTENDED: u16 = 151;
+    let columns = if parallel { 11 } else { 2 };
     let (mut k, shared) = K::sharing(&[true, false, false], REGION_ROWS, columns * REGION_ROWS);
     let p_shared = k.b.ty_ptr(SC_WORKGROUP, k.t_u32);
     k.begin();
@@ -932,10 +938,12 @@ fn mesh_regions(parallel: bool) -> Vec<u32> {
     let used_var = k.op(OP_VARIABLE, k.p_fn_u32, &[SC_FUNCTION]);
     let dropped_var = k.op(OP_VARIABLE, k.p_fn_u32, &[SC_FUNCTION]);
     let wanted_var = k.op(OP_VARIABLE, k.p_fn_u32, &[SC_FUNCTION]);
+    let step_var = k.op(OP_VARIABLE, k.p_fn_u32, &[SC_FUNCTION]);
     let zero = k.u32c(0);
     let one = k.u32c(1);
     let rows = k.arg(1);
     let size = k.arg(2);
+    let table_addr = k.arg(0);
     let i = k.invocation();
     k.set_table(&RECORD_FIELDS);
     k.packed = Some((i, i));
@@ -945,19 +953,48 @@ fn mesh_regions(parallel: bool) -> Vec<u32> {
         let far = k.op(OP_IADD, k.t_u32, &[row, half]);
         [row, far].map(|at| k.op(OP_ACCESS_CHAIN, p_shared, &[shared, at]))
     };
+    let slot = |k: &mut K, col: u32, row: u32| {
+        let base = k.u32c(col * REGION_ROWS);
+        let at = k.op(OP_IADD, k.t_u32, &[row, base]);
+        k.op(OP_ACCESS_CHAIN, p_shared, &[shared, at])
+    };
     let wait = |k: &mut K| {
         let scope = k.u32c(SCOPE_WORKGROUP);
         let order = k.u32c(WORKGROUP_ACQUIRE_RELEASE);
         k.b.inst(OP_CONTROL_BARRIER, &[scope, scope, order]);
     };
-
-    let factors = |k: &mut K, row: u32| {
-        let start = k.u32c(2 * REGION_ROWS);
-        let at = k.op(OP_IADD, k.t_u32, &[row, start]);
-        cell(k, at)
+    // In two steps, so that the most groups of the biggest size stay below 32 bits.
+    let up = |k: &mut K, value: u32, bits: u32| {
+        let (most, bits) = (k.u32c((1 << bits) - 1), k.u32c(bits));
+        let value = k.op(OP_IADD, k.t_u32, &[value, most]);
+        k.op(OP_SHIFT_RIGHT_LOGICAL, k.t_u32, &[value, bits])
     };
+    let wanted_units = |k: &mut K, bytes: u32, groups: u32| {
+        let pieces = up(k, bytes, 8);
+        let pieces = k.op(OP_IMUL, k.t_u32, &[pieces, groups]);
+        up(k, pieces, WANTED_UNIT.ilog2() - 8)
+    };
+    let align_up = |k: &mut K, used: u32, factor: u32, bytes: u32| {
+        // The reciprocal rounds up by less than one unit. Since used < 2^32,
+        // the high word is the floor or ceiling of used / bytes. Correct a
+        // floor only when it falls short. Even the ceiling times bytes fits
+        // in u32 (the 256 MiB stream plus at most one group of padding).
+        let pair = k.b.ty_struct(&[k.t_u32, k.t_u32]);
+        let product = k.op(OP_UMUL_EXTENDED, pair, &[used, factor]);
+        let estimate = k.op(OP_COMPOSITE_EXTRACT, k.t_u32, &[product, 1]);
+        let extent = k.op(OP_IMUL, k.t_u32, &[estimate, bytes]);
+        let short = k.op(OP_ULESS_THAN, k.t_bool, &[extent, used]);
+        let correction = k.op(OP_SELECT, k.t_u32, &[short, one, zero]);
+        k.op(OP_IADD, k.t_u32, &[estimate, correction])
+    };
+
     let [groups_at, place_at] = cell(&mut k, i);
     k.b.inst(OP_STORE, &[groups_at, zero]);
+    if parallel {
+        k.b.inst(OP_STORE, &[place_at, zero]);
+        let wanted_at = slot(&mut k, 4, i);
+        k.b.inst(OP_STORE, &[wanted_at, zero]);
+    }
     let live = k.op(OP_ULESS_THAN, k.t_bool, &[i, rows]);
     let [row, counted, given, run, read] = [(); 5].map(|()| k.id());
     k.select_if(live, row, read);
@@ -968,17 +1005,6 @@ fn mesh_regions(parallel: bool) -> Vec<u32> {
     let index = k.arg(4);
     let group_bytes = k.arg(6);
     k.b.inst(OP_STORE, &[place_at, group_bytes]);
-    if parallel {
-        // Each live row computes ceil(2^32 / bytes) and its capacity before
-        // the barrier. A group always contains at least one vec4.
-        let [factor_at, room_at] = factors(&mut k, i);
-        let max = k.u32c(u32::MAX);
-        let floor = k.op(OP_UDIV, k.t_u32, &[max, group_bytes]);
-        let factor = k.op(OP_IADD, k.t_u32, &[floor, one]);
-        let room = k.op(OP_UDIV, k.t_u32, &[size, group_bytes]);
-        k.b.inst(OP_STORE, &[factor_at, factor]);
-        k.b.inst(OP_STORE, &[room_at, room]);
-    }
     let nowhere = k.u64c(0);
     let has_count = k.op(OP_INOT_EQUAL, k.t_bool, &[count_at, nowhere]);
     k.select_if(has_count, counted, given);
@@ -995,11 +1021,299 @@ fn mesh_regions(parallel: bool) -> Vec<u32> {
     let most = k.u32c(MESH_GROUPS);
     let (groups, _) = mesh_groups(&mut k, source, stats, most, zero);
     k.b.inst(OP_STORE, &[groups_at, groups]);
+    if parallel {
+        let units = wanted_units(&mut k, group_bytes, groups);
+        let wanted_at = slot(&mut k, 4, i);
+        k.b.inst(OP_STORE, &[wanted_at, units]);
+    }
     k.branch(end);
     k.label(end);
     k.branch(read);
     k.label(read);
     wait(&mut k);
+
+    if parallel {
+        let [groups_at, bytes_at] = cell(&mut k, i);
+        let orig_g = k.op(OP_LOAD, k.t_u32, &[groups_at]);
+        let my_b = k.op(OP_LOAD, k.t_u32, &[bytes_at]);
+
+        // Determine segment boundaries across contiguous equal-`group_bytes` runs.
+        let yes = k.op(OP_IEQUAL, k.t_bool, &[zero, zero]);
+        let [chk_prev, prev_done] = [(); 2].map(|()| k.id());
+        let not_zero = k.op(OP_INOT_EQUAL, k.t_bool, &[i, zero]);
+        let live_not_zero = k.op(OP_LOGICAL_AND, k.t_bool, &[live, not_zero]);
+        k.select_if(live_not_zero, chk_prev, prev_done);
+        k.label(chk_prev);
+        let prev_i = k.op(OP_ISUB, k.t_u32, &[i, one]);
+        let prev_b_at = slot(&mut k, 1, prev_i);
+        let prev_b = k.op(OP_LOAD, k.t_u32, &[prev_b_at]);
+        let diff_prev = k.op(OP_INOT_EQUAL, k.t_bool, &[my_b, prev_b]);
+        k.branch(prev_done);
+        k.label(prev_done);
+        let is_head = k.op(OP_PHI, k.t_bool, &[diff_prev, chk_prev, yes, read]);
+
+        let i_next = k.op(OP_IADD, k.t_u32, &[i, one]);
+        let has_next = k.op(OP_ULESS_THAN, k.t_bool, &[i_next, rows]);
+        let [chk_next, next_done] = [(); 2].map(|()| k.id());
+        let live_has_next = k.op(OP_LOGICAL_AND, k.t_bool, &[live, has_next]);
+        k.select_if(live_has_next, chk_next, next_done);
+        k.label(chk_next);
+        let next_b_at = slot(&mut k, 1, i_next);
+        let next_b = k.op(OP_LOAD, k.t_u32, &[next_b_at]);
+        let diff_next = k.op(OP_INOT_EQUAL, k.t_bool, &[my_b, next_b]);
+        k.branch(next_done);
+        k.label(next_done);
+        let is_tail_raw = k.op(OP_PHI, k.t_bool, &[diff_next, chk_next, yes, prev_done]);
+        let is_tail = k.op(OP_LOGICAL_AND, k.t_bool, &[live, is_tail_raw]);
+
+        let val_at = slot(&mut k, 2, i);
+        let meta_at = slot(&mut k, 3, i);
+        let wanted_at = slot(&mut k, 4, i);
+        k.b.inst(OP_STORE, &[val_at, orig_g]);
+        let c_head_flag = k.u32c(1024);
+        let flag = k.op(OP_SELECT, k.t_u32, &[is_head, c_head_flag, zero]);
+        let init_meta = k.op(OP_BITWISE_OR, k.t_u32, &[i, flag]);
+        k.b.inst(OP_STORE, &[meta_at, init_meta]);
+
+        // Only segment heads compute reciprocal factor and capacity, in parallel.
+        let head_live = k.op(OP_LOGICAL_AND, k.t_bool, &[live, is_head]);
+        let [calc_head, head_done] = [(); 2].map(|()| k.id());
+        k.select_if(head_live, calc_head, head_done);
+        k.label(calc_head);
+        let max_u32 = k.u32c(u32::MAX);
+        let floor = k.op(OP_UDIV, k.t_u32, &[max_u32, my_b]);
+        let factor = k.op(OP_IADD, k.t_u32, &[floor, one]);
+        let room = k.op(OP_UDIV, k.t_u32, &[size, my_b]);
+        let factor_at = slot(&mut k, 8, i);
+        let room_at = slot(&mut k, 9, i);
+        k.b.inst(OP_STORE, &[factor_at, factor]);
+        k.b.inst(OP_STORE, &[room_at, room]);
+        k.branch(head_done);
+        k.label(head_done);
+        wait(&mut k);
+
+        // 9-step Hillis-Steele segmented inclusive scan (val + meta) and `wanted` prefix sum.
+        k.b.inst(OP_STORE, &[step_var, one]);
+        let [s_hdr, s_body, s_prev, s_merge, s_next, s_exit] = [(); 6].map(|()| k.id());
+        let mask_id = k.u32c(1023);
+        let c_flag_shift = k.u32c(10);
+        k.branch(s_hdr);
+        k.label(s_hdr);
+        let step = k.op(OP_LOAD, k.t_u32, &[step_var]);
+        let s_more = k.op(OP_ULESS_THAN, k.t_bool, &[step, half]);
+        k.b.inst(OP_LOOP_MERGE, &[s_exit, s_next, 0]);
+        k.b.inst(OP_BRANCH_CONDITIONAL, &[s_more, s_body, s_exit]);
+        k.label(s_body);
+        let cur_v = k.op(OP_LOAD, k.t_u32, &[val_at]);
+        let cur_m = k.op(OP_LOAD, k.t_u32, &[meta_at]);
+        let cur_w = k.op(OP_LOAD, k.t_u32, &[wanted_at]);
+        let has_prev = k.op(OP_UGREATER_THAN_EQUAL, k.t_bool, &[i, step]);
+        k.select_if(has_prev, s_prev, s_merge);
+        k.label(s_prev);
+        let p_idx = k.op(OP_ISUB, k.t_u32, &[i, step]);
+        let pv_at = slot(&mut k, 2, p_idx);
+        let pm_at = slot(&mut k, 3, p_idx);
+        let pw_at = slot(&mut k, 4, p_idx);
+        let p_v = k.op(OP_LOAD, k.t_u32, &[pv_at]);
+        let p_m = k.op(OP_LOAD, k.t_u32, &[pm_at]);
+        let p_w = k.op(OP_LOAD, k.t_u32, &[pw_at]);
+        let cur_h = k.op(OP_SHIFT_RIGHT_LOGICAL, k.t_u32, &[cur_m, c_flag_shift]);
+        let stop = k.op(OP_INOT_EQUAL, k.t_bool, &[cur_h, zero]);
+        let sum_v = k.op(OP_IADD, k.t_u32, &[cur_v, p_v]);
+        let comb_v = k.op(OP_SELECT, k.t_u32, &[stop, cur_v, sum_v]);
+        let cur_id = k.op(OP_BITWISE_AND, k.t_u32, &[cur_m, mask_id]);
+        let p_id = k.op(OP_BITWISE_AND, k.t_u32, &[p_m, mask_id]);
+        let comb_id = k.op(OP_SELECT, k.t_u32, &[stop, cur_id, p_id]);
+        let p_h = k.op(OP_SHIFT_RIGHT_LOGICAL, k.t_u32, &[p_m, c_flag_shift]);
+        let comb_h = k.op(OP_BITWISE_OR, k.t_u32, &[cur_h, p_h]);
+        let comb_h_shift = k.op(OP_SHIFT_LEFT_LOGICAL, k.t_u32, &[comb_h, c_flag_shift]);
+        let comb_m = k.op(OP_BITWISE_OR, k.t_u32, &[comb_id, comb_h_shift]);
+        let comb_w = k.op(OP_IADD, k.t_u32, &[cur_w, p_w]);
+        k.branch(s_merge);
+        k.label(s_merge);
+        let new_v = k.op(OP_PHI, k.t_u32, &[comb_v, s_prev, cur_v, s_body]);
+        let new_m = k.op(OP_PHI, k.t_u32, &[comb_m, s_prev, cur_m, s_body]);
+        let new_w = k.op(OP_PHI, k.t_u32, &[comb_w, s_prev, cur_w, s_body]);
+        wait(&mut k);
+        k.b.inst(OP_STORE, &[val_at, new_v]);
+        k.b.inst(OP_STORE, &[meta_at, new_m]);
+        k.b.inst(OP_STORE, &[wanted_at, new_w]);
+        wait(&mut k);
+        k.branch(s_next);
+        k.label(s_next);
+        let next_step = k.op(OP_SHIFT_LEFT_LOGICAL, k.t_u32, &[step, one]);
+        k.b.inst(OP_STORE, &[step_var, next_step]);
+        k.branch(s_hdr);
+        k.label(s_exit);
+
+        let my_local_inc = k.op(OP_LOAD, k.t_u32, &[val_at]);
+        let my_meta = k.op(OP_LOAD, k.t_u32, &[meta_at]);
+        let my_head = k.op(OP_BITWISE_AND, k.t_u32, &[my_meta, mask_id]);
+        let [pub_tail, pub_done] = [(); 2].map(|()| k.id());
+        k.select_if(is_tail, pub_tail, pub_done);
+        k.label(pub_tail);
+        let total_at = slot(&mut k, 5, my_head);
+        let next_at = slot(&mut k, 6, my_head);
+        k.b.inst(OP_STORE, &[total_at, my_local_inc]);
+        k.b.inst(OP_STORE, &[next_at, i_next]);
+        k.branch(pub_done);
+        k.label(pub_done);
+        wait(&mut k);
+
+        // Thread 0 places one segment per iteration (fast path) or falls back per-row if a segment overflows.
+        let [place, placed] = [(); 2].map(|()| k.id());
+        let first = k.op(OP_IEQUAL, k.t_bool, &[i, zero]);
+        k.select_if(first, place, placed);
+        k.label(place);
+        for var in [row_var, used_var, dropped_var] {
+            k.b.inst(OP_STORE, &[var, zero]);
+        }
+        let [header, seg_body, fast_lbl, slow_lbl, sl_hdr, sl_body, sl_next, sl_exit, seg_merge, seg_next, exit] =
+            [(); 11].map(|()| k.id());
+        k.branch(header);
+        k.label(header);
+        let head = k.op(OP_LOAD, k.t_u32, &[row_var]);
+        let more = k.op(OP_ULESS_THAN, k.t_bool, &[head, rows]);
+        k.b.inst(OP_LOOP_MERGE, &[exit, seg_next, 0]);
+        k.b.inst(OP_BRANCH_CONDITIONAL, &[more, seg_body, exit]);
+        k.label(seg_body);
+        let bytes_h_at = slot(&mut k, 1, head);
+        let total_h_at = slot(&mut k, 5, head);
+        let next_h_at = slot(&mut k, 6, head);
+        let base_h_at = slot(&mut k, 7, head);
+        let factor_h_at = slot(&mut k, 8, head);
+        let room_h_at = slot(&mut k, 9, head);
+        let bytes = k.op(OP_LOAD, k.t_u32, &[bytes_h_at]);
+        let total = k.op(OP_LOAD, k.t_u32, &[total_h_at]);
+        let next_head = k.op(OP_LOAD, k.t_u32, &[next_h_at]);
+        let factor = k.op(OP_LOAD, k.t_u32, &[factor_h_at]);
+        let room = k.op(OP_LOAD, k.t_u32, &[room_h_at]);
+        let used = k.op(OP_LOAD, k.t_u32, &[used_var]);
+        let start = align_up(&mut k, used, factor, bytes);
+        let room_ge_start = k.op(OP_UGREATER_THAN_EQUAL, k.t_bool, &[room, start]);
+        let left = k.op(OP_ISUB, k.t_u32, &[room, start]);
+        let total_fits = k.op(OP_UGREATER_THAN_EQUAL, k.t_bool, &[left, total]);
+        let fits = k.op(OP_LOGICAL_AND, k.t_bool, &[room_ge_start, total_fits]);
+        k.b.inst(OP_SELECTION_MERGE, &[seg_merge, 0]);
+        k.b.inst(OP_BRANCH_CONDITIONAL, &[fits, fast_lbl, slow_lbl]);
+        k.label(fast_lbl);
+        k.b.inst(OP_STORE, &[base_h_at, start]);
+        let end_g = k.op(OP_IADD, k.t_u32, &[start, total]);
+        let end_bytes = k.op(OP_IMUL, k.t_u32, &[end_g, bytes]);
+        let nonempty = k.op(OP_INOT_EQUAL, k.t_bool, &[total, zero]);
+        let next_used = k.op(OP_SELECT, k.t_u32, &[nonempty, end_bytes, used]);
+        k.b.inst(OP_STORE, &[used_var, next_used]);
+        k.branch(seg_merge);
+        k.label(slow_lbl);
+        let sentinel = k.u32c(u32::MAX);
+        k.b.inst(OP_STORE, &[base_h_at, sentinel]);
+        let r_var = wanted_var;
+        k.b.inst(OP_STORE, &[r_var, head]);
+        k.branch(sl_hdr);
+        k.label(sl_hdr);
+        let r = k.op(OP_LOAD, k.t_u32, &[r_var]);
+        let sl_more = k.op(OP_ULESS_THAN, k.t_bool, &[r, next_head]);
+        k.b.inst(OP_LOOP_MERGE, &[sl_exit, sl_next, 0]);
+        k.b.inst(OP_BRANCH_CONDITIONAL, &[sl_more, sl_body, sl_exit]);
+        k.label(sl_body);
+        let g_r_at = slot(&mut k, 0, r);
+        let p_r_at = slot(&mut k, 10, r);
+        let g_r = k.op(OP_LOAD, k.t_u32, &[g_r_at]);
+        let u_r = k.op(OP_LOAD, k.t_u32, &[used_var]);
+        let st_r = align_up(&mut k, u_r, factor, bytes);
+        let ok_st = k.op(OP_UGREATER_THAN_EQUAL, k.t_bool, &[room, st_r]);
+        let left_r = k.op(OP_ISUB, k.t_u32, &[room, st_r]);
+        let ok_g = k.op(OP_UGREATER_THAN_EQUAL, k.t_bool, &[left_r, g_r]);
+        let kept_ok = k.op(OP_LOGICAL_AND, k.t_bool, &[ok_st, ok_g]);
+        let kept_r = k.op(OP_SELECT, k.t_u32, &[kept_ok, g_r, zero]);
+        k.b.inst(OP_STORE, &[g_r_at, kept_r]);
+        k.b.inst(OP_STORE, &[p_r_at, st_r]);
+        let end_r = k.op(OP_IADD, k.t_u32, &[st_r, g_r]);
+        let end_r_bytes = k.op(OP_IMUL, k.t_u32, &[end_r, bytes]);
+        let ran_r = k.op(OP_INOT_EQUAL, k.t_bool, &[kept_r, zero]);
+        let next_u_r = k.op(OP_SELECT, k.t_u32, &[ran_r, end_r_bytes, u_r]);
+        k.b.inst(OP_STORE, &[used_var, next_u_r]);
+        let lost_r = k.op(OP_ISUB, k.t_u32, &[g_r, kept_r]);
+        let d_cur = k.op(OP_LOAD, k.t_u32, &[dropped_var]);
+        let d_new = k.op(OP_IADD, k.t_u32, &[d_cur, lost_r]);
+        k.b.inst(OP_STORE, &[dropped_var, d_new]);
+        k.branch(sl_next);
+        k.label(sl_next);
+        let r_inc = k.op(OP_IADD, k.t_u32, &[r, one]);
+        k.b.inst(OP_STORE, &[r_var, r_inc]);
+        k.branch(sl_hdr);
+        k.label(sl_exit);
+        k.branch(seg_merge);
+        k.label(seg_merge);
+        k.branch(seg_next);
+        k.label(seg_next);
+        k.b.inst(OP_STORE, &[row_var, next_head]);
+        k.branch(header);
+        k.label(exit);
+        let last_idx = k.u32c(REGION_ROWS - 1);
+        let total_wanted_at = slot(&mut k, 4, last_idx);
+        let total_wanted = k.op(OP_LOAD, k.t_u32, &[total_wanted_at]);
+        k.b.inst(OP_STORE, &[wanted_var, total_wanted]);
+        let stats = k.arg(3);
+        let scope = k.u32c(SCOPE_DEVICE);
+        for (var, word, op) in [(dropped_var, stat::DROPPED, OP_ATOMIC_IADD), (wanted_var, stat::WANTED, OP_ATOMIC_UMAX)] {
+            let [tell, told] = [(); 2].map(|()| k.id());
+            let value = k.op(OP_LOAD, k.t_u32, &[var]);
+            let any = k.op(OP_INOT_EQUAL, k.t_bool, &[value, zero]);
+            k.select_if(any, tell, told);
+            k.label(tell);
+            let delta = k.u64c(4 * word as u64);
+            let at = k.add64(stats, delta);
+            let at = k.op(OP_CONVERT_UTOPTR, k.p_mem_u32, &[at]);
+            k.op(op, k.t_u32, &[at, scope, zero, value]);
+            k.branch(told);
+            k.label(told);
+        }
+        k.branch(placed);
+        k.label(placed);
+        wait(&mut k);
+
+        let [write, wr_fast, wr_slow, wr_merge, done] = [(); 5].map(|()| k.id());
+        k.select_if(live, write, done);
+        k.label(write);
+        let base_at = slot(&mut k, 7, my_head);
+        let base = k.op(OP_LOAD, k.t_u32, &[base_at]);
+        let sentinel = k.u32c(u32::MAX);
+        let is_fast = k.op(OP_INOT_EQUAL, k.t_bool, &[base, sentinel]);
+        k.b.inst(OP_SELECTION_MERGE, &[wr_merge, 0]);
+        k.b.inst(OP_BRANCH_CONDITIONAL, &[is_fast, wr_fast, wr_slow]);
+        k.label(wr_fast);
+        let excl = k.op(OP_ISUB, k.t_u32, &[my_local_inc, orig_g]);
+        let fast_start = k.op(OP_IADD, k.t_u32, &[base, excl]);
+        k.branch(wr_merge);
+        k.label(wr_slow);
+        let slow_g_at = slot(&mut k, 0, i);
+        let slow_p_at = slot(&mut k, 10, i);
+        let slow_g = k.op(OP_LOAD, k.t_u32, &[slow_g_at]);
+        let slow_p = k.op(OP_LOAD, k.t_u32, &[slow_p_at]);
+        k.branch(wr_merge);
+        k.label(wr_merge);
+        let groups = k.op(OP_PHI, k.t_u32, &[orig_g, wr_fast, slow_g, wr_slow]);
+        let start = k.op(OP_PHI, k.t_u32, &[fast_start, wr_fast, slow_p, wr_slow]);
+        let destination = k.arg(1);
+        let vertices = k.arg(5);
+        // When `RegionArgs.pad` (offset 44) is nonzero, the mesh compute shader compacts live
+        // primitives and updates STREAM_RECORD[3] (`vertexCount`) via atomicUMax from 0.
+        let row_addr = k.offset(table_addr, i, RECORD_ROW);
+        let pad_off = k.u64c(44);
+        let pad_addr = k.add64(row_addr, pad_off);
+        let is_compact = k.load32(pad_addr);
+        let compact_on = k.op(OP_INOT_EQUAL, k.t_bool, &[is_compact, zero]);
+        let init_verts = k.op(OP_SELECT, k.t_u32, &[compact_on, zero, vertices]);
+        for (n, value) in [groups, one, one, init_verts, groups, zero, start].into_iter().enumerate() {
+            let offset = k.u64c(4 * n as u64);
+            let at = k.add64(destination, offset);
+            k.store32(at, value);
+        }
+        k.branch(done);
+        k.label(done);
+        return k.end();
+    }
 
     let [place, placed] = [(); 2].map(|()| k.id());
     let others = k.op(OP_INOT_EQUAL, k.t_bool, &[i, zero]);
@@ -1021,29 +1335,10 @@ fn mesh_regions(parallel: bool) -> Vec<u32> {
     let groups = k.op(OP_LOAD, k.t_u32, &[groups_at]);
     let bytes = k.op(OP_LOAD, k.t_u32, &[place_at]);
     let used = k.op(OP_LOAD, k.t_u32, &[used_var]);
-    let (start, room) = if parallel {
-        const OP_UMUL_EXTENDED: u16 = 151;
-        let [factor_at, room_at] = factors(&mut k, row);
-        let factor = k.op(OP_LOAD, k.t_u32, &[factor_at]);
-        let room = k.op(OP_LOAD, k.t_u32, &[room_at]);
-        // The reciprocal rounds up by less than one unit. Since used < 2^32,
-        // the high word is the floor or ceiling of used / bytes. Correct a
-        // floor only when it falls short. Even the ceiling times bytes fits
-        // in u32 (the 256 MiB stream plus at most one group of padding).
-        let pair = k.b.ty_struct(&[k.t_u32, k.t_u32]);
-        let product = k.op(OP_UMUL_EXTENDED, pair, &[used, factor]);
-        let estimate = k.op(OP_COMPOSITE_EXTRACT, k.t_u32, &[product, 1]);
-        let extent = k.op(OP_IMUL, k.t_u32, &[estimate, bytes]);
-        let short = k.op(OP_ULESS_THAN, k.t_bool, &[extent, used]);
-        let correction = k.op(OP_SELECT, k.t_u32, &[short, one, zero]);
-        (k.op(OP_IADD, k.t_u32, &[estimate, correction]), room)
-    } else {
-        let last = k.op(OP_ISUB, k.t_u32, &[bytes, one]);
-        let up = k.op(OP_IADD, k.t_u32, &[used, last]);
-        let start = k.op(OP_UDIV, k.t_u32, &[up, bytes]);
-        let room = k.op(OP_UDIV, k.t_u32, &[size, bytes]);
-        (start, room)
-    };
+    let last = k.op(OP_ISUB, k.t_u32, &[bytes, one]);
+    let up_b = k.op(OP_IADD, k.t_u32, &[used, last]);
+    let start = k.op(OP_UDIV, k.t_u32, &[up_b, bytes]);
+    let room = k.op(OP_UDIV, k.t_u32, &[size, bytes]);
     let end = k.op(OP_IADD, k.t_u32, &[start, groups]);
     let over = k.op(OP_ULESS_THAN, k.t_bool, &[room, end]);
     let kept = k.op(OP_SELECT, k.t_u32, &[over, zero, groups]);
@@ -1057,15 +1352,7 @@ fn mesh_regions(parallel: bool) -> Vec<u32> {
     let dropped = k.op(OP_LOAD, k.t_u32, &[dropped_var]);
     let dropped = k.op(OP_IADD, k.t_u32, &[dropped, lost]);
     k.b.inst(OP_STORE, &[dropped_var, dropped]);
-    // In two steps, so that the most groups of the biggest size stay below 32 bits.
-    let up = |k: &mut K, value: u32, bits: u32| {
-        let (most, bits) = (k.u32c((1 << bits) - 1), k.u32c(bits));
-        let value = k.op(OP_IADD, k.t_u32, &[value, most]);
-        k.op(OP_SHIFT_RIGHT_LOGICAL, k.t_u32, &[value, bits])
-    };
-    let pieces = up(&mut k, bytes, 8);
-    let pieces = k.op(OP_IMUL, k.t_u32, &[pieces, groups]);
-    let units = up(&mut k, pieces, WANTED_UNIT.ilog2() - 8);
+    let units = wanted_units(&mut k, bytes, groups);
     let wanted = k.op(OP_LOAD, k.t_u32, &[wanted_var]);
     let wanted = k.op(OP_IADD, k.t_u32, &[wanted, units]);
     k.b.inst(OP_STORE, &[wanted_var, wanted]);

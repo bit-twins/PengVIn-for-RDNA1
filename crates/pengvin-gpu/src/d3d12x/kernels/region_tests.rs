@@ -5,20 +5,22 @@ fn the_serial_placement_loop_no_longer_divides_per_row() {
     for parallel in [false, true] {
         let words = mesh_regions(parallel);
         let mut rest = &words[5..];
-        let mut exit = None;
+        let mut exits = Vec::new();
         let mut divisions = 0;
+        let mut loops = 0;
         while !rest.is_empty() {
             let op = rest[0] as u16;
             if op == OP_LOOP_MERGE {
-                exit = Some(rest[1]);
-            } else if op == super::OP_LABEL && Some(rest[1]) == exit {
-                break;
-            } else if op == OP_UDIV && exit.is_some() {
+                exits.push(rest[1]);
+                loops += 1;
+            } else if op == super::OP_LABEL {
+                exits.retain(|&exit| exit != rest[1]);
+            } else if op == OP_UDIV && !exits.is_empty() {
                 divisions += 1;
             }
             rest = &rest[(rest[0] >> 16) as usize..];
         }
-        assert!(exit.is_some());
+        assert!(loops > 0);
         assert_eq!(divisions == 0, parallel);
     }
 }
@@ -30,10 +32,10 @@ fn mixed_strides_and_capacity_edges_match_integer_division_on_the_card() {
     use crate::vk::{VkContext, harness::Runner};
 
     let runner = Runner::new(VkContext::global().expect("Vulkan")).unwrap();
-    const BYTES: usize = 32768;
+    const BYTES: usize = 65536;
     let memory = runner.buffer(BYTES).unwrap();
     let at = |i: usize| memory.device_address + 4 * i as u64;
-    let (stats, input, output, table) = (0, 64, 1024, 4096);
+    let (stats, input, output, table) = (0, 64, 2048, 8192);
     let stride = STREAM_RECORD as usize / 4;
     // SAFETY: the CPU owns the mapped allocation until the first dispatch.
     let words = unsafe { std::slice::from_raw_parts_mut(memory.mapped.cast::<u32>(), BYTES / 4) };
@@ -56,7 +58,7 @@ fn mixed_strides_and_capacity_edges_match_integer_division_on_the_card() {
             group_bytes,
             pad: 0,
         };
-        // SAFETY: the 256 rows of 48 bytes fit above word 4096 and end at word 7168.
+        // SAFETY: the 512 rows of 48 bytes fit above word 8192 and end at word 14336.
         unsafe {
             words
                 .as_mut_ptr()

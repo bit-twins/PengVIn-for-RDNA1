@@ -456,6 +456,89 @@ fn transition(
     }
 }
 
+/// Stage/access pair for a frame image arriving from AMD's swapchain in `layout`.
+fn frame_in(layout: VkImageLayout) -> (VkImageLayout, VkFlags64, VkFlags64) {
+    match layout {
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL => (layout, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_NONE),
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL => (
+            layout,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            VK_ACCESS_2_NONE,
+        ),
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL => (
+            layout,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+        ),
+        _ => (
+            layout,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+                | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+            VK_ACCESS_2_MEMORY_WRITE_BIT,
+        ),
+    }
+}
+
+/// Execution-only stage mask for restoring a read-only frame image back to `layout`.
+fn frame_out(layout: VkImageLayout) -> (VkImageLayout, VkFlags64, VkFlags64) {
+    let stages = match layout {
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL => VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL => {
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+        }
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL => VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+        _ => {
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+                | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
+        }
+    };
+    (layout, stages, VK_ACCESS_2_NONE)
+}
+
+/// Stage/access pair for leaving a shown output image in `layout` after composing or copying HUD panels.
+pub(crate) fn shown_dst(layout: VkImageLayout) -> (VkImageLayout, VkFlags64, VkFlags64) {
+    match layout {
+        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR => (
+            layout,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+            VK_ACCESS_2_NONE,
+        ),
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL => {
+            (layout, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT)
+        }
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL => (
+            layout,
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+        ),
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL => (
+            layout,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+        ),
+        _ => (
+            layout,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+                | VK_PIPELINE_STAGE_2_COPY_BIT,
+            VK_ACCESS_2_MEMORY_READ_BIT,
+        ),
+    }
+}
+
+const OUTPUT_FRESH: (VkImageLayout, VkFlags64, VkFlags64) = (
+    VK_IMAGE_LAYOUT_UNDEFINED,
+    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+        | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
+        | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+        | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+    VK_ACCESS_2_NONE,
+);
+
 /// `frame` (in its layout) copied whole into `output`, which is then left as `to` says; `frame` goes back to its layout.
 pub(crate) fn copy_shown(
     ctx: &VkContext,
@@ -465,7 +548,7 @@ pub(crate) fn copy_shown(
     extent: VkExtent2D,
 ) {
     let (image, to) = output;
-    let held = (frame.1, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    let held = frame_in(frame.1);
     let source = (VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
     let target = (VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     let barrier = |images: &[VkImageMemoryBarrier2]| {
@@ -480,11 +563,17 @@ pub(crate) fn copy_shown(
             imageMemoryBarrierCount: images.len() as u32,
             pImageMemoryBarriers: images.as_ptr(),
         };
+        // SAFETY: `cmd` is recording and `images` lives for the call.
         unsafe { (ctx.dev.cmd_pipeline_barrier2)(cmd, &info) };
     };
     // The output's old contents are not wanted: the copy writes all of it.
-    let fresh = (VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_NONE);
-    barrier(&[transition(frame.0, held, source), transition(image, fresh, target)]);
+    let to_dst = transition(image, OUTPUT_FRESH, target);
+    let restore_frame = frame.1 != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    if restore_frame {
+        barrier(&[transition(frame.0, held, source), to_dst]);
+    } else {
+        barrier(&[to_dst]);
+    }
     let whole = VkImageSubresourceLayers {
         aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
         mipLevel: 0,
@@ -511,7 +600,14 @@ pub(crate) fn copy_shown(
         pRegions: &region,
     };
     unsafe { (ctx.dev.cmd_copy_image2)(cmd, &copy) };
-    barrier(&[transition(frame.0, source, held), transition(image, target, to)]);
+    let finish_out = transition(image, target, to);
+    if restore_frame {
+        // Read-only restore: no cache flush needed from `source`, only execution ordering for reuse.
+        let src_done = (VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_NONE);
+        barrier(&[transition(frame.0, src_done, frame_out(frame.1)), finish_out]);
+    } else {
+        barrier(&[finish_out]);
+    }
 }
 
 /// Indexed by onto (0 the target, 1 the grid), over (drawn over the planes beneath), the plane's space (`Space as
@@ -671,8 +767,14 @@ impl Composer {
         }.and_then(|()| {
             let fragment = this.module(&pixel_spirv(Some(output)))?;
             let combine = this.pipeline(vertex, fragment, false, format);
+            // SAFETY: module is no longer referenced once pipeline creation returns.
             unsafe { (ctx.dev.destroy_shader_module)(ctx.device, fragment, std::ptr::null()) };
             this.combine = combine?;
+            let fragment = this.module(&pixel_spirv(None))?;
+            let unchanged = this.pipeline(vertex, fragment, false, format);
+            // SAFETY: module is no longer referenced once pipeline creation returns.
+            unsafe { (ctx.dev.destroy_shader_module)(ctx.device, fragment, std::ptr::null()) };
+            this.unchanged = unchanged?;
             Ok(())
         });
         unsafe { (ctx.dev.destroy_shader_module)(ctx.device, vertex, std::ptr::null()) };
@@ -731,10 +833,6 @@ impl Composer {
         let encode = self.pipeline(vertex, fragment, false, self.format);
         unsafe { (self.ctx.dev.destroy_shader_module)(self.ctx.device, fragment, std::ptr::null()) };
         self.pipelines[0][0][0][0][0] = encode?;
-        let fragment = self.module(&pixel_spirv(None))?;
-        let unchanged = self.pipeline(vertex, fragment, false, self.format);
-        unsafe { (self.ctx.dev.destroy_shader_module)(self.ctx.device, fragment, std::ptr::null()) };
-        self.unchanged = unchanged?;
         Ok(())
     }
 
@@ -2525,6 +2623,84 @@ mod results_tests {
     use crate::vk::harness::{Runner, SAMPLED};
     use crate::vk::image::NativeImageDesc;
     use std::sync::Arc;
+
+    #[test]
+    fn shown_frame_barriers_avoid_all_commands_and_preserve_stages() {
+        assert_eq!(frame_in(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), (VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_NONE));
+        assert_eq!(frame_in(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL).2, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        assert_eq!(frame_in(VK_IMAGE_LAYOUT_GENERAL).1 & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
+        assert_eq!(frame_out(VK_IMAGE_LAYOUT_GENERAL).2, VK_ACCESS_2_NONE);
+        assert_eq!(frame_out(VK_IMAGE_LAYOUT_GENERAL).1 & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
+        for layout in [
+            VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_IMAGE_LAYOUT_GENERAL,
+        ] {
+            let (out, stage, _) = shown_dst(layout);
+            assert_eq!(out, layout);
+            assert_ne!(stage, 0);
+            assert_eq!(stage & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
+        }
+        assert_eq!(OUTPUT_FRESH.0, VK_IMAGE_LAYOUT_UNDEFINED);
+        assert_eq!(OUTPUT_FRESH.1 & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
+        assert_eq!(OUTPUT_FRESH.2, VK_ACCESS_2_NONE);
+    }
+
+    #[test]
+    fn record_shown_sampled_matches_copy_shown_fallback_bit_for_bit() {
+        let ctx = VkContext::global().unwrap();
+        let runner = Runner::new(ctx).unwrap();
+        let scene_bytes: Vec<u8> = (0..16u8)
+            .flat_map(|i| [i.wrapping_mul(13), 255 - i.wrapping_mul(11), i.wrapping_mul(29) ^ 0x55, 255])
+            .collect();
+        let scene = runner.texture(NativeImageDesc::tex2d(28, 4, 4, 1), &scene_bytes).unwrap();
+        let overlay = runner.texture(NativeImageDesc::tex2d(28, 2, 2, 1), &[20, 40, 80, 128, 200, 10, 50, 255, 0, 255, 0, 64, 10, 10, 240, 192]).unwrap();
+        let planes = [
+            Plane { image: &scene, space: Space::Srgb, source: None, placement: None, key: None },
+            Plane { image: &overlay, space: Space::Srgb, source: None, placement: Some([0.25, 0.25, 0.75, 0.75]), key: None },
+        ];
+        let sampled = graphics_swatch(|composer, cmd, image, attachment, extent, general| {
+            let over = composer.split(&planes, extent, true).unwrap();
+            let frame_src = (SAMPLED, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            composer.barrier(cmd, None, &[
+                transition(scene.image, frame_src, (SAMPLED, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT)),
+                transition(overlay.image, frame_src, (general, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT)),
+            ]);
+            composer.record_shown_sampled(
+                cmd,
+                (scene.image, SAMPLED, Some(scene.default_view)),
+                (image, attachment, general),
+                extent,
+                &over,
+                None,
+                &[],
+                false,
+            );
+            composer.barrier(cmd, None, &[transition(image, shown_dst(general),
+                (general, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT))]);
+        });
+        let copied = graphics_swatch(|composer, cmd, image, attachment, extent, general| {
+            let over = composer.split(&planes, extent, true).unwrap();
+            composer.barrier(cmd, None, &[
+                transition(scene.image, (SAMPLED, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_NONE), (general, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_NONE)),
+            ]);
+            composer.record_shown(
+                cmd,
+                (scene.image, general),
+                (image, attachment, general),
+                extent,
+                &over,
+                None,
+                &[],
+                false,
+            );
+            composer.barrier(cmd, None, &[transition(image, shown_dst(general),
+                (general, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT))]);
+        });
+        assert_eq!(sampled, copied);
+    }
 
     #[test]
     fn performance_hud_blends_only_inside_its_output_rectangle() {

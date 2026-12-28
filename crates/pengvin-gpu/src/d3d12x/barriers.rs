@@ -542,6 +542,46 @@ fn before_records_masks(dirty: &mut DirtyStages) -> Option<Masks> {
     (masks.0 != VK_PIPELINE_STAGE_2_NONE || masks.1 != VK_ACCESS_2_NONE).then_some(masks)
 }
 
+const STREAM_DST_ACCESS: VkAccessFlags2 = VK_ACCESS_2_SHADER_READ_BIT
+    | VK_ACCESS_2_SHADER_WRITE_BIT
+    | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+    | VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+    | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+    | VK_ACCESS_2_UNIFORM_READ_BIT;
+
+/// Computes the narrowed barrier before batched or fallback mesh-stream compute dispatches.
+/// Prior `draw_from_stream` draws only create a WAR hazard on `mesh_scratch` / stream records
+/// (`DRAW_INDIRECT | PRE_RASTERIZATION -> COMPUTE`, execution dependency only). Writes feeding
+/// `batch.records` or mesh shaders come from shader UAVs or transfers, never color/depth
+/// attachments, so CB/DB flushes stay deferred while `COLOR_ATT`/`DEPTH_ATT` remain dirty.
+fn before_streams_masks(dirty: &mut DirtyStages) -> Masks {
+    let pruned = dirty.prune_and_update(
+        RECORD_SRC_STAGES,
+        RECORD_SRC_WRITES,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        STREAM_DST_ACCESS,
+    );
+    match pruned {
+        Some((mut ss, sa, ds, da)) => {
+            ss |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | PRE_RASTERIZATION;
+            (ss, sa, ds, da)
+        }
+        None => (
+            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | PRE_RASTERIZATION,
+            VK_ACCESS_2_NONE,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_NONE,
+        ),
+    }
+}
+
+pub(crate) fn before_streams(cmd: VkCommandBuffer, dirty: &mut DirtyStages) {
+    let (ss, sa, ds, da) = before_streams_masks(dirty);
+    emit(cmd, ss, sa, ds, da);
+}
+
+pub(crate) const PRE_RASTERIZATION_STAGE: VkPipelineStageFlags2 = PRE_RASTERIZATION;
+
 pub(crate) fn before_records(cmd: VkCommandBuffer, dirty: &mut DirtyStages) {
     if let Some((ss, sa, ds, da)) = before_records_masks(dirty) {
         emit(cmd, ss, sa, ds, da);
@@ -876,7 +916,11 @@ pub(crate) fn record_resource_barriers(
             if gathered.buffer_scope.is_some() && (transition || b.ty == 2) && title_buffer(b.transition.resource) {
                 gathered.merge((ss, sa, ds, da));
             } else if transition {
-                gathered.texture(b.transition.resource, (ss, sa, ds, da));
+                gathered.texture(
+                    b.transition.resource,
+                    (ss, sa, ds, da),
+                    legacy_texture_subresources(b.transition.subresource),
+                );
             } else {
                 gathered.global((ss, sa, ds, da));
             }
@@ -977,6 +1021,7 @@ struct Texture {
     range: VkImageSubresourceRange,
     allow_uav: bool,
     shared_shadow: bool,
+    subresource_match: bool,
 }
 
 const TEX_CACHE_SLOTS: usize = 64;
@@ -991,19 +1036,65 @@ fn texture_from_native(made: &crate::resource::Made, found: Option<(backend::Nat
     if native.image == 0 {
         return None;
     }
+    let level_count = native.mip_levels.max(1);
     let layer_count = if made.desc.dimension == 4 { 1 } else { native.array_layers.max(1) };
+    let subresource_match = backend::VkBackend::native_image_desc(&made.desc)
+        .is_some_and(|title| (level_count, layer_count) == (title.mip_levels, title.array_layers));
     Some(Texture {
         image: native.image,
         range: VkImageSubresourceRange {
             aspect_mask: backend::vk_format_aspect(native.format),
             base_mip_level: 0,
-            level_count: native.mip_levels.max(1),
+            level_count,
             base_array_layer: 0,
             layer_count,
         },
         allow_uav: made.desc.flags & 0x4 != 0,
         shared_shadow,
+        subresource_match,
     })
+}
+
+fn legacy_texture_subresources(subresource: u32) -> [u32; 6] {
+    [subresource, 0, 0, 0, 0, 0]
+}
+
+fn subresource_range_key(range: VkImageSubresourceRange) -> (u32, u32, u32, u32, u32) {
+    (
+        range.aspect_mask,
+        range.base_mip_level,
+        range.level_count,
+        range.base_array_layer,
+        range.layer_count,
+    )
+}
+
+/// Resolves a D3D12 subresource range against the full Vulkan image range, falling back to `full`
+/// whenever layout dimensions differ or a slice/plane lies outside single-plane bounds.
+fn resolve_texture_subresources(
+    full: VkImageSubresourceRange,
+    words: [u32; 6],
+    subresource_match: bool,
+) -> VkImageSubresourceRange {
+    if !subresource_match {
+        return full;
+    }
+    let [_, num_mips, _, num_layers, _, _] = words;
+    if num_mips > 0 && num_layers == 0 {
+        return full;
+    }
+    let Some((base_mip_level, level_count, base_array_layer, layer_count)) =
+        barrier_subresources(words, full.level_count, full.layer_count)
+    else {
+        return full;
+    };
+    VkImageSubresourceRange {
+        aspect_mask: full.aspect_mask,
+        base_mip_level,
+        level_count,
+        base_array_layer,
+        layer_count,
+    }
 }
 
 fn title_buffer(res: This) -> bool {
@@ -1054,7 +1145,7 @@ fn image_blind((_, src_access, _, dst_access): Masks) -> bool {
 
 struct Scratch {
     images: Vec<VkImageMemoryBarrier2>,
-    textures: Vec<(usize, Option<Texture>, Option<usize>)>,
+    textures: Vec<(usize, Option<Texture>, Option<(VkImageSubresourceRange, usize)>)>,
 }
 
 thread_local! {
@@ -1070,7 +1161,7 @@ struct Gather<'a> {
     buffer_scope: Option<backend::PfnCmdBufferScope>,
     img_ss: VkPipelineStageFlags2,
     images: &'a mut Vec<VkImageMemoryBarrier2>,
-    textures: &'a mut Vec<(usize, Option<Texture>, Option<usize>)>,
+    textures: &'a mut Vec<(usize, Option<Texture>, Option<(VkImageSubresourceRange, usize)>)>,
 }
 
 impl Gather<'_> {
@@ -1087,7 +1178,7 @@ impl Gather<'_> {
         mem.3 |= da;
     }
 
-    fn texture(&mut self, res: This, masks: Masks) {
+    fn texture(&mut self, res: This, masks: Masks, subresources: [u32; 6]) {
         self.buffer_scope = None;
         if self.cmd == 0 || res.is_null() || (self.unlooked && image_blind(masks)) {
             self.global(masks);
@@ -1102,7 +1193,7 @@ impl Gather<'_> {
             }
             None => None,
         };
-        let (found, into) = match slot {
+        let (found, last) = match slot {
             Some(k) => (self.textures[k].1, self.textures[k].2),
             None => (texture(res), None),
         };
@@ -1110,9 +1201,13 @@ impl Gather<'_> {
             texture_image_barrier_eligible(masks.1, masks.3, t.range.aspect_mask, t.allow_uav, t.shared_shadow)
         }) {
             Some(t) => {
-                let at = self.image(masks, t.image, t.range, into);
+                let range = resolve_texture_subresources(t.range, subresources, t.subresource_match);
+                let into = last
+                    .filter(|(prev, _)| subresource_range_key(*prev) == subresource_range_key(range))
+                    .map(|(_, at)| at);
+                let at = self.image(masks, t.image, range, into);
                 if let (Some(k), Some(at)) = (slot, at) {
-                    self.textures[k].2 = Some(at);
+                    self.textures[k].2 = Some((range, at));
                 }
             }
             None => self.global(masks),
@@ -1369,6 +1464,57 @@ fn close_zeroing(cmd: VkCommandBuffer, dirty: &mut DirtyStages) {
     }
 }
 
+/// Translates a single Enhanced Barrier entry into queue-masked Vulkan masks.
+///
+/// For `D3D12_BARRIER_SYNC_NONE` paired with `D3D12_BARRIER_ACCESS_NO_ACCESS` on one side only,
+/// preserves D3D12's `ExecuteCommandLists`-boundary ordering conservatively on the `NONE` side
+/// while keeping the opposite side narrow so sibling barriers in the group are never blown up into
+/// a whole-group `full_barrier()`.
+fn enhanced_entry_masks(
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+    queue: QueueKind,
+) -> Option<Masks> {
+    if sync_before == 0 && sync_after == 0 {
+        return None;
+    }
+    let (raw_bs, raw_ba) = if sync_before == 0 {
+        if access_before != ACCESS_NO_ACCESS {
+            return None;
+        }
+        (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT)
+    } else {
+        (enhanced_stages(sync_before, access_before)?, enhanced_access(access_before)?)
+    };
+    let (raw_as, raw_aa) = if sync_after == 0 {
+        if access_after != ACCESS_NO_ACCESS {
+            return None;
+        }
+        (
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+        )
+    } else {
+        (enhanced_stages(sync_after, access_after)?, enhanced_access(access_after)?)
+    };
+    let (bs, mut ba) = enhanced_queue_masks(queue, raw_bs, raw_ba);
+    let (ds, mut da) = enhanced_queue_masks(queue, raw_as, raw_aa);
+    if bs == VK_PIPELINE_STAGE_2_NONE || ds == VK_PIPELINE_STAGE_2_NONE {
+        return None;
+    }
+    if sync_before != 0
+        && access_before != ACCESS_NO_ACCESS
+        && ba != VK_ACCESS_2_NONE
+        && (ba & write_access_bits()) == 0
+    {
+        ba = VK_ACCESS_2_NONE;
+        da &= !THROUGH_L2_ACCESS;
+    }
+    Some((bs, ba, ds, da))
+}
+
 pub(crate) fn record_barrier_groups(
     cmd: VkCommandBuffer,
     groups: &[D3d12BarrierGroup],
@@ -1409,36 +1555,21 @@ pub(crate) fn record_barrier_groups(
                     let sync_after = unsafe { words.add(1).read_unaligned() };
                     let access_before = unsafe { words.add(2).read_unaligned() };
                     let access_after = unsafe { words.add(3).read_unaligned() };
-                    if sync_before == 0 || sync_after == 0 {
-                        return false;
-                    }
-                    let (Some(raw_bs), Some(raw_as), Some(raw_ba), Some(raw_aa)) = (
-                        enhanced_stages(sync_before, access_before),
-                        enhanced_stages(sync_after, access_after),
-                        enhanced_access(access_before),
-                        enhanced_access(access_after),
-                    ) else {
+                    let Some((bs, ba, ds, da)) =
+                        enhanced_entry_masks(sync_before, sync_after, access_before, access_after, queue)
+                    else {
                         return false;
                     };
-                    let (bs, mut ba) = enhanced_queue_masks(queue, raw_bs, raw_ba);
-                    let (ds, mut da) = enhanced_queue_masks(queue, raw_as, raw_aa);
-                    if bs == VK_PIPELINE_STAGE_2_NONE || ds == VK_PIPELINE_STAGE_2_NONE {
-                        return false;
-                    }
-                    if access_before != ACCESS_NO_ACCESS
-                        && ba != VK_ACCESS_2_NONE
-                        && (ba & write_access_bits()) == 0
-                    {
-                        ba = VK_ACCESS_2_NONE;
-                        da &= !THROUGH_L2_ACCESS;
-                    }
                     if g.ty == 1
                         && let Some(d) = discards.iter().find(|d| d.entry == entry_ptr as usize)
                     {
                         gathered.reset((bs, ba, ds, da), d.image, d.range);
                     } else if g.ty == 1 {
                         let res = unsafe { entry_ptr.add(TEXTURE_BARRIER_RESOURCE).cast::<This>().read_unaligned() };
-                        gathered.texture(res, (bs, ba, ds, da));
+                        let words: [u32; 6] = std::array::from_fn(|i| unsafe {
+                            entry_ptr.add(TEXTURE_BARRIER_SUBRESOURCES + 4 * i).cast::<u32>().read_unaligned()
+                        });
+                        gathered.texture(res, (bs, ba, ds, da), words);
                     } else if g.ty == 2 && gathered.buffer_scope.is_some()
                         && title_buffer(unsafe { entry_ptr.add(BUFFER_BARRIER_RESOURCE).cast::<This>().read_unaligned() })
                     {
@@ -2728,5 +2859,92 @@ mod tests {
             0,
             "compute queue indirect+psr barrier must include a legal shader stage, got stage={s2:#x} access={a2:#x}"
         );
+    }
+
+    #[test]
+    fn before_streams_masks_avoids_all_commands_and_keeps_war_order() {
+        let mut cs_only = DirtyStages::NONE;
+        cs_only.mark(DirtyStages::COMPUTE | DirtyStages::COLOR_ATT | DirtyStages::DEPTH_ATT);
+        let (ss, sa, ds, da) = before_streams_masks(&mut cs_only);
+        assert_eq!(ss & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
+        assert_eq!(ss & VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, 0);
+        assert_eq!(ss & VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0);
+        assert_eq!(ss & (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT), 0);
+        assert_ne!(ss & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, 0);
+        assert_ne!(ss & PRE_RASTERIZATION, 0);
+        assert_ne!(ss & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0);
+        assert_eq!(sa & VK_ACCESS_2_TRANSFER_WRITE_BIT, 0);
+        assert_eq!(sa & (VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT), 0);
+        assert_eq!(ds, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        assert_eq!(da & (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT), 0);
+        assert_ne!(cs_only.0 & DirtyStages::COLOR_ATT, 0);
+        assert_ne!(cs_only.0 & DirtyStages::DEPTH_ATT, 0);
+
+        let mut clean = DirtyStages::NONE;
+        let (ss, sa, ds, da) = before_streams_masks(&mut clean);
+        assert_eq!(ss, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | PRE_RASTERIZATION);
+        assert_eq!(sa, VK_ACCESS_2_NONE);
+        assert_eq!(ds, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        assert_eq!(da, STREAM_DST_ACCESS);
+
+        let mut xfer = DirtyStages::NONE;
+        xfer.mark(DirtyStages::TRANSFER | DirtyStages::COLOR_ATT);
+        let (ss, sa, _, _) = before_streams_masks(&mut xfer);
+        assert_ne!(ss & VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, 0);
+        assert_ne!(sa & VK_ACCESS_2_TRANSFER_WRITE_BIT, 0);
+        assert_eq!(xfer.0 & DirtyStages::TRANSFER, 0);
+        assert_ne!(xfer.0 & DirtyStages::COLOR_ATT, 0);
+    }
+
+    #[test]
+    fn resolve_texture_subresources_handles_single_mip_slices_and_all() {
+        let full = VkImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+            base_mip_level: 0,
+            level_count: 8,
+            base_array_layer: 0,
+            layer_count: 4,
+        };
+        let ds_full = VkImageSubresourceRange {
+            aspect_mask: backend::VK_IMAGE_ASPECT_DEPTH_BIT | backend::VK_IMAGE_ASPECT_STENCIL_BIT,
+            ..full
+        };
+        let mip0 = resolve_texture_subresources(full, legacy_texture_subresources(0), true);
+        assert_eq!(subresource_range_key(mip0), (VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1));
+        let mip2_s1 = resolve_texture_subresources(full, legacy_texture_subresources(10), true);
+        assert_eq!(subresource_range_key(mip2_s1), (VK_IMAGE_ASPECT_COLOR_BIT, 2, 1, 1, 1));
+        let all = resolve_texture_subresources(full, legacy_texture_subresources(ALL_SUBRESOURCES), true);
+        assert_eq!(subresource_range_key(all), subresource_range_key(full));
+        let plane1 = resolve_texture_subresources(ds_full, legacy_texture_subresources(32), true);
+        assert_eq!(subresource_range_key(plane1), subresource_range_key(ds_full));
+        let enh = resolve_texture_subresources(full, [0, 1, 2, 2, 0, 1], true);
+        assert_eq!(subresource_range_key(enh), (VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 2, 2));
+        let enh_plane1 = resolve_texture_subresources(ds_full, [0, 1, 0, 1, 1, 1], true);
+        assert_eq!(subresource_range_key(enh_plane1), subresource_range_key(ds_full));
+        let enh_zero_layers = resolve_texture_subresources(full, [0, 1, 0, 0, 0, 1], true);
+        assert_eq!(subresource_range_key(enh_zero_layers), subresource_range_key(full));
+        let mismatch = resolve_texture_subresources(full, legacy_texture_subresources(0), false);
+        assert_eq!(subresource_range_key(mismatch), subresource_range_key(full));
+    }
+
+    #[test]
+    fn enhanced_entry_masks_handles_single_sided_sync_none_conservatively() {
+        let (bs, ba, ds, da) = enhanced_entry_masks(0, 0x1000, ACCESS_NO_ACCESS, 0x10, QueueKind::Graphics)
+            .expect("single-sided SyncBefore=NONE should not blow up whole group");
+        assert_eq!(bs, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+        assert_eq!(ba, VK_ACCESS_2_MEMORY_WRITE_BIT);
+        assert_eq!(ds & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
+        assert_ne!(da, 0);
+
+        let (bs2, ba2, ds2, da2) = enhanced_entry_masks(0x1000, 0, 0x10, ACCESS_NO_ACCESS, QueueKind::Graphics)
+            .expect("single-sided SyncAfter=NONE should not blow up whole group");
+        assert_eq!(bs2 & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
+        assert_ne!(ba2, 0);
+        assert_eq!(ds2, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+        assert_eq!(da2, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+
+        assert!(enhanced_entry_masks(0, 0, ACCESS_NO_ACCESS, ACCESS_NO_ACCESS, QueueKind::Graphics).is_none());
+        assert!(enhanced_entry_masks(0, 0x1000, 0x10, 0x10, QueueKind::Graphics).is_none());
+        assert!(enhanced_entry_masks(0x1000, 0, 0x10, 0x10, QueueKind::Graphics).is_none());
     }
 }

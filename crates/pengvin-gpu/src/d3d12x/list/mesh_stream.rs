@@ -50,13 +50,15 @@ impl CommandList {
         }
         // The windows below use the whole stream, so no batch may have draws in it on either side of them.
         self.run_batch();
-        let zero = self.transient(4);
+        // Allocate 16 bytes so `STREAM_BASE - 12` is always a valid scratch word for compact
+        // mesh shaders' `atomicUMax` on unbatched fallback draws.
+        let zero = self.transient(16);
         if zero == 0 {
             return;
         }
-        // SAFETY: `zero` is four bytes of the list's upload memory.
-        unsafe { (zero as *mut u32).write(0) };
-        let zero = crate::um::to_gpu_va(zero);
+        // SAFETY: `zero` is 16 bytes of the list's upload memory.
+        unsafe { (zero as *mut [u32; 4]).write([0; 4]) };
+        let zero = crate::um::to_gpu_va(zero + 12);
         compute[STREAM_BASE as usize..STREAM_BASE as usize + 2].copy_from_slice(&[zero as u32, (zero >> 32) as u32]);
         let capacity = (buffer.size / u64::from(layout.group_bytes()))
             .min(u64::from(kernels::MESH_GROUPS)) as u32;
@@ -129,13 +131,7 @@ impl CommandList {
                 };
                 self.pause_rendering();
                 self.quiesce();
-                barriers::emit(
-                    self.cmd,
-                    backend::VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                    backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
-                    backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                    backend::VK_ACCESS_2_MEMORY_READ_BIT | backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
-                );
+                barriers::before_streams(self.cmd, &mut self.dirty_stages);
                 vk.cmd_bind_shaders(self.cmd, &[backend::VK_SHADER_STAGE_COMPUTE_BIT], &[shader]);
                 vk.descriptors.bind(
                     self.cmd,
@@ -147,20 +143,25 @@ impl CommandList {
                 self.title_work_outside();
                 deferred::emit(vk, self.cmd, dispatch, None, None);
                 self.quiesce();
+                let mut dirty = self.dirty_stages;
+                dirty.mark(barriers::DirtyStages::COMPUTE);
                 self.compute_clobbered();
-                barriers::emit(
-                    self.cmd,
-                    backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | attachments,
-                    backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
-                        | backend::VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
-                        | backend::VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                    backend::VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | attachments,
-                    backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT
-                        | backend::VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT
-                        | backend::VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
-                        | backend::VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT
-                        | backend::VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                );
+                let post_src = backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | attachments;
+                let post_src_access = backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+                    | backend::VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+                    | backend::VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                let post_dst = backend::VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | attachments;
+                let post_dst_access = backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+                    | backend::VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT
+                    | backend::VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+                    | backend::VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT
+                    | backend::VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                if let Some((ss, sa, ds, da)) =
+                    dirty.prune_and_update(post_src, post_src_access, post_dst, post_dst_access)
+                {
+                    barriers::emit(self.cmd, ss, sa, ds, da);
+                }
+                self.dirty_stages = dirty;
                 self.draw_from_stream(vk, pso, quad_mask, (topology, set_topology), &raster, draw);
             }
         }

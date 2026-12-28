@@ -2384,13 +2384,11 @@ impl VkBackend {
                 waits,
                 signals,
             );
-            if let Some(release) = ready {
-                let release = [release];
-                let copy = SubmitBatch::new(prologue_cmds, &merged_waits, &release, card_waits);
-                let main = SubmitBatch::new(cmds, &[], &merged_signals, &[]);
-                let timing = title.then(|| TitleBatch::new(true, &merged_signals, mark));
-                return self.send_batches_inner(lane, Some(&copy), &main, ordered_completion, timing, true).map(|_| true);
-            }
+            // Keep inline prologues merged into a single VkSubmitInfo2 batch (even when `ready`
+            // is Some) and return `Ok(false)` so `clocks.readable_at` is not published early.
+            // This eliminates the extra `copy`+`main` submit split while preserving strict
+            // ordering and deadlock freedom.
+            let _ = ready;
             let main = SubmitBatch::new(&merged_cmds, &merged_waits, &merged_signals, card_waits);
             let timing = title.then(|| TitleBatch {
                 prefix_cmds: prologue_cmds.len(),
@@ -2699,18 +2697,13 @@ impl VkBackend {
     }
 
     pub(crate) fn variable_compute(&self) -> Option<StageSubgroups> {
-        if self.host_gfx.gfx10()
-            || !self.shader_target.native_lanes()
-            || self.shader_target.nvidia_shapes
-            || self.subgroup_size_for_stage(VK_SHADER_STAGE_COMPUTE_BIT, false) != Some(32)
-            || self.subgroup_size_for_stage(VK_SHADER_STAGE_COMPUTE_BIT, true) != Some(64)
-        {
-            return None;
-        }
-        Some(StageSubgroups {
-            required_size: None,
-            flags: crate::vk::ffi::VK_SHADER_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT_EXT,
-        })
+        variable_compute_for(
+            self.host_gfx,
+            self.shader_target.native_lanes(),
+            self.shader_target.nvidia_shapes,
+            self.subgroup_size_for_stage(VK_SHADER_STAGE_COMPUTE_BIT, false),
+            self.subgroup_size_for_stage(VK_SHADER_STAGE_COMPUTE_BIT, true),
+        )
     }
 
     pub(crate) fn shader_object_subgroups(&self, stage_bit: u32, wave64: bool) -> StageSubgroups {
@@ -3370,6 +3363,27 @@ fn required_subgroup_size(
         && lanes >= props.minSubgroupSize
         && lanes <= props.maxSubgroupSize)
         .then_some(lanes)
+}
+
+const fn variable_compute_for(
+    gfx: pengvin_shader::HostGfx,
+    native_lanes: bool,
+    nvidia_shapes: bool,
+    req32: Option<u32>,
+    req64: Option<u32>,
+) -> Option<StageSubgroups> {
+    if matches!(gfx, pengvin_shader::HostGfx::Gfx10_3)
+        || !native_lanes
+        || nvidia_shapes
+        || !matches!(req32, Some(32))
+        || !matches!(req64, Some(64))
+    {
+        return None;
+    }
+    Some(StageSubgroups {
+        required_size: None,
+        flags: crate::vk::ffi::VK_SHADER_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT_EXT,
+    })
 }
 
 const fn compute_stage_flags(
@@ -4349,6 +4363,24 @@ mod tests {
         assert_eq!(compute_stage_flags(true, true, Wave64::Native), 0);
         assert_eq!(compute_stage_flags(false, true, Wave64::Paired), 0);
         assert_eq!(compute_stage_flags(true, false, Wave64::Paired), 0);
+    }
+
+    #[test]
+    fn variable_compute_allows_gfx10_1_when_subgroups_and_lanes_match() {
+        use crate::vk::ffi::VK_SHADER_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT_EXT;
+        use pengvin_shader::HostGfx::{Gfx10_1, Gfx10_3, Gfx11, Gfx12};
+        let varying = Some(StageSubgroups {
+            required_size: None,
+            flags: VK_SHADER_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT_EXT,
+        });
+        assert_eq!(variable_compute_for(Gfx10_1, true, false, Some(32), Some(64)), varying);
+        assert_eq!(variable_compute_for(Gfx11, true, false, Some(32), Some(64)), varying);
+        assert_eq!(variable_compute_for(Gfx12, true, false, Some(32), Some(64)), varying);
+        assert_eq!(variable_compute_for(Gfx10_3, true, false, Some(32), Some(64)), None);
+        assert_eq!(variable_compute_for(Gfx10_1, false, false, Some(32), Some(64)), None);
+        assert_eq!(variable_compute_for(Gfx10_1, true, true, Some(32), Some(64)), None);
+        assert_eq!(variable_compute_for(Gfx10_1, true, false, Some(32), None), None);
+        assert_eq!(variable_compute_for(Gfx10_1, true, false, None, Some(64)), None);
     }
 
     #[test]

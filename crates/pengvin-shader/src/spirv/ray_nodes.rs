@@ -5,6 +5,7 @@ const MISS: u32 = u32::MAX;
 const BOX16: u32 = 4;
 const BOX32: u32 = 5;
 const CORNERS: [[usize; 3]; 4] = [[0, 1, 2], [1, 3, 2], [2, 3, 4], [2, 4, 0]];
+const FUNC_CONTROL_INLINE: u32 = 1;
 
 impl LoweringCtx<'_> {
     pub(crate) fn lowered_intersect(
@@ -35,9 +36,14 @@ impl LoweringCtx<'_> {
             None => {
                 self.invalidate_cache();
                 let params = [u64_ty, u32_ty, f32_ty, vec3_ty, vec3_ty, vec3_ty];
+                let control = if self.opts.target.gfx == super::HostGfx::Gfx10_1 {
+                    FUNC_CONTROL_INLINE
+                } else {
+                    FUNC_CONTROL_NONE
+                };
                 let (interrupted, params) =
                     self.b
-                        .begin_helper_function("ray node", uvec4_ty, &params, FUNC_CONTROL_NONE);
+                        .begin_helper_function("ray node", uvec4_ty, &params, control);
                 let found = self.lowered_node(params.try_into().expect("six parameters"));
                 self.b.ret_val(found);
                 let function = self.b.end_helper_function(interrupted);
@@ -289,9 +295,16 @@ impl LoweringCtx<'_> {
         };
         let backs = self.ray_sign_negative_v3(ray.inv);
         let neg_origin = self.b.emit_res(OP_F_NEGATE, vec3_ty, &[ray.origin]);
-        let origin_inf = self.b.emit_res(OP_IS_INF, bvec3_ty, &[neg_origin]);
-        let inv_exp0 = self.ray_exponent_zero_v3(ray.inv);
-        let inv_inf = self.b.emit_res(OP_IS_INF, bvec3_ty, &[ray.inv]);
+        let hw_rtz = self.opts.target.rtz_f32 && !self.opts.strip_custom_ext_for_validation;
+        let (origin_inf, inv_exp0, inv_inf) = if hw_rtz {
+            (0, 0, 0)
+        } else {
+            (
+                self.b.emit_res(OP_IS_INF, bvec3_ty, &[neg_origin]),
+                self.ray_exponent_zero_v3(ray.inv),
+                self.b.emit_res(OP_IS_INF, bvec3_ty, &[ray.inv]),
+            )
+        };
 
         let test = |ctx: &mut Self, child, packed: [u32; 3], full: [u32; 6]| {
             let half_pairs = packed.map(|hw| ctx.b.glsl(vec2_ty, GLSL_UNPACK_HALF_2X16, &[hw]));
@@ -623,7 +636,7 @@ impl LoweringCtx<'_> {
         self.b.select(u32_ty, nan, canonical, bits)
     }
 
-    // Loads only the three corners the kind names, plus the id word.
+    // Loads only the three corners the kind names, plus the id word, checking the 64-byte node once.
     fn triangle_corners_named(&mut self, at: u32, kind: u32) -> ([u32; 3], u32) {
         let u32_ty = self.b.ty_u32();
         let u64_ty = self.b.ty_u64();
@@ -631,6 +644,7 @@ impl LoweringCtx<'_> {
         let eight = self.b.const_u32(8);
         let shift = self.b.emit_res(OP_I_MUL, u32_ty, &[kind, eight]);
         let mask = self.b.const_u32(0xff);
+        let base64 = self.title_va(at, 64);
         let corners = std::array::from_fn(|j| {
             // One byte per kind: the byte offset of corner j.
             let table = (0..4).fold(0u32, |t, k| t | ((12 * CORNERS[k][j] as u32) << (8 * k)));
@@ -638,13 +652,14 @@ impl LoweringCtx<'_> {
             let off = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[table, shift]);
             let off = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[off, mask]);
             let off = self.b.emit_res(OP_U_CONVERT, u64_ty, &[off]);
-            let from = self.b.emit_res(OP_BITWISE_OR, u64_ty, &[at, off]);
-            let base = self.title_va(from, 12);
-            let (ptr, ty) = self.words_ptr(base, 0, 3, 4);
+            let from = self.b.emit_res(OP_I_ADD, u64_ty, &[base64, off]);
+            let (ptr, ty) = self.words_ptr(from, 0, 3, 4);
             let value = self.b.load_aligned(ty, ptr, 4);
             self.b.bitcast(vec3_ty, value)
         });
-        (corners, self.node_word(at, 15))
+        let (id_ptr, _) = self.words_ptr(base64, 15, 1, 4);
+        let ids = self.b.load_aligned(u32_ty, id_ptr, 4);
+        (corners, ids)
     }
 
     // Loads the whole node and selects the corners by kind.
@@ -711,18 +726,6 @@ impl LoweringCtx<'_> {
         let bvec3_ty = self.b.ty_vec(bool_ty, 3);
         let uvec4_ty = self.b.ty_uvec4();
 
-        let narrow = self.opts.target.gfx == super::HostGfx::Gfx10_1 && self.harness.is_none();
-        let (corners, ids) = if narrow {
-            self.triangle_corners_named(at, kind)
-        } else {
-            self.triangle_corners_selected(at, kind)
-        };
-        let eight = self.b.const_u32(8);
-        let shift = self.b.emit_res(OP_I_MUL, u32_ty, &[kind, eight]);
-        let id = self
-            .b
-            .emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[ids, shift]);
-
         let fmul = |ctx: &mut Self, a: u32, b: u32| ctx.b.emit_res(OP_F_MUL, f32_ty, &[a, b]);
         let fadd = |ctx: &mut Self, a: u32, b: u32| ctx.b.emit_res(OP_F_ADD, f32_ty, &[a, b]);
         let and = |ctx: &mut Self, a: u32, b: u32| ctx.b.emit_res(OP_LOGICAL_AND, bool_ty, &[a, b]);
@@ -731,6 +734,8 @@ impl LoweringCtx<'_> {
         let zero_f = self.b.const_f32(0.0);
         let zero_v3 = self.splat_f32_v3(zero_f);
 
+        // Compute ray-only NaN/Inf guards and dominant-axis projection before node loads
+        // so RADV/ACO can hoist them out of BVH traversal loops once inlined.
         let orig_nan = self.b.emit_res(OP_IS_NAN, bvec3_ty, &[ray.origin]);
         let orig_inf = self.b.emit_res(OP_IS_INF, bvec3_ty, &[ray.origin]);
         let dir_nan = self.b.emit_res(OP_IS_NAN, bvec3_ty, &[ray.dir]);
@@ -767,13 +772,25 @@ impl LoweringCtx<'_> {
             let on_y = ctx.b.select(f32_ty, kz_y, v[(1 + shift) % 3], on_z);
             ctx.b.select(f32_ty, kz_x, v[shift % 3], on_y)
         };
+        let dz = pick(self, d, 0);
+        let dx = pick(self, d, 1);
+        let dy = pick(self, d, 2);
+
+        let narrow = self.opts.target.gfx == super::HostGfx::Gfx10_1 && self.harness.is_none();
+        let (corners, ids) = if narrow {
+            self.triangle_corners_named(at, kind)
+        } else {
+            self.triangle_corners_selected(at, kind)
+        };
+        let eight = self.b.const_u32(8);
+        let shift = self.b.emit_res(OP_I_MUL, u32_ty, &[kind, eight]);
+        let id = self
+            .b
+            .emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[ids, shift]);
 
         let from_v: [u32; 3] =
             std::array::from_fn(|k| self.b.emit_res(OP_F_SUB, vec3_ty, &[corners[k], ray.origin]));
         let from: [[u32; 3]; 3] = std::array::from_fn(|k| split(self, from_v[k]));
-        let dz = pick(self, d, 0);
-        let dx = pick(self, d, 1);
-        let dy = pick(self, d, 2);
         let fz: [u32; 3] = std::array::from_fn(|k| pick(self, from[k], 0));
         let fx: [u32; 3] = std::array::from_fn(|k| pick(self, from[k], 1));
         let fy: [u32; 3] = std::array::from_fn(|k| pick(self, from[k], 2));
@@ -927,4 +944,71 @@ struct Ray {
     origin: u32,
     dir: u32,
     inv: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        Addresses, HostGfx, RayNodes, ShaderOptions, ShaderStage, Target, ops::*,
+        tests::{assert_spirv_valid, spirv_insts, words_to_bytes},
+        translate_gfx10_to_spirv,
+    };
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn rdna1_ray_nodes_inline_and_skip_dead_rtz_box_guards() {
+        let code = words_to_bytes(&[0xF19C_8F01, 0x0002_0004, S_ENDPGM]);
+        let make = |rtz_f32: bool| {
+            let opts = ShaderOptions {
+                stage: ShaderStage::Compute,
+                target: Target {
+                    gfx: HostGfx::Gfx10_1,
+                    ray_nodes: RayNodes::Lowered,
+                    rtz_f32,
+                    ..Target::default()
+                },
+                ..ShaderOptions::default()
+            };
+            translate_gfx10_to_spirv(&code, &opts).unwrap()
+        };
+        let sw = make(false);
+        let hw = make(true);
+        let insts_sw = spirv_insts(&sw.words);
+        let insts_hw = spirv_insts(&hw.words);
+        let is_inf_count = |insts: &[(u32, &[u32])]| {
+            insts.iter().filter(|(op, _)| *op == OP_IS_INF).count()
+        };
+        assert!(
+            is_inf_count(&insts_hw) < is_inf_count(&insts_sw),
+            "hw rtz_f32 should omit dead OP_IS_INF slab guards: hw={} sw={}",
+            is_inf_count(&insts_hw),
+            is_inf_count(&insts_sw)
+        );
+        // Helper ray_nodes_intersect has FUNC_CONTROL_INLINE (word 3 == 1).
+        let fn_controls: Vec<u32> = insts_hw
+            .iter()
+            .filter(|(op, _)| *op == OP_FUNCTION)
+            .map(|(_, ops)| ops[2])
+            .collect();
+        assert!(
+            fn_controls.contains(&1),
+            "expected FUNC_CONTROL_INLINE on Gfx10_1 ray_nodes_intersect: {fn_controls:?}"
+        );
+        // Validation pass with stripped custom ext still validates cleanly.
+        let val_opts = ShaderOptions {
+            stage: ShaderStage::Compute,
+            strip_custom_ext_for_validation: true,
+            target: Target {
+                gfx: HostGfx::Gfx10_1,
+                ray_nodes: RayNodes::Lowered,
+                rtz_f32: true,
+                addresses: Addresses::Identity,
+                ..Target::default()
+            },
+            ..ShaderOptions::default()
+        };
+        let validated = translate_gfx10_to_spirv(&code, &val_opts).unwrap();
+        assert_spirv_valid(&validated.as_bytes());
+    }
 }
