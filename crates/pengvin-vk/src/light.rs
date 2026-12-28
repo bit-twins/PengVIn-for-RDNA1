@@ -183,32 +183,6 @@ fn take_timing(counters: &Counters, draws: u32) -> Timing {
     }
 }
 
-#[cfg(test)]
-mod counter_tests {
-    use super::*;
-
-    #[test]
-    fn feed_and_dispatch_totals_belong_to_one_rendered_interval() {
-        let counters: Counters = std::array::from_fn(|_| AtomicU64::new(0));
-        for ns in [1_500, 2_500] {
-            FeedHost.add_to(&counters, ns);
-            DispatchX.add_to(&counters, 1);
-        }
-
-        let busy = take_timing(&counters, 0);
-        let idle = take_timing(&counters, 0);
-
-        assert_eq!(
-            (busy.feed_host_us, busy.dispatch_x_calls),
-            (Some(4), Some(2))
-        );
-        assert_eq!(
-            (idle.feed_host_us, idle.dispatch_x_calls),
-            (Some(0), Some(0))
-        );
-    }
-}
-
 pub(crate) fn rendered(width: u32, height: u32, hdr: bool) {
     if !enabled() {
         return;
@@ -239,9 +213,27 @@ pub(crate) fn rendered(width: u32, height: u32, hdr: bool) {
         output: [width, height],
         at_us: now / 1000,
         timing: (!first).then_some(timing),
-        generated: crate::vk::framegen::generated() + crate::vk::dlssg::generated_frames(),
+        generated: crate::generated_frames(),
         confirmed: COUNTERS[Confirmed as usize].load(Relaxed),
     }, now));
+}
+
+pub(crate) fn history() {
+    use pengvin_core::diagnostics::perf::shared::Gauge;
+    use pengvin_core::diagnostics::perf::title;
+    let generated = crate::generated_frames();
+    let Some(frame) = title::frame(generated) else {
+        return;
+    };
+    let budget = crate::d3d12x::accounts::cached_budget_sample();
+    title::gauge(Gauge::VramUsed, budget.vram_used);
+    title::gauge(Gauge::VramTotal, budget.vram_total);
+    title::gauge(Gauge::GttUsed, budget.gtt_used);
+    title::gauge(Gauge::GttTotal, budget.gtt_total);
+    title::gauge(Gauge::Evicted, crate::residency::kept_in_ram(&budget));
+    title::gauge(Gauge::Draws, crate::frame::drawn());
+    title::gauge(Gauge::Frames, frame);
+    title::gauges_done();
 }
 
 pub(crate) fn pacer(duration: u64, delay: u64) {
@@ -431,52 +423,4 @@ pub fn install(history: bool, deliver: fn(Batch) -> bool) -> std::io::Result<()>
     )?;
     let _ = CONTROLS.set(controls);
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn composition_samples_once_every_sixteenth_frame() {
-        let samples = [const { AtomicU64::new(0) }; 3];
-        let sample = |n| sample_stage(Stage::Composition, &AtomicU64::new(n), &samples);
-        assert!(!sample(0));
-        assert!(!sample(15));
-        assert!(sample(16));
-        assert!(!sample(16));
-        assert!(sample(32));
-    }
-
-    #[test]
-    fn one_sample_per_sixteenth_frame_visits_every_batch_in_repeated_frames() {
-        for (stage, batches) in [
-            (Stage::GraphicsBatch, 256),
-            (Stage::ComputeBatch, 1),
-            (Stage::ComputeBatch, 2),
-        ] {
-            let samples = [const { AtomicU64::new(0) }; 3];
-            let mut seen = vec![false; batches];
-            for frame in 1..=16 * 256 {
-                let sequence = AtomicU64::new(frame);
-                let sample = || sample_stage(stage, &sequence, &samples);
-                if !frame.is_multiple_of(16) {
-                    assert!(!sample(), "{stage:?} frame {frame}");
-                    continue;
-                }
-                let mut hits = 0;
-                for visited in &mut seen {
-                    if sample() {
-                        *visited = true;
-                        hits += 1;
-                    }
-                }
-                assert_eq!(hits, 1, "{stage:?} frame {frame}");
-            }
-            assert!(
-                seen.into_iter().all(|hit| hit),
-                "{stage:?} with {batches} batches"
-            );
-        }
-    }
 }

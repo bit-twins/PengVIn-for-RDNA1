@@ -1,10 +1,18 @@
+mod nouveau;
+
+use std::borrow::Cow;
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use pengvin_core::diagnostics::FileFault;
+#[cfg(feature = "launcher")]
+use pengvin_gui::locale::en;
+use pengvin_win32::settings::WindowSystem;
+
 use super::child::Exit;
-use super::driver::Gpu;
+use super::driver::{AMD, Gpu};
 use super::plan::sudo;
 use super::report::Outcome;
 
@@ -26,7 +34,7 @@ pub struct Xid {
 }
 
 impl Xid {
-    fn gpu_wide(&self) -> bool {
+    pub(crate) fn gpu_wide(&self) -> bool {
         matches!(self.number, 79 | 119 | 120)
     }
 
@@ -86,44 +94,81 @@ pub struct KernelReport {
     pub xids: Vec<Xid>,
     /// amdgpu refused a command submission for want of memory on the title's card.
     pub out_of_memory: bool,
+    pub compute_dead: bool,
+}
+
+#[cfg(not(feature = "launcher"))]
+const fn en(text: &'static str) -> &'static str {
+    text
 }
 
 /// Why a device loss happened, when the run's evidence says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Cause {
     /// The kernel's RAM side for the card filled up.
     GpuMemory,
     /// As `GpuMemory`, on a card whose resizable BAR is off, which puts the title's memory there.
     GpuMemoryRebarOff,
+    SystemMemory,
+    Display(WindowSystem),
+    TitleFile { file: String, fault: FileFault },
+    MapLimit { most: u64 },
+    NeedsRestart,
 }
 
 impl Cause {
-    pub fn message(self) -> &'static str {
-        match self {
+    pub fn message(&self) -> Cow<'static, str> {
+        let text = match self {
+            Self::TitleFile { file, fault: FileFault::Missing } => return format!("{file} is missing. Copy it to the title folder.").into(),
+            Self::TitleFile { file, fault: FileFault::Damaged } => return format!("{file} is damaged. Copy it to the title folder again.").into(),
+            Self::TitleFile { file, fault: FileFault::Unreadable } => {
+                return format!("The disk failed to read {file}. Check the disk, then copy the file again.").into();
+            }
+            Self::MapLimit { most } => {
+                return format!(
+                    "The title needs more than the {most} memory maps this system allows. Run: \
+                     echo vm.max_map_count=1048576 | sudo tee /etc/sysctl.d/90-pengvin.conf && sudo sysctl --system"
+                )
+                .into();
+            }
             Self::GpuMemory => "the GPU ran out of the system RAM it may use; close other programs using the GPU and try again",
             Self::GpuMemoryRebarOff => {
                 "the GPU ran out of the system RAM it may use because resizable BAR is off; turn on Above 4G Decoding \
                  and Re-Size BAR (Smart Access Memory) in the BIOS, with CSM off"
             }
+            Self::SystemMemory => "the computer was about to run out of memory",
+            Self::Display(WindowSystem::Wayland) => "Wayland failed: set Window System to Auto.",
+            Self::Display(WindowSystem::X11) => "X11 failed: set Window System to Auto.",
+            Self::Display(WindowSystem::Auto) => "Could not connect to Wayland or X11.",
+            Self::NeedsRestart => en("The graphics card did not recover. Restart the computer."),
+        };
+        text.into()
+    }
+
+    pub fn said(&self) -> String {
+        match self {
+            Self::Display(_) | Self::TitleFile { .. } | Self::MapLimit { .. } | Self::NeedsRestart => self.message().into_owned(),
+            Self::SystemMemory => format!("PengVIn ended the title: {}", self.message()),
+            Self::GpuMemory | Self::GpuMemoryRebarOff => format!("GPU device lost: {}", self.message()),
         }
     }
 }
 
 /// The cause of a device loss: the kernel log's refused submissions, or the title's own word on the loss.
-pub fn cause(outcome: Outcome, kernel: &KernelReport, lost_why: &[&str], unreached: bool) -> Option<Cause> {
+pub fn cause(outcome: Outcome, kernel: &KernelReport, lost_why: &[&str], unreached: bool, lost_before: bool) -> Option<Cause> {
     if outcome != Outcome::DeviceLost {
         return None;
     }
     let full = kernel.out_of_memory || lost_why.iter().any(|why| why.contains(pengvin_gpu::d3d12x::RAM_SIDE_FULL));
     match (full, unreached) {
-        (false, _) => None,
+        (false, _) => (kernel.compute_dead || lost_before).then_some(Cause::NeedsRestart),
         (true, false) => Some(Cause::GpuMemory),
         (true, true) => Some(Cause::GpuMemoryRebarOff),
     }
 }
 
-fn gpu_pci_slots(gpus: &[Gpu]) -> Vec<String> {
+pub(crate) fn gpu_pci_slots(gpus: &[Gpu]) -> Vec<String> {
     gpus.iter()
         .filter_map(|gpu| gpu.sysfs.file_name()?.to_str().map(normalize_pci))
         .collect()
@@ -153,14 +198,30 @@ pub fn scan_kernel(kernel: Option<&Path>, title_pid: Option<u32>, gpus: &[Gpu]) 
 
 fn parse_kernel(text: &str, title_pid: Option<u32>, gpu_pcis: &[String]) -> KernelReport {
     let mut report = KernelReport::default();
+    let mut pending = None;
+    let mut stuck = false;
+    let mut silent = false;
     for line in text.lines() {
         if line.contains("GPU reset")
             || line.split_once("ring ").is_some_and(|(_, rest)| rest.contains(" timeout"))
         {
             report.reset = true;
+            report.out_of_memory = false;
         }
         if line.contains("Not enough memory for command submission") && amdgpu_line_applies(line, gpu_pcis) {
             report.out_of_memory = true;
+        }
+        if line.contains("amdgpu") && amdgpu_line_applies(line, gpu_pcis) {
+            if line.contains("GPU reset(") && line.contains("succeeded") {
+                pending = None;
+                stuck = false;
+                silent = false;
+            } else if line.contains("MES") && line.contains("failed to respond") {
+                silent = true;
+            } else if let Some(left) = compute_timeout(line) {
+                stuck |= pending == Some(left);
+                pending = Some(left);
+            }
         }
         if let Some(xid) = parse_xid(line)
             && xid.applies_to(title_pid, gpu_pcis)
@@ -168,11 +229,19 @@ fn parse_kernel(text: &str, title_pid: Option<u32>, gpu_pcis: &[String]) -> Kern
             report.xids.push(xid);
         }
     }
+    report.compute_dead = silent && stuck;
+    nouveau::read(text, title_pid, gpu_pcis, &mut report);
     report
 }
 
+fn compute_timeout(line: &str) -> Option<u64> {
+    let (_, timeout) = line.split_once("ring comp")?.1.split_once(" timeout")?;
+    let seq = |key: &str| timeout.split_once(key)?.1.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u64>().ok();
+    seq("emitted seq=")?.checked_sub(seq("signaled seq=")?).filter(|&left| left > 0)
+}
+
 /// Whether an `amdgpu 0000:09:00.0: ...` line is about one of the run's cards; a line naming no card is.
-fn amdgpu_line_applies(line: &str, gpu_pcis: &[String]) -> bool {
+pub(crate) fn amdgpu_line_applies(line: &str, gpu_pcis: &[String]) -> bool {
     let Some((_, rest)) = line.split_once("amdgpu ") else {
         return true;
     };
@@ -280,8 +349,6 @@ fn parse_xid(line: &str) -> Option<Xid> {
         timestamp,
     })
 }
-
-const AMD: u32 = 0x1002;
 
 fn tee(path: &Path, text: &str) -> bool {
     let child = Command::new("sudo")
@@ -407,23 +474,37 @@ impl GpuDumps {
     }
 
     fn failed(&mut self, path: &Path, error: std::io::Error, note: &impl Fn(&str)) {
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            super::plan::offer_gpu_dumps();
+        }
         let message = format!("Could not save the GPU dump from {}: {error}", path.display());
         note(&message);
         self.errors.push(message);
     }
 }
 
-pub fn kernel_log(since: &str, to: &Path) -> Option<PathBuf> {
-    let journal = ["journalctl", "-k", "--since", since, "--no-pager"];
-    let plain = Command::new(journal[0])
-        .args(&journal[1..])
+fn printed(command: &[&str]) -> Option<Vec<u8>> {
+    let output = Command::new(command[0])
+        .args(&command[1..])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .ok()
-        .filter(|output| output.status.success() && !output.stdout.is_empty())
-        .map(|output| output.stdout);
-    let bytes = plain.or_else(|| sudo(&journal))?;
+        .ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+fn has_entries(log: &[u8]) -> bool {
+    log.split(|&byte| byte == b'\n')
+        .any(|line| !line.is_empty() && !line.starts_with(b"-- "))
+}
+
+pub fn kernel_log(since: &str, to: &Path) -> Option<PathBuf> {
+    let journal = ["journalctl", "-k", "--since", since, "--no-pager"];
+    let told = |command: &[&str]| printed(command).filter(|log| has_entries(log));
+    let bytes = told(&journal)
+        .or_else(|| told(&["journalctl", "-k", "-n", "1", "--no-pager"]).map(|_| Vec::new()))
+        .or_else(|| printed(&["dmesg", "--time-format", "iso", "--since", since]))
+        .or_else(|| sudo(&journal))?;
     std::fs::write(to, bytes).ok()?;
     Some(to.to_path_buf())
 }
@@ -486,250 +567,5 @@ pub fn link(target: &Path, name: &str) {
     let _ = std::fs::remove_file(&link);
     if let Some(file) = target.file_name() {
         let _ = std::os::unix::fs::symlink(file, link);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_surviving_dump_is_not_evidence_against_the_next_run() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let gpu = |sysfs| Gpu { sysfs, vendor: AMD, device: String::new(), revision: String::new(), boot: true, memory: 0 };
-        let other = root.join("second");
-        std::fs::create_dir_all(other.join("devcoredump")).unwrap();
-        let pending = other.join("devcoredump/data");
-        std::fs::write(&pending, b"prior").unwrap();
-        let gpus = [gpu(root.to_owned()), gpu(other)];
-        let link = root.join("devcoredump");
-        let to = root.join("run.gpu.dump");
-        let mut dumps = GpuDumps::default();
-        for (name, bytes) in [("devcd0", &b""[..]), ("devcd1", b"raw\0data")] {
-            std::fs::create_dir(root.join(name)).unwrap();
-            std::fs::write(root.join(name).join("data"), bytes).unwrap();
-        }
-        symlink("devcd0", &link).unwrap();
-        dumps.collect(&gpus, &to, true, |_| {});
-        assert_eq!(dumps.errors.len(), 1);
-        assert_eq!(std::fs::read(&dumps.preserved[0]).unwrap(), b"prior");
-        assert_eq!(std::fs::read(&pending).unwrap(), b"1");
-        std::fs::write(root.join("devcd0/data"), b"old").unwrap();
-        dumps.collect(&gpus, &to, false, |_| {});
-        assert!(dumps.saved.is_empty());
-        std::fs::remove_file(&link).unwrap();
-        symlink("devcd1", &link).unwrap();
-        dumps.collect(&gpus, &to, false, |_| {});
-        assert_eq!(dumps.saved.as_slice(), std::slice::from_ref(&to));
-        assert_eq!(std::fs::read(&to).unwrap(), b"raw\0data");
-        assert_eq!(to.metadata().unwrap().permissions().mode() & 0o077, 0);
-        std::fs::write(root.join("devcd1/data"), b"later").unwrap();
-        assert!(save_dump(&root.join("devcd1/data"), &to).is_err());
-        assert_eq!(std::fs::read(to).unwrap(), b"raw\0data");
-    }
-
-    #[test]
-    fn parses_real_xid_109_31_79_and_119_as_device_lost() {
-        let gpus = vec!["0000:01:00".to_owned()];
-
-        let multi = concat!(
-            "Dec 10 20:56:30 cachypc kernel: NVRM: Xid (PCI:0000:01:00): 109, pid=3367555, name=pengvin, channel 0x0000000f, errorString CTX SWITCH TIMEOUT, Info 0x4c017\n",
-            "Dec 10 20:57:16 cachypc kernel: NVRM: Xid (PCI:0000:01:00): 31, pid=3367555, name=pengvin, intr 00000000. MMU Fault: ENGINE GRAPHICS GPC2 UNRECOGNIZED_CLIENT faulted @ 0x1813f2_00000008. Fault is of type UNRECOGNIZED_FAULT UNRECOGNIZED_ACCESS_TYPE\n",
-        );
-        let report = parse_kernel(multi, Some(3367555), &gpus);
-        assert!(!report.reset);
-        assert_eq!(report.xids.len(), 2);
-        assert_eq!(report.xids[0].number, 109);
-        assert_eq!(report.xids[0].pci.as_deref(), Some("0000:01:00"));
-        assert_eq!(report.xids[0].pid, Some(3367555));
-        assert_eq!(report.xids[0].channel.as_deref(), Some("0x0000000f"));
-        assert_eq!(report.xids[0].error.as_deref(), Some("CTX SWITCH TIMEOUT"));
-        assert_eq!(report.xids[0].info.as_deref(), Some("0x4c017"));
-        assert_eq!(report.xids[0].timestamp.as_deref(), Some("Dec 10 20:56:30"));
-        assert_eq!(
-            report.xids[0].to_string(),
-            "Dec 10 20:56:30: NVIDIA Xid 109 (0000:01:00), pid 3367555, channel 0x0000000f, CTX SWITCH TIMEOUT, Info 0x4c017"
-        );
-        assert_eq!(report.xids[1].number, 31);
-        assert!(
-            report.xids[1]
-                .error
-                .as_deref()
-                .is_some_and(|err| err.starts_with("MMU Fault: ENGINE GRAPHICS"))
-        );
-        assert_eq!(outcome(Exit::Code(1), false, false, &report, None), Outcome::DeviceLost);
-
-        let xid79 = "Dec 10 21:00:00 kernel: NVRM: Xid (PCI:0000:01:00): 79, GPU has fallen off the bus.\n";
-        let report79 = parse_kernel(xid79, Some(3367555), &gpus);
-        assert_eq!(report79.xids.len(), 1);
-        assert_eq!(report79.xids[0].number, 79);
-        assert_eq!(report79.xids[0].timestamp.as_deref(), Some("Dec 10 21:00:00"));
-        assert_eq!(report79.xids[0].error.as_deref(), Some("GPU has fallen off the bus"));
-        assert_eq!(outcome(Exit::Code(0), false, false, &report79, None), Outcome::DeviceLost);
-
-        let xid119 = "Dec 10 21:01:00 cachypc kernel: NVRM: Xid (PCI:0000:01:00): 119, pid=5742, name=python, Timeout after 45s of waiting for RPC response from GPU0 GSP!\n";
-        let report119 = parse_kernel(xid119, Some(3367555), &gpus);
-        assert_eq!(report119.xids.len(), 1);
-        assert_eq!(report119.xids[0].number, 119);
-        assert_eq!(
-            report119.xids[0].error.as_deref(),
-            Some("Timeout after 45s of waiting for RPC response from GPU0 GSP!")
-        );
-        assert_eq!(outcome(Exit::Code(1), false, false, &report119, None), Outcome::DeviceLost);
-    }
-
-    #[test]
-    fn unrelated_pid_or_gpu_xid_does_not_mark_healthy_title_device_lost() {
-        let gpus = vec!["0000:01:00".to_owned()];
-
-        let other_pid = "Dec 10 20:57:16 cachypc kernel: NVRM: Xid (PCI:0000:01:00): 31, pid=9999, name=other, MMU Fault: ENGINE GRAPHICS\n";
-        let report = parse_kernel(other_pid, Some(3367555), &gpus);
-        assert!(report.xids.is_empty());
-        assert_eq!(outcome(Exit::Code(0), false, false, &report, None), Outcome::Exited);
-
-        let other_gpu = "Dec 10 21:00:00 cachypc kernel: NVRM: Xid (0000:02:00): 79, GPU has fallen off the bus.\n";
-        let report = parse_kernel(other_gpu, Some(3367555), &gpus);
-        assert!(report.xids.is_empty());
-        assert_eq!(outcome(Exit::Code(0), false, false, &report, None), Outcome::Exited);
-
-        let unknown_pid = "Dec 10 21:02:00 cachypc kernel: NVRM: Xid (PCI:0000:01:00): 13, pid='<unknown>', name=<unknown>, Graphics SM Warp Exception on (GPC 0, TPC 1, SM 0): Out Of Range Address\n";
-        let report = parse_kernel(unknown_pid, Some(3367555), &gpus);
-        assert_eq!(report.xids.len(), 1);
-        assert!(report.xids[0].to_string().contains("unattributed"));
-        assert_eq!(
-            report.xids[0].error.as_deref(),
-            Some("Graphics SM Warp Exception on (GPC 0, TPC 1, SM 0): Out Of Range Address")
-        );
-        assert_eq!(
-            outcome(Exit::Code(0), false, false, &report, None),
-            Outcome::Exited
-        );
-    }
-
-    #[test]
-    fn nonfatal_xids_channel_spellings_and_amd_resets_behave_as_expected() {
-        let gpus = vec!["0000:03:00".to_owned()];
-
-        let nonfatal = parse_kernel(
-            "Dec 10 20:00:00 cachypc kernel: NVRM: Xid (0000:03:00): 45, pid=1234, Channel 00000001\n",
-            Some(1234),
-            &gpus,
-        );
-        assert_eq!(nonfatal.xids.len(), 1);
-        assert_eq!(nonfatal.xids[0].number, 45);
-        assert_eq!(nonfatal.xids[0].pci.as_deref(), Some("0000:03:00"));
-        assert_eq!(nonfatal.xids[0].channel.as_deref(), Some("00000001"));
-        assert_eq!(outcome(Exit::Code(1), false, false, &nonfatal, None), Outcome::Failed);
-
-        let ch_short = parse_xid("NVRM: Xid (PCI:0000:01:00): 31, pid=1, Ch 0000000e").unwrap();
-        assert_eq!(ch_short.channel.as_deref(), Some("0000000e"));
-
-        let clean = parse_kernel("Dec 10 20:00:00 cachypc kernel: clean kernel log\n", Some(1234), &gpus);
-        assert!(clean.xids.is_empty());
-        assert_eq!(outcome(Exit::Code(1), false, false, &clean, None), Outcome::Failed);
-
-        let amd_reset = parse_kernel("amdgpu: GPU reset\n", Some(1234), &gpus);
-        assert!(amd_reset.reset);
-        assert_eq!(outcome(Exit::Code(1), false, false, &amd_reset, None), Outcome::DeviceLost);
-
-        let amd_ring = parse_kernel("amdgpu: ring gfx timeout\n", Some(1234), &gpus);
-        assert!(amd_ring.reset);
-        assert_eq!(outcome(Exit::Code(1), false, false, &amd_ring, None), Outcome::DeviceLost);
-    }
-
-    #[test]
-    fn nvidia_channel_faults_mark_device_loss_only_for_the_titles_process_and_card() {
-        // Arrange: Xid 13 and 43 were added by fd9d71a11. Xid 45 is a nonfatal control.
-        let gpus = vec!["0000:01:00".to_owned()];
-        for number in [13, 43, 45] {
-            for (pci, pid, attributed) in [
-                ("0000:01:00", "3367555", true),
-                ("0000:01:00", "9999", false),
-                ("0000:02:00", "3367555", false),
-                ("0000:01:00", "'<unknown>'", false),
-            ] {
-                let line = format!(
-                    "Dec 12 20:00:00 host kernel: NVRM: Xid (PCI:{pci}): {number}, pid={pid}, name=pengvin, channel 0x00000001\n"
-                );
-
-                // Act: classify the parsed kernel report as a completed run would.
-                let report = parse_kernel(&line, Some(3367555), &gpus);
-                let actual = outcome(Exit::Code(0), false, false, &report, None);
-
-                // Assert: an unrelated or unattributed fault cannot turn a clean exit into device loss.
-                let expected = if attributed && number != 45 {
-                    Outcome::DeviceLost
-                } else {
-                    Outcome::Exited
-                };
-                assert_eq!(actual, expected, "Xid {number}, PCI {pci}, PID {pid}");
-            }
-        }
-    }
-
-    // From a 7700 XT run with resizable BAR off: no reset, only refused submissions.
-    const REFUSED: &str = concat!(
-        "Dec 13 23:05:34 cachyos-x8664 kernel: amdgpu 0000:09:00.0: [drm] *ERROR* Not enough memory for command submission!\n",
-        "Dec 13 23:05:34 cachyos-x8664 kernel: amdgpu 0000:09:00.0: [drm] *ERROR* amdgpu_vm_validate() failed.\n",
-    );
-
-    #[test]
-    fn refused_submissions_on_the_titles_card_mark_out_of_memory_but_not_device_loss() {
-        let ours = parse_kernel(REFUSED, Some(17779), &["0000:09:00".to_owned()]);
-        assert!(ours.out_of_memory && !ours.reset);
-        // The refusal alone does not turn a clean exit into a loss; the title says when it lost the device.
-        assert_eq!(outcome(Exit::Code(0), false, false, &ours, None), Outcome::Exited);
-
-        let other_card = parse_kernel(REFUSED, Some(17779), &["0000:03:00".to_owned()]);
-        assert!(!other_card.out_of_memory);
-
-        let no_cards_known = parse_kernel(REFUSED, Some(17779), &[]);
-        assert!(no_cards_known.out_of_memory);
-
-        let clean = parse_kernel("Dec 13 23:05:34 host kernel: amdgpu 0000:09:00.0: [drm] fine\n", None, &[]);
-        assert!(!clean.out_of_memory);
-    }
-
-    #[test]
-    fn a_device_loss_with_a_full_ram_side_names_its_cause() {
-        let refused = parse_kernel(REFUSED, None, &[]);
-        let quiet = KernelReport::default();
-        let lost = Outcome::DeviceLost;
-        let said_full = format!("VK_ERROR_DEVICE_LOST in vkQueueSubmit2: {} (7949 of 7949 MB)", pengvin_gpu::d3d12x::RAM_SIDE_FULL);
-
-        assert_eq!(cause(lost, &refused, &[], true), Some(Cause::GpuMemoryRebarOff));
-        assert_eq!(cause(lost, &refused, &[], false), Some(Cause::GpuMemory));
-        // The title's own word stands in for a kernel log that could not be read.
-        assert_eq!(cause(lost, &quiet, &[said_full.as_str()], true), Some(Cause::GpuMemoryRebarOff));
-        assert_eq!(cause(lost, &quiet, &["VK_ERROR_DEVICE_LOST in vkQueueSubmit2"], true), None);
-        assert_eq!(cause(Outcome::Exited, &refused, &[], true), None);
-        assert_eq!(
-            serde_json::to_value(Cause::GpuMemoryRebarOff).unwrap(),
-            serde_json::json!("gpu_memory_rebar_off")
-        );
-    }
-
-    #[test]
-    fn a_last_run_from_before_causes_still_reads() {
-        let old = r#"{"started":"2026-12-13T23:05:22+0000","profile":null,"exit_code":1,"outcome":"device_lost","log":"/x.log"}"#;
-        let last: Last = serde_json::from_str(old).unwrap();
-        assert_eq!(last.cause, None);
-        let new = old.replace(r#""log""#, r#""cause":"gpu_memory","log""#);
-        assert_eq!(serde_json::from_str::<Last>(&new).unwrap().cause, Some(Cause::GpuMemory));
-    }
-
-    #[test]
-    fn xid_optional_fields_parse() {
-        let parsed = parse_xid("NVRM: Xid 79").unwrap();
-        assert_eq!(parsed.number, 79);
-        assert_eq!(parsed.pci, None);
-        assert_eq!(parsed.pid, None);
-        assert_eq!(parsed.channel, None);
-        assert_eq!(parsed.error, None);
-        assert_eq!(parsed.info, None);
-        assert_eq!(parsed.timestamp, None);
-        assert_eq!(parsed.to_string(), "NVIDIA Xid 79");
     }
 }

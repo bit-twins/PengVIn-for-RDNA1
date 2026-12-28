@@ -47,6 +47,11 @@ const GRAPHICS_HEAP: u64 = 0x27;
 /// (flags 0x3, 0x7, 0x23, 0x27, 0x183, 0x283), clear in the ones it asks for at protection 0x4
 /// (0x21, 0x181).
 const GPU_FLAG: u64 = 2;
+const SPARSE_ARRAY_PAGES: u64 = 0x180;
+/// XMem flags and protection of the title's heaps of the boot pool's kind (563 MiB, 596 MiB and
+/// the 1,172 MiB boot pool), which the card reads from RAM on hosts that place them in the
+/// [`pengvin_gpu::um::host_window`].
+const BOOT_HEAP: (u64, u32) = (0x183, 0x22004);
 /// The console's GPU access bits of a protection (0x800 no access, 0x1000 read-only, 0x2000
 /// read-write, 0x8000 execute and the ones above): all above the host's and write-combined.
 const GPU_PROTECTION: u32 = !0x7ff;
@@ -54,6 +59,20 @@ const GPU_PROTECTION: u32 = !0x7ff;
 /// Asked for with no GPU access in either its XMem flags or its protection (the title's 24 GiB staging placeholder at protection 0x4, flags 0x21, which the card never reaches).
 fn cpu_only_memory(protect: u32, flags: u64) -> bool {
     flags & GPU_FLAG == 0 && protect & GPU_PROTECTION == 0
+}
+
+/// The title's texture creation (`0x14193e220`) asks for a texture's own cached pages of 2 MiB, also for one of 4
+/// or 16 KiB, which no 2 MiB page fits. Null there has it take the texture from its GPU heap and note that it owns
+/// the memory (bit 2 of the texture's `+0x10`), so the release gives it back. Given memory, it notes nothing and the
+/// release (`0x144fb0460`) leaves it: about 65 a second, at 2 MiB of addresses each, used up the 128 GiB of title
+/// memory in under nine minutes, and each request after that read all of `/proc/self/maps` to fail.
+/// Textures of 64 KiB and more are made a few hundred times a run and keep their own pages.
+fn small_texture_commit(size: usize, kind: u32, flags: u64, protect: u32) -> bool {
+    size < PAGE
+        && kind & PAGES_64K == PAGES_2M
+        && kind & MEM_COMMIT != 0
+        && flags == 0x283
+        && protect == 0x2004
 }
 
 fn is_graphics_heap_commit(kind: u32, flags: u64) -> bool {
@@ -68,12 +87,27 @@ fn address_range(flags: u64) -> (usize, usize) {
     let bits = match (flags & ADDRESS_32BIT, flags >> 12 & 7) {
         (0, 0) => 40,
         (0, field) => 47 - field,
-        _ => return (space.map_or(0, |s| s.0), u32::MAX as usize),
+        _ => return (space.map_or(0, |s| s.0).max(pengvin_gpu::lowest_descriptor_heap()), u32::MAX as usize),
     };
     (
         1 << 32,
         ((1 << bits) - 1).min(space.map_or(usize::MAX, |s| s.1 - 1)),
     )
+}
+
+/// Where the title's memory may go, from `range`, once heaps of the boot pool's kind go in
+/// `window`: those heaps in it if `range` allows, the rest below it.
+fn around_window(range: (usize, usize), boot_heap: bool, window: Option<pengvin_gpu::um::HostWindow>) -> (usize, usize) {
+    let Some(window) = window else {
+        return range;
+    };
+    if boot_heap && range.0 <= window.heaps.start && window.heaps.end - 1 <= range.1 {
+        (window.heaps.start, window.heaps.end - 1)
+    } else if range.0 < window.floor {
+        (range.0, range.1.min(window.floor - 1))
+    } else {
+        range
+    }
 }
 
 pub(crate) extern "win64" fn XMemVirtualAlloc(
@@ -96,7 +130,17 @@ pub(crate) fn virtual_alloc(
     protect: u32,
     on_demand: bool,
 ) -> *mut c_void {
-    let (lowest, highest) = address_range(flags);
+    if base.is_null() && !on_demand && small_texture_commit(size, kind, flags, protect) {
+        tracing::debug!(size, "XMemVirtualAlloc: a small texture's own 2 MiB page refused; the title takes it from its heap");
+        return std::ptr::null_mut();
+    }
+    let window = pengvin_gpu::um::host_window();
+    if reserves_in_window(base, size, kind) {
+        return std::ptr::null_mut();
+    }
+    let boot_heap = base.is_null() && !on_demand && is_boot_heap(size, kind, flags, protect);
+    let (lowest, highest) = around_window(address_range(flags), boot_heap, window.clone());
+    let in_window = window.as_ref().is_some_and(|window| lowest == window.heaps.start);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
@@ -114,6 +158,7 @@ pub(crate) fn virtual_alloc(
     );
     if !base.is_null() && !cpu_only_memory(asked, flags) {
         pengvin_gpu::um::cpu_only_gone(base as usize, size, "the title asks for GPU access in it");
+        pengvin_gpu::um::cpu_only_unheld_gone(base as usize, size);
     }
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
@@ -168,7 +213,7 @@ pub(crate) fn virtual_alloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let alloc = |parameter: &mut MEM_EXTENDED_PARAMETER| unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -176,13 +221,22 @@ pub(crate) fn virtual_alloc(
             kind,
             protect,
             if constrained {
-                &mut parameter
+                std::ptr::from_mut(parameter)
             } else {
                 std::ptr::null_mut()
             },
             constrained.into(),
         )
     };
+    let mut at = alloc(&mut parameter);
+    if at.is_null() && in_window {
+        tracing::warn!(size, "the window for heaps the card reads from RAM is full: this one is on the card");
+        let (lowest, highest) = around_window(address_range(flags), false, window.clone());
+        requirements.LowestStartingAddress = lowest as *mut c_void;
+        requirements.HighestEndingAddress = highest as *mut c_void;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        at = alloc(&mut parameter);
+    }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
@@ -209,8 +263,21 @@ pub(crate) fn virtual_alloc(
     if !at.is_null() && spanned {
         pengvin_gpu::um::span(at as usize, size);
         }
-    if !at.is_null() && backed {
-        back(at as usize, asked_size.next_multiple_of(4096), combined);
+    if !at.is_null() && backed && !back(at as usize, asked_size.next_multiple_of(4096), combined) {
+        tracing::warn!(size, "the card can neither read a heap from RAM nor hold it in the window: it goes below");
+        if title_virtual_free(at, 0, MEM_RELEASE) == 0 {
+            tracing::warn!(at = format_args!("{at:p}"), size, "a heap the card could not take was not given back: it is refused");
+            return std::ptr::null_mut();
+        }
+        let (lowest, highest) = around_window(address_range(flags), false, window);
+        requirements.LowestStartingAddress = lowest as *mut c_void;
+        requirements.HighestEndingAddress = highest as *mut c_void;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        at = alloc(&mut parameter);
+        if !at.is_null() {
+            pengvin_gpu::um::span(at as usize, size);
+            back(at as usize, asked_size.next_multiple_of(4096), combined);
+        }
     }
     if !at.is_null() && placeholder && combined {
         COMBINED
@@ -302,21 +369,31 @@ fn combined_at(at: usize) -> bool {
         .is_some_and(|(&base, &size)| at - base < size)
 }
 
-fn back(at: usize, size: usize, combined: bool) {
+/// False for a heap in the [`pengvin_gpu::um::host_window`] the card cannot reach there: its
+/// pool, if one was made, is gone, and the caller places it again.
+fn back(at: usize, size: usize, combined: bool) -> bool {
+    let in_window = pengvin_gpu::um::host_window().is_some_and(|window| window.heaps.contains(&at));
     let Some((id, _)) = pengvin_gpu::um::pool(size as u64, combined, combined, pengvin_gpu::um::Origin::TitleCommitted) else {
+        if in_window {
+            return false;
+        }
         tracing::warn!(
             at = format_args!("{at:#x}"),
             size,
             "unified memory: no pool for committed graphics memory; copies there as before"
         );
         pengvin_gpu::um::refuse();
-        return;
+        return true;
     };
     pengvin_gpu::mapping_record::asked(
         pengvin_gpu::mapping_record::Kind::Committed,
         [pengvin_gpu::mapping_record::Range { to: at as u64, len: size as u64, source: pengvin_gpu::mapping_record::Source::Pool(id) }],
     );
     let shown = pengvin_gpu::um::alias(id, 0, size, at);
+    if !shown && in_window {
+        pengvin_gpu::um::pool_gone(id);
+        return false;
+    }
     if !shown {
         tracing::warn!(
             at = format_args!("{at:#x}"),
@@ -325,9 +402,10 @@ fn back(at: usize, size: usize, combined: bool) {
         );
         pengvin_gpu::um::pool_gone(id);
         pengvin_gpu::um::refuse();
-        return;
+        return true;
     }
     BACKED.lock().unwrap_or_else(|e| e.into_inner()).insert(at, (size, id));
+    true
 }
 
 fn unback(at: usize) {
@@ -620,15 +698,43 @@ fn pr95_split_enabled() -> bool {
     std::env::var("PENGVIN_RDNA1_PR95_SPLIT").is_ok_and(|value| value == "1")
 }
 
-fn physical_pool_sizes(n: usize) -> Vec<usize> {
-    let split = pr95_split_enabled() && n == PR95_TOTAL_PAGES;
-    let stock = n.min(pengvin_loader::ultrawide::STOCK_POOL_PAGES);
+/// The `(pages, dense)` sections `XMemAllocatePhysicalPages` backs for `n` pages: `parts` is
+/// `pengvin_gpu::um::graphics_heap_parts` for the stock-sized part. The PR95 split (2352 + 608
+/// pages: the 47+100 MiB prefix and the 38 MiB suffix) is two plain sections on purpose:
+/// marking the 147 MiB prefix dense would put the whole prefix in one dense pool phased by
+/// the 47 MiB part, which is not the placement the split experiments with. The dense middle
+/// part stays on the unsplit path only.
+fn physical_pool_sizes(n: usize, split: bool, cpu_only: bool, parts: [usize; 3]) -> Vec<(usize, bool)> {
     const STEP: usize = 16 * MIB / PAGE;
-    if split {
-        vec![PR95_SPLIT_PAGE, PR95_TOTAL_PAGES - PR95_SPLIT_PAGE]
-    } else {
-        std::iter::once(stock).chain((stock..n).step_by(STEP).map(|i| (n - i).min(STEP))).collect()
+    let stock = n.min(pengvin_game::ultrawide::STOCK_POOL_PAGES);
+    if split && n == PR95_TOTAL_PAGES && !cpu_only {
+        return vec![(PR95_SPLIT_PAGE, false), (PR95_TOTAL_PAGES - PR95_SPLIT_PAGE, false)];
     }
+    let dense_arena = !cpu_only && parts[1] != 0;
+    parts
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, bytes)| bytes != 0)
+        .map(|(i, bytes)| (bytes / PAGE, dense_arena && i == 1))
+        .chain((stock..n).step_by(STEP).map(|i| ((n - i).min(STEP), false)))
+        .collect()
+}
+
+static ON_MAP_LIMIT: std::sync::OnceLock<fn(u64)> = std::sync::OnceLock::new();
+
+pub fn on_map_limit(tell: fn(u64)) {
+    let _ = ON_MAP_LIMIT.set(tell);
+}
+
+fn tell_map_limit() {
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    TOLD.call_once(|| {
+        let Some(most) = pengvin_linux::mem::maps_full() else { return };
+        tracing::error!(most, "the process holds as many memory maps as vm.max_map_count allows");
+        if let Some(tell) = ON_MAP_LIMIT.get() {
+            tell(most);
+        }
+    });
 }
 
 const UNIFIED_HANDLE: usize = pengvin_gpu::um::SECTIONS;
@@ -651,9 +757,23 @@ struct Home {
 }
 
 impl Section {
-    fn allocate(pages: usize) -> Option<Arc<Self>> {
+    fn allocate(pages: usize, cpu_only: bool) -> Option<Arc<Self>> {
+        Self::allocate_with(pages, cpu_only, None)
+    }
+
+    fn allocate_dense(pages: usize, phase: u64) -> Option<Arc<Self>> {
+        Self::allocate_with(pages, false, Some(phase))
+    }
+
+    fn allocate_with(pages: usize, cpu_only: bool, dense_phase: Option<u64>) -> Option<Arc<Self>> {
         let bytes = (pages * PAGE) as u64;
-        let (id, window) = pengvin_gpu::um::pool(bytes, false, true, pengvin_gpu::um::Origin::TitlePages)?;
+        let origin = pengvin_gpu::um::Origin::TitlePages;
+        let (id, window) = if cpu_only {
+            pengvin_gpu::um::plain_pool(bytes, origin)
+        } else {
+            dense_phase.and_then(|phase| pengvin_gpu::um::dense_pool(bytes, phase, origin))
+        }
+        .or_else(|| pengvin_gpu::um::pool(bytes, false, true, origin))?;
         Some(Arc::new(Self {
             handle: (UNIFIED_HANDLE | id as usize) as HANDLE,
             um: id,
@@ -678,6 +798,10 @@ impl Section {
         }
         let store = pengvin_gpu::um::store_of(self.um)?;
         Some(*self.store.get_or_init(|| store))
+    }
+
+    fn id(&self, index: usize) -> u64 {
+        (self.handle as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ index as u64
     }
 
     fn shown(&self, from: usize, len: usize) -> Vec<std::ops::Range<usize>> {
@@ -798,8 +922,22 @@ pub(crate) extern "win64" fn XMemAllocatePhysicalPages(
         return 0;
     };
     let split = pr95_split_enabled() && n == PR95_TOTAL_PAGES;
-    let sizes = physical_pool_sizes(n);
-    let Some(sections) = sizes.into_iter().map(Section::allocate).collect::<Option<Vec<_>>>() else {
+    let stock = n.min(pengvin_game::ultrawide::STOCK_POOL_PAGES);
+    let parts = pengvin_gpu::um::graphics_heap_parts(stock * PAGE);
+    let cpu_only = flags == SPARSE_ARRAY_PAGES;
+    let dense_phase = (parts[0] as u64) & ((2 * MIB as u64) - 1);
+    let sizes = physical_pool_sizes(n, split, cpu_only, parts);
+    let Some(sections) = sizes
+        .into_iter()
+        .map(|(pages, dense)| {
+            if dense {
+                Section::allocate_dense(pages, dense_phase)
+            } else {
+                Section::allocate(pages, cpu_only)
+            }
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
         pengvin_gpu::um::refuse();
         tracing::warn!(
             mb = size >> 20,
@@ -830,7 +968,8 @@ pub(crate) extern "win64" fn XMemAllocatePhysicalPages(
         );
     }
     let mut table = page_table_mut();
-    let first = table.next_page;
+    let first = table.next_page.next_multiple_of(2 * MIB >> 12);
+    table.next_page = first;
     for section in sections {
         for index in 0..section.pages {
             let number = table.next_page;
@@ -845,6 +984,8 @@ pub(crate) extern "win64" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(first + index * FRAMES) };
     }
+    PAGE_GENERATION.fetch_add(1, Ordering::Release);
+    super::dstorage::pages_changed();
     1
 }
 
@@ -864,99 +1005,114 @@ pub(crate) extern "win64" fn XMemFreePhysicalPages(n: usize, pages: *const usize
         .iter()
         .filter_map(|number| table.pages.remove(number))
         .collect();
+    PAGE_GENERATION.fetch_add(1, Ordering::Release);
     drop(table);
+    super::dstorage::pages_changed();
     drop(gone);
     1
 }
 
-fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
-    match runs_in(&page_table(), pages, offset, len)? {
-        Ok(runs) => Some(runs),
-        Err(page) => {
-            tracing::warn!(
-                page,
-                offset,
-                len,
-                "a physical page the title does not own (any more)"
-            );
-            None
-        }
-    }
+static PAGE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn page_generation() -> u64 {
+    PAGE_GENERATION.load(Ordering::Acquire)
 }
 
-/// [`runs`] from a table the caller holds: `Err` with the first page the title no longer owns, `None` if the range does not fit the list.
-fn runs_in(table: &Pages, pages: &[usize], offset: usize, len: usize) -> Option<Result<Vec<(Slice, usize)>, usize>> {
-    let end = offset.checked_add(len)?;
-    let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
-    let mut runs: Vec<(Slice, usize)> = Vec::new();
-    for page in pages {
-        let Some(slice) = table.pages.get(page) else {
-            return Some(Err(*page));
-        };
-        match runs.last_mut() {
-            Some((first, n))
-                if Arc::ptr_eq(&first.section, &slice.section)
-                    && slice.index == first.index + *n =>
-            {
-                *n += 1;
-            }
-            _ => runs.push((slice.clone(), 1)),
-        }
-    }
-    Some(Ok(runs))
-}
-
-pub(crate) fn pages_known(pages: &[usize], offset: usize, len: usize) -> bool {
-    let table = page_table();
-    pages
-        .get(offset / PAGE..(offset + len).div_ceil(PAGE))
-        .is_some_and(|pages| pages.iter().all(|page| table.pages.contains_key(page)))
-}
-
-/// A hold keeps the sections alive even if the title removes their page numbers or replaces their views.
-pub(crate) struct PhysicalWrite {
-    runs: Vec<(Slice, usize)>,
+struct Run {
+    first: Slice,
     offset: usize,
     len: usize,
+    address: usize,
+}
+
+#[derive(Debug)]
+pub(super) enum PageError {
+    Pending,
+    Invalid,
+}
+
+pub(super) struct PhysicalWrite {
+    runs: Vec<Run>,
+    len: usize,
+    generation: u64,
 }
 
 impl PhysicalWrite {
-    pub(crate) fn resolve(pages: &[usize], offset: usize, len: usize) -> Option<Self> {
-        let runs = runs(pages, offset, len)?;
-        Some(Self { runs, offset, len })
+    pub(super) fn resolve(pages: &[usize], offset: usize, len: usize) -> Result<Self, PageError> {
+        let end = offset.checked_add(len).ok_or(PageError::Invalid)?;
+        let numbers = pages.get(offset / PAGE..end.div_ceil(PAGE)).ok_or(PageError::Invalid)?;
+        let mut runs: Vec<Run> = Vec::new();
+        let table = page_table();
+        let generation = page_generation();
+        let mut left = len;
+        for (i, number) in numbers.iter().enumerate() {
+            let slice = table.pages.get(number).ok_or(PageError::Pending)?;
+            let within = if i == 0 { offset % PAGE } else { 0 };
+            let bytes = left.min(PAGE - within);
+            let offset = slice.index * PAGE + within;
+            match runs.last_mut() {
+                Some(run) if Arc::ptr_eq(&run.first.section, &slice.section)
+                    && run.offset + run.len == offset => run.len += bytes,
+                _ => runs.push(Run { first: slice.clone(), offset, len: bytes, address: 0 }),
+            }
+            left -= bytes;
+        }
+        drop(table);
+        for run in &mut runs {
+            let within = run.offset % PAGE;
+            let pages = (within + run.len).div_ceil(PAGE);
+            run.address = run.first.section.window(run.first.index, pages).ok_or(PageError::Invalid)? + within;
+        }
+        Ok(Self { runs, len, generation })
     }
 
-    pub(crate) fn copy(&self, data: &[u8]) -> bool {
+    pub(super) fn current(&self, numbers: &[usize]) -> bool {
+        self.generation == page_generation() || {
+            let table = page_table();
+            numbers.iter().all(|number| table.pages.contains_key(number))
+        }
+    }
+
+    pub(super) fn copy(&self, data: &[u8]) -> bool {
         if data.len() != self.len {
             return false;
         }
-        let (mut within, mut done) = (self.offset % PAGE, 0);
-        for (slice, n) in &self.runs {
-            let k = (n * PAGE - within).min(data.len() - done);
-            let Some(at) = slice.section.window(slice.index, *n) else {
-                return false;
-            };
-            // SAFETY: the hold owns the pool's view. Other title uses race as on the console.
+        let mut done = 0;
+        for run in &self.runs {
             unsafe {
-                std::ptr::copy_nonoverlapping(data[done..].as_ptr(), (at + within) as *mut u8, k)
+                std::ptr::copy_nonoverlapping(data[done..].as_ptr(), run.address as *mut u8, run.len)
             };
-            (within, done) = (0, done + k);
+            done += run.len;
         }
         true
     }
 
-    /// The bytes [`Self::copy`] writes, as (store, offset, bytes) runs of the sections it holds.
-    pub(crate) fn stored(&self) -> Vec<(pengvin_linux::mem::Store, u64, u64)> {
-        let (mut within, mut done) = (self.offset % PAGE, 0);
-        let mut stored = Vec::new();
-        for (slice, n) in &self.runs {
-            let k = (n * PAGE - within).min(self.len - done);
-            if let Some(store) = slice.section.store() {
-                stored.push((store, (slice.index * PAGE + within) as u64, k as u64));
+    pub(super) fn stored(&self) -> impl Iterator<Item = (pengvin_linux::mem::Store, u64, u64)> + '_ {
+        self.runs.iter().filter_map(|run| {
+            Some((run.first.section.store()?, run.offset as u64, run.len as u64))
+        })
+    }
+
+    pub(super) fn shown(&self, mut visit: impl FnMut(u64, &[(usize, usize)])) {
+        let mut shown: Vec<(usize, usize)> = Vec::new();
+        for run in &self.runs {
+            let section = &run.first.section;
+            let end = run.offset + run.len;
+            for index in run.first.index..end.div_ceil(PAGE) {
+                let lo = (index * PAGE).max(run.offset);
+                let len = ((index + 1) * PAGE).min(end) - lo;
+                let mut views = section.shown(lo, len);
+                views.sort_unstable_by_key(|view| view.start);
+                shown.clear();
+                for range in views {
+                    match shown.last_mut() {
+                        Some((start, n)) if *start + *n == range.start => *n += range.len(),
+                        _ => shown.push((range.start, range.len())),
+                    }
+                }
+                visit(section.id(index), &shown);
             }
-            (within, done) = (0, done + k);
         }
-        stored
     }
 }
 
@@ -986,44 +1142,6 @@ pub(crate) fn pages_over(window: &mut [u8], store: pengvin_linux::mem::Store) ->
             number
         })
         .collect()
-}
-
-/// The title addresses showing bytes `[offset, offset + len)` of `pages`, byte for byte (the title packs several small textures into one page and fills each with its own request),
-/// as runs (address, bytes) in address order; empty if no view shows them.
-pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
-    let Some(end) = offset.checked_add(len) else {
-        return Vec::new();
-    };
-    let first = offset / PAGE;
-    let Some(touched) = pages.get(first..end.div_ceil(PAGE)) else {
-        return Vec::new();
-    };
-    let slices: Vec<Option<Slice>> = {
-        let table = page_table();
-        touched
-            .iter()
-            .map(|page| table.pages.get(page).cloned())
-            .collect()
-    };
-    let mut pieces: Vec<(usize, usize)> = Vec::new();
-    for (i, slice) in slices.iter().enumerate() {
-        let Some(slice) = slice else {
-            continue;
-        };
-        let lo = if i == 0 { offset % PAGE } else { 0 };
-        let hi = (end - (first + i) * PAGE).min(PAGE);
-        let shown = slice.section.shown(slice.index * PAGE + lo, hi - lo);
-        pieces.extend(shown.into_iter().map(|range| (range.start, range.len())));
-    }
-    pieces.sort_unstable();
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for (at, bytes) in pieces {
-        match runs.last_mut() {
-            Some((start, n)) if *start + *n == at => *n += bytes,
-            _ => runs.push((at, bytes)),
-        }
-    }
-    runs
 }
 
 /// Windows `THREAD_PRIORITY_ABOVE_NORMAL` (1) and the corresponding Linux nice target (`-5`).
@@ -1066,6 +1184,20 @@ pub(crate) fn lift_thread() {
     }
 }
 
+/// Whether `n` pages from `base` show no physical page, so unmapping them changes nothing.
+/// False for a range that wraps the address space, which the slow path then refuses or handles.
+fn empty_clear(physical: &Physical, base: usize, n: usize) -> bool {
+    let Some(end) = n.checked_mul(PAGE).and_then(|len| base.checked_add(len)) else {
+        return false;
+    };
+    // Look through whichever is smaller: the range's pages or the views.
+    if n <= physical.views.len() {
+        (0..n).all(|i| !physical.views.contains_key(&(base + i * PAGE)))
+    } else {
+        physical.views.keys().all(|&at| !(base..end).contains(&at))
+    }
+}
+
 pub(crate) extern "win64" fn XMemMapPhysicalPages(
     address: *mut c_void,
     n: usize,
@@ -1096,6 +1228,11 @@ pub(crate) extern "win64" fn XMemMapPhysicalPages(
             },
         }),
     );
+    // Unmapping a range that shows nothing: every op would be `Mode::Empty`,
+    // which `bind::apply` skips, so take no page claims and build no ops.
+    if pages.is_none() && empty_clear(&physical(), base, n) {
+        return address;
+    }
     let _claimed = claimed((0..n).map(|i| base + i * PAGE));
     let ops = match &pages {
         Some(numbers) => {
@@ -1135,8 +1272,7 @@ pub(crate) extern "win64" fn XMemMapPhysicalPages(
 }
 
 fn slice_id(slice: &Slice) -> u64 {
-    let (section, index) = slice.key();
-    (section as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ index as u64
+    slice.section.id(slice.index)
 }
 
 /// An identity of each physical page that stays with it whatever address shows it.
@@ -1475,6 +1611,32 @@ fn allocation_len(address: *const c_void) -> usize {
     total
 }
 
+/// A committed heap of the boot pool's kind the card can import whole: whole pages of the
+/// window's.
+fn is_boot_heap(size: usize, kind: u32, flags: u64, protect: u32) -> bool {
+    kind & MEM_COMMIT != 0 && (flags, protect) == BOOT_HEAP && size >= PAGE && size.is_multiple_of(PAGE)
+}
+
+/// Whether a reservation the title names at `at` reaches into `window`; one of 64 KiB pages
+/// reserves even before it is made a placeholder.
+fn named_in_window(at: usize, size: usize, kind: u32, window: &pengvin_gpu::um::HostWindow) -> bool {
+    let reserves = kind & MEM_RESERVE != 0 || kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
+    at != 0 && reserves && at < window.heaps.end && window.floor < at.saturating_add(size)
+}
+
+/// Whether the title names an address to reserve in the window kept for the heaps the card reads
+/// from RAM; only the window's own placement puts memory there.
+fn reserves_in_window(base: *mut c_void, size: usize, kind: u32) -> bool {
+    let Some(window) = pengvin_gpu::um::host_window() else {
+        return false;
+    };
+    let inside = named_in_window(base as usize, size, kind, &window);
+    if inside {
+        tracing::warn!(at = format_args!("{base:p}"), size, "the title names an address in the heaps' window: refused");
+    }
+    inside
+}
+
 /// What the GPU side noted of the memory goes first: the address may be other memory's the moment it is free.
 extern "win64" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     if kind != MEM_RELEASE {
@@ -1489,6 +1651,7 @@ extern "win64" fn title_virtual_free(address: *mut c_void, size: usize, kind: u3
     // First, while the reservation is still cpu_only's if it was: the card never saw
     // those pages, and must not be shown them on the way out.
     unmap_released(address as usize);
+    pengvin_gpu::um::cpu_only_unheld_gone(address as usize, 1);
     let cpu_only = pengvin_gpu::um::cpu_only_touches(address as usize, 1);
     let gpu_only = pengvin_gpu::gpu_only::touches(address as usize, 1);
     if cpu_only || gpu_only {
@@ -1598,7 +1761,7 @@ fn reserve_unified(size: usize, kind: u32, protect: u32) -> *mut c_void {
     let space = pengvin_gpu::um::SPACE;
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: (1usize << 32) as *mut c_void,
-        HighestEndingAddress: (space.1 - 1) as *mut c_void,
+        HighestEndingAddress: (pengvin_gpu::um::space_end() - 1) as *mut c_void,
         Alignment: pengvin_gpu::um::CELL,
     };
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
@@ -1713,6 +1876,9 @@ extern "win64" fn title_virtual_alloc(
             return at;
         }
     }
+    if reserves_in_window(address, size, kind) {
+        return std::ptr::null_mut();
+    }
     // SAFETY: the title's own arguments, as its `VirtualAlloc` on the console.
     let at = unsafe { VirtualAlloc(address, size, kind, protect) };
     pengvin_gpu::um::outside_block(
@@ -1784,19 +1950,6 @@ mod tests {
     use super::*;
     use pengvin_win32::winmem::MEM_PRESERVE_PLACEHOLDER;
 
-    #[test]
-    fn a_unified_reservation_is_taken_only_inside_the_window() {
-        let (start, end) = pengvin_gpu::um::SPACE;
-        let cell = pengvin_gpu::um::CELL;
-        assert!(in_unified_window(1 << 32, cell));
-        assert!(in_unified_window(end - cell, cell));
-        assert!(!in_unified_window(end - cell, 2 * cell));
-        assert!(!in_unified_window(end, cell));
-        assert!(!in_unified_window(0x20_1af8_1000, 0x1000));
-        assert!(!in_unified_window(start - 0x1000, 0x1000));
-        assert!(!in_unified_window(usize::MAX - 0xfff, 0x1000));
-    }
-
     fn query(address: *const c_void) -> BasicInformation {
         let mut info = BasicInformation {
             host: NO_REGION,
@@ -1806,34 +1959,6 @@ mod tests {
         };
         assert_eq!(XMemVirtualQuery(GetCurrentProcess(), address, &mut info), 1);
         info
-    }
-
-    #[test]
-    fn freeing_a_32bit_block_drops_what_unified_memory_noted_of_it() {
-        let p = XMemAllocDefault(PAGE, ALLOC_32BIT);
-        assert!(!p.is_null() && (p as usize) < 1 << 32);
-        BACKED.lock().unwrap().insert(p as usize, (PAGE, u32::MAX));
-        XMemFreeDefault(p, ALLOC_32BIT);
-        assert!(
-            !BACKED.lock().unwrap().contains_key(&(p as usize)),
-            "the record of a freed block stays"
-        );
-    }
-
-    #[test]
-    fn alloc_honours_alignment_and_frees() {
-        for (field, align) in [(0, 16), (4, 16), (0xc, 4096), (0x10, 64 * 1024)] {
-            let attributes = field << ALIGNMENT_SHIFT | 1 << 29;
-            let p = XMemAlloc(100, attributes);
-            assert!(!p.is_null());
-            assert_eq!(p as usize % align, 0, "field {field:#x}");
-            // SAFETY: 100 bytes were allocated.
-            unsafe { p.cast::<u8>().write_bytes(0xab, 100) };
-            XMemFree(p, attributes);
-        }
-        let p = XMemAlloc(4096, ALLOC_32BIT);
-        assert!(!p.is_null() && (p as usize) < 1 << 32);
-        XMemFree(p, ALLOC_32BIT);
     }
 
     #[test]
@@ -1916,23 +2041,25 @@ mod tests {
     }
 
     #[test]
-    fn transfers_shrink_the_title_budget() {
-        let mut before = WorkingSet::default();
-        assert_eq!(XMemGetWorkingSetStatistics(0x2000_0001, &mut before), 1);
-        assert_eq!(XMemTransferMemory(0, 128 * MIB - 1), 1);
-        assert_eq!(XMemTransferMemory(2, MIB), 0, "no tools memory");
-        let standard = pengvin_gpu::console::current().title_memory().1;
-        assert_eq!(XMemTransferMemory(0, standard), 0, "over budget");
-        let mut after = WorkingSet::default();
-        XMemGetWorkingSetStatistics(0x2000_0001, &mut after);
-        assert_eq!(before.title_limit - after.title_limit, 128 * MIB);
-    }
-
-    #[test]
-    fn statistics_have_the_console_layout() {
-        assert_eq!(size_of::<WorkingSet>(), 0x50);
-        assert_eq!(size_of::<BasicInformation>(), 0x40);
-        assert_eq!(std::mem::offset_of!(WorkingSet, gpu_optimal_limit), 0x28);
+    fn only_a_small_texture_with_2m_pages_of_its_own_is_refused() {
+        let commit = MEM_RESERVE | MEM_COMMIT;
+        for (size, kind, flags, protect, refused) in [
+            (4096, PAGES_2M | commit, 0x283, 0x2004, true),
+            (16384, PAGES_2M | commit, 0x283, 0x2004, true),
+            (PAGE, PAGES_2M | commit, 0x283, 0x2004, false),
+            (4096, PAGES_64K | commit, 0x283, 0x2004, false),
+            (4096, commit, 0x283, 0x2004, false),
+            (4096, PAGES_2M | commit, 0x283, 0x2404, false),
+            (4096, PAGES_2M | commit, 0x183, 0x2004, false),
+            (4096, PAGES_2M | MEM_RESERVE, 0x283, 0x2004, false),
+        ] {
+            assert_eq!(small_texture_commit(size, kind, flags, protect), refused, "{size:#x} {kind:#x} {flags:#x} {protect:#x}");
+        }
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), 4096, PAGES_2M | commit, 0x283, 0x2004);
+        assert!(at.is_null());
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), PAGE, PAGES_2M | commit, 0x283, 0x2004);
+        assert!(!at.is_null());
+        assert_eq!(title_virtual_free(at, 0, MEM_RELEASE), 1);
     }
 
     #[test]
@@ -1959,22 +2086,6 @@ mod tests {
         assert!(!cpu_only_memory(0x2004, 0x21));
         assert!(!cpu_only_memory(0x804, 0x21));
         assert!(cpu_only_memory(0x604, 0x21));
-    }
-
-    #[test]
-    fn allocation_len_measures_reserved_and_partially_committed_regions() {
-        let reserve_len = 256 * 1024;
-        let commit_len = 64 * 1024;
-        // SAFETY: reserves and frees private process virtual memory for this unit test.
-        unsafe {
-            let base = VirtualAlloc(std::ptr::null(), reserve_len, MEM_RESERVE, PAGE_NOACCESS);
-            assert!(!base.is_null());
-            assert_eq!(allocation_len(base), reserve_len);
-            let committed = VirtualAlloc(base, commit_len, MEM_COMMIT, PAGE_READWRITE);
-            assert_eq!(committed, base);
-            assert_eq!(allocation_len(base), reserve_len);
-            assert_ne!(VirtualFree(base, 0, MEM_RELEASE), 0);
-        }
     }
 
     #[test]
@@ -2006,7 +2117,7 @@ mod tests {
             );
             let hold = PhysicalWrite::resolve(&[number], PAGE - 1, 1).unwrap();
             assert_eq!(XMemFreePhysicalPages(1, &number), 1);
-            assert!(!pages_known(&[number], PAGE - 1, 1));
+            assert!(matches!(PhysicalWrite::resolve(&[number], PAGE - 1, 1), Err(PageError::Pending)));
             assert!(hold.copy(&[i as u8 + 1]));
             holds.push(hold);
         }
@@ -2039,6 +2150,63 @@ mod tests {
         assert_eq!(query(part).host.AllocationBase, p);
         assert_eq!(query(p).host.RegionSize, size);
         assert_eq!(title_virtual_free(p, 0, MEM_RELEASE), 1);
+    }
+
+    #[test]
+    fn a_unified_reservation_is_taken_only_inside_the_window() {
+        let (start, end) = pengvin_gpu::um::SPACE;
+        let cell = pengvin_gpu::um::CELL;
+        assert!(in_unified_window(1 << 32, cell));
+        assert!(in_unified_window(end - cell, cell));
+        assert!(!in_unified_window(end - cell, 2 * cell));
+        assert!(!in_unified_window(end, cell));
+        assert!(!in_unified_window(0x20_1af8_1000, 0x1000));
+        assert!(!in_unified_window(start - 0x1000, 0x1000));
+        assert!(!in_unified_window(usize::MAX - 0xfff, 0x1000));
+    }
+
+    #[test]
+    fn alloc_honours_alignment_and_frees() {
+        for (field, align) in [(0, 16), (4, 16), (0xc, 4096), (0x10, 64 * 1024)] {
+            let attributes = field << ALIGNMENT_SHIFT | 1 << 29;
+            let p = XMemAlloc(100, attributes);
+            assert!(!p.is_null());
+            assert_eq!(p as usize % align, 0, "field {field:#x}");
+            // SAFETY: 100 bytes were allocated.
+            unsafe { p.cast::<u8>().write_bytes(0xab, 100) };
+            XMemFree(p, attributes);
+        }
+        let p = XMemAlloc(4096, ALLOC_32BIT);
+        assert!(!p.is_null() && (p as usize) < 1 << 32);
+        XMemFree(p, ALLOC_32BIT);
+    }
+
+    #[test]
+    fn allocation_len_measures_reserved_and_partially_committed_regions() {
+        let reserve_len = 256 * 1024;
+        let commit_len = 64 * 1024;
+        // SAFETY: reserves and frees private process virtual memory for this unit test.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), reserve_len, MEM_RESERVE, PAGE_NOACCESS);
+            assert!(!base.is_null());
+            assert_eq!(allocation_len(base), reserve_len);
+            let committed = VirtualAlloc(base, commit_len, MEM_COMMIT, PAGE_READWRITE);
+            assert_eq!(committed, base);
+            assert_eq!(allocation_len(base), reserve_len);
+            assert_ne!(VirtualFree(base, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn freeing_a_32bit_block_drops_what_unified_memory_noted_of_it() {
+        let p = XMemAllocDefault(PAGE, ALLOC_32BIT);
+        assert!(!p.is_null() && (p as usize) < 1 << 32);
+        BACKED.lock().unwrap().insert(p as usize, (PAGE, u32::MAX));
+        XMemFreeDefault(p, ALLOC_32BIT);
+        assert!(
+            !BACKED.lock().unwrap().contains_key(&(p as usize)),
+            "the record of a freed block stays"
+        );
     }
 
     #[test]
@@ -2111,5 +2279,51 @@ mod tests {
         assert!(!in_heap(at, MIB), "the unsplit rest of the placeholder is not");
         assert_eq!(title_virtual_free(p, size, MEM_RELEASE | 1), 1);
         assert_eq!(title_virtual_free(p, 0, MEM_RELEASE), 1);
+    }
+
+    #[test]
+    fn statistics_have_the_console_layout() {
+        assert_eq!(size_of::<WorkingSet>(), 0x50);
+        assert_eq!(size_of::<BasicInformation>(), 0x40);
+        assert_eq!(std::mem::offset_of!(WorkingSet, gpu_optimal_limit), 0x28);
+    }
+
+    #[test]
+    fn transfers_shrink_the_title_budget() {
+        let mut before = WorkingSet::default();
+        assert_eq!(XMemGetWorkingSetStatistics(0x2000_0001, &mut before), 1);
+        assert_eq!(XMemTransferMemory(0, 128 * MIB - 1), 1);
+        assert_eq!(XMemTransferMemory(2, MIB), 0, "no tools memory");
+        let standard = pengvin_gpu::console::current().title_memory().1;
+        assert_eq!(XMemTransferMemory(0, standard), 0, "over budget");
+        let mut after = WorkingSet::default();
+        XMemGetWorkingSetStatistics(0x2000_0001, &mut after);
+        assert_eq!(before.title_limit - after.title_limit, 128 * MIB);
+    }
+
+    #[test]
+    fn the_pr95_split_never_marks_its_first_section_dense() {
+        // The 185 MiB stock pool as `graphics_heap_parts` divides it: 47 + 100 + 38 MiB.
+        let parts = [47 << 20, 100 << 20, 38 << 20];
+        assert_eq!(
+            physical_pool_sizes(PR95_TOTAL_PAGES, false, false, parts),
+            [(752, false), (1600, true), (608, false)],
+            "unsplit, the middle part is the dense one"
+        );
+        assert_eq!(
+            physical_pool_sizes(PR95_TOTAL_PAGES, true, false, parts),
+            [(PR95_SPLIT_PAGE, false), (608, false)],
+            "split, the 147 MiB prefix is one plain section, never a dense pool"
+        );
+        assert_eq!(
+            physical_pool_sizes(PR95_TOTAL_PAGES, true, true, parts),
+            [(752, false), (1600, false), (608, false)],
+            "cpu-only pages are never dense, split or not"
+        );
+        assert_eq!(
+            physical_pool_sizes(100, true, false, [100 * PAGE, 0, 0]),
+            [(100, false)],
+            "the split only applies to the 2960-page pool"
+        );
     }
 }

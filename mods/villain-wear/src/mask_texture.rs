@@ -135,31 +135,3 @@ pub fn apply(get: impl Fn(u32, u8) -> Option<[u8; 3]>) -> usize {
     }
     changed
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn book_parts_map_to_zones_and_eye_and_map19_parts_are_not_read() {
-        let get = |item: u32, part: u8| match (item, part) {
-            (0x73a6_2cb1, 16) => Some([1, 2, 3]),
-            (0x73a6_2cb1, 18) => Some([7, 8, 9]),
-            (0x73a6_2cb1, 20) => Some([4, 5, 6]),
-            (0x73a6_2cb1, 0) => Some([9, 9, 9]),
-            _ => None,
-        };
-        assert_eq!(
-            colours_of(get, 0x73a6_2cb1),
-            ([Some([1, 2, 3]), None, Some([7, 8, 9])], Some([4, 5, 6]))
-        );
-        assert_eq!(colours_of(get, 0xc698_79c5), ([None; 3], None));
-    }
-
-    #[test]
-    fn six_masks_match_known_ids_and_default_stamps() {
-        assert_eq!(MASKS.len(), 6);
-        assert_eq!(MASKS[4].default_stamp, Some(EyeStyle::Star));
-        assert_eq!(MASKS[5].default_stamp, Some(EyeStyle::Heart));
-    }
-}

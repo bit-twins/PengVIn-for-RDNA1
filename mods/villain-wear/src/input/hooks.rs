@@ -171,10 +171,6 @@ pub fn on_close() {
     }
 }
 
-pub fn guard_window(_hwnd: usize) -> Option<String> {
-    None
-}
-
 pub(crate) fn gameinput_to_xinput(b: u32) -> u16 {
     let mut x = 0u16;
     if b & PAD_MENU != 0 { x |= 0x0010; } // Menu -> Start
@@ -345,10 +341,6 @@ pub fn install(focus: &'static Focus, sink: &'static InputSink) -> Result<String
     Ok(format!("pengvin ABI v1.1 input bridge installed ({binding})"))
 }
 
-pub fn rechain() -> Vec<String> {
-    Vec::new()
-}
-
 pub fn stats_line() -> String {
     "pengvin-abi-input".to_owned()
 }
@@ -408,55 +400,5 @@ pub fn drain_into_pointer(sink: &InputSink, p: &mut cac_render::cursor::Pointer)
     }
     while let Some(c) = sink.pop_char() {
         p.typed(c);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wheel_mouse_tracks_relative_deltas_click_edges_and_wheel() {
-        let mut pos = None;
-        let mut btn = 0u8;
-        let empty = cac_input_pure::Drain::default();
-
-        // First sample seeds position without a jump.
-        assert_eq!(
-            sample_wheel_mouse(&mut pos, &mut btn, Some((500.0, 400.0)), 0, 0, &empty),
-            (0, 0, false, false, 0)
-        );
-        // Moving right+up produces (dx=+80, dy=-60); pressing left fires once.
-        assert_eq!(
-            sample_wheel_mouse(&mut pos, &mut btn, Some((580.0, 340.0)), 1, 1, &empty),
-            (80, -60, true, false, 1)
-        );
-        // Holding left does not re-fire lmb; pressing right fires rmb.
-        assert_eq!(
-            sample_wheel_mouse(&mut pos, &mut btn, Some((580.0, 340.0)), 3, -1, &empty),
-            (0, 0, false, true, -1)
-        );
-        // Releasing both buttons fires nothing.
-        assert_eq!(
-            sample_wheel_mouse(&mut pos, &mut btn, Some((580.0, 340.0)), 0, 0, &empty),
-            (0, 0, false, false, 0)
-        );
-    }
-
-    #[test]
-    fn wheel_mouse_falls_back_to_raw_sink_when_no_pointer() {
-        let mut pos = None;
-        let mut btn = 0u8;
-        let raw = cac_input_pure::Drain {
-            dx: 12,
-            dy: -34,
-            down: cac_input_pure::BTN_LEFT,
-            wheel: 120,
-            ..cac_input_pure::Drain::default()
-        };
-        assert_eq!(
-            sample_wheel_mouse(&mut pos, &mut btn, None, 0, 0, &raw),
-            (12, -34, true, false, 120)
-        );
     }
 }

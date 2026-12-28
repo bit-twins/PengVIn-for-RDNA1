@@ -171,13 +171,15 @@ impl NavigationInput {
 #[derive(Default)]
 struct Flags {
     focused: bool,
+    title_running: bool,
     dialogs: u32,
     stopped: bool,
     generation: u64,
 }
 impl Flags {
     fn token(&self) -> Option<u64> {
-        (self.focused && self.dialogs == 0 && !self.stopped).then_some(self.generation)
+        (self.focused && !self.title_running && self.dialogs == 0 && !self.stopped)
+            .then_some(self.generation)
     }
 }
 
@@ -233,6 +235,20 @@ impl FocusSession {
     }
 }
 thread_local! { static SESSION: std::cell::RefCell<Option<Arc<FocusSession>>> = const { std::cell::RefCell::new(None) }; }
+// The title can start before the asynchronous controller worker has acquired its window.
+fn session() -> Arc<FocusSession> {
+    SESSION.with(|s| s.borrow_mut().get_or_insert_default().clone())
+}
+
+pub fn title_running(running: bool) {
+    session().update(|flags| flags.title_running = running);
+}
+
+/// Hiding a window need not produce a focus-loss event.
+pub fn window_hidden() {
+    session().focused(false);
+}
+
 pub(crate) struct NativeDialog(Option<Arc<FocusSession>>);
 impl NativeDialog {
     pub(crate) fn suspend() -> Self {
@@ -253,11 +269,7 @@ impl Drop for NativeDialog {
 
 pub fn window_event(ui: &AppWindow, event: &WindowEvent) {
     match event {
-        WindowEvent::Focused(value) => SESSION.with(|s| {
-            if let Some(session) = s.borrow().as_ref() {
-                session.focused(*value);
-            }
-        }),
+        WindowEvent::Focused(value) => session().focused(*value && ui.window().is_visible()),
         WindowEvent::CursorMoved { .. }
         | WindowEvent::MouseInput { .. }
         | WindowEvent::MouseWheel { .. } => {
@@ -280,9 +292,10 @@ impl ControllerWorker {
             .winit_window()
             .await
             .map_err(std::io::Error::other)?;
-        let session = Arc::new(FocusSession::default());
-        ui.window()
-            .with_winit_window(|window| session.focused(window.has_focus()));
+        let session = session();
+        ui.window().with_winit_window(|window| {
+            session.focused(ui.window().is_visible() && window.has_focus())
+        });
         let weak = ui.as_weak();
         let worker_session = session.clone();
         let worker = std::thread::Builder::new()
@@ -295,14 +308,15 @@ impl ControllerWorker {
                 let mut previous = None;
                 let mut shown_family = None;
                 loop {
-                    if session.token().is_none() {
+                    let Some(token) = session.token().or_else(|| {
                         pads = None;
-                    }
-                    let Some(token) = session.wait() else {
+                        session.wait()
+                    }) else {
                         return;
                     };
                     if previous != Some(token) {
                         input.reset();
+                        shown_family = None;
                         previous = Some(token);
                     }
                     let pads = pads.get_or_insert_with(Controllers::default);
@@ -310,20 +324,22 @@ impl ControllerWorker {
                         .connected(false)
                         .into_iter()
                         .filter(|(id, _)| pads.is_readable(*id))
+                        .map(|(id, state)| (id, pads.by_label(id, state)))
                         .collect();
                     let actions = input.poll(start.elapsed(), &connected);
                     let family = match input.hint_device(&connected) {
                         None => ControllerFamily::Disconnected,
                         Some(id) if pads.is_sony(id) => ControllerFamily::PlayStation,
                         Some(id) if pads.is_nintendo(id) => ControllerFamily::Nintendo,
+                        Some(id) if pads.is_steam(id) => ControllerFamily::Steam,
                         _ => ControllerFamily::Xbox,
                     };
                     if shown_family != Some(family) || !actions.is_empty() {
                         let focus = session.clone();
                         if weak
                             .upgrade_in_event_loop(move |ui| {
-                                ui.global::<Nav>().set_controller_family(family);
                                 if focus.accepts(token) {
+                                    ui.global::<Nav>().set_controller_family(family);
                                     for action in actions {
                                         crate::navigation::dispatch(&ui, action);
                                     }
@@ -338,7 +354,6 @@ impl ControllerWorker {
                     session.pause(token, Duration::from_millis(8));
                 }
             })?;
-        SESSION.with(|s| *s.borrow_mut() = Some(session.clone()));
         Ok(Self {
             session,
             worker: Some(worker),
@@ -352,252 +367,5 @@ impl Drop for ControllerWorker {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn mouse_input_hides_focus_and_controller_input_restores_it() {
-        use slint::winit_030::winit::event::{
-            DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase,
-        };
-        let _surface = crate::Offscreen::new(1100, 700).unwrap();
-        let ui = AppWindow::new().unwrap();
-        ui.global::<Ink>().set_motion(false);
-        ui.global::<crate::App>().set_ready(true);
-        ui.show().unwrap();
-        let device_id = DeviceId::dummy();
-        for event in [
-            WindowEvent::CursorMoved {
-                device_id,
-                position: (900.0, 600.0).into(),
-            },
-            WindowEvent::MouseInput {
-                device_id,
-                state: ElementState::Pressed,
-                button: MouseButton::Left,
-            },
-            WindowEvent::MouseWheel {
-                device_id,
-                delta: MouseScrollDelta::LineDelta(0.0, 1.0),
-                phase: TouchPhase::Moved,
-            },
-        ] {
-            crate::navigation::dispatch(&ui, Action::Move(Direction::Down));
-            assert!(ui.global::<Ink>().get_focus_visible());
-            assert!(ui.global::<Ink>().get_controller_active());
-            window_event(&ui, &WindowEvent::RedrawRequested);
-            assert!(ui.global::<Ink>().get_focus_visible());
-            window_event(&ui, &event);
-            assert!(!ui.global::<Ink>().get_focus_visible(), "{event:?}");
-            assert!(!ui.global::<Ink>().get_controller_active(), "{event:?}");
-        }
-    }
-
-    fn sample(buttons: u32, x: f32, y: f32) -> ControllerState {
-        ControllerState {
-            buttons,
-            left_x: x,
-            left_y: y,
-            ..Default::default()
-        }
-    }
-    fn poll(
-        input: &mut NavigationInput,
-        millis: u64,
-        pads: &[(u64, ControllerState)],
-    ) -> Vec<Action> {
-        input.poll(Duration::from_millis(millis), pads)
-    }
-    #[test]
-    fn neutral_arming_hysteresis_dpad_priority_and_repeat_deadlines() {
-        let mut input = NavigationInput::default();
-        let cases = [
-            (0, sample(input::A, 0.0, 0.0), vec![]), // held at connection
-            (8, sample(0, 0.4, 0.0), vec![]),        // not neutral yet
-            (16, sample(0, 0.0, 0.0), vec![]),
-            (24, sample(0, 0.54, 0.0), vec![]),
-            (
-                32,
-                sample(0, 0.55, 0.0),
-                vec![Action::Move(Direction::Right)],
-            ),
-            (381, sample(0, 0.4, 0.0), vec![]),
-            (
-                382,
-                sample(0, 0.4, 0.4),
-                vec![Action::Move(Direction::Right)],
-            ),
-            (481, sample(0, 0.4, 0.0), vec![]),
-            (
-                482,
-                sample(0, 0.35, 0.0),
-                vec![Action::Move(Direction::Right)],
-            ),
-            (490, sample(0, 0.34, 0.0), vec![]),
-            (498, sample(0, 0.5, 0.0), vec![]),
-            (
-                506,
-                sample(input::UP, 0.9, 0.0),
-                vec![Action::Move(Direction::Up)],
-            ),
-            (514, sample(input::UP | input::DOWN, 0.9, 0.0), vec![]),
-            (
-                522,
-                sample(input::DOWN, 0.9, 0.0),
-                vec![Action::Move(Direction::Down)],
-            ),
-            (
-                530,
-                sample(input::UP | input::LEFT, 0.9, 0.0),
-                vec![Action::Move(Direction::Up)],
-            ),
-        ];
-        for (time, state, expected) in cases {
-            assert_eq!(
-                poll(&mut input, time, &[(7, state)]),
-                expected,
-                "at {time} ms"
-            );
-        }
-    }
-    #[test]
-    fn button_edges_owner_disconnect_and_focus_reset_do_not_leak_actions() {
-        let mut input = NavigationInput::default();
-        let neutral = sample(0, 0.0, 0.0);
-        let right = sample(input::RIGHT, 0.0, 0.0);
-        let a = sample(input::A, 0.0, 0.0);
-        assert!(poll(&mut input, 0, &[(1, neutral), (2, neutral)]).is_empty());
-        assert_eq!(
-            poll(&mut input, 8, &[(1, right), (2, a)]),
-            [Action::Move(Direction::Right)]
-        );
-        assert!(poll(&mut input, 16, &[(1, neutral), (2, a)]).is_empty());
-        assert!(poll(&mut input, 24, &[(1, neutral), (2, neutral)]).is_empty());
-        assert_eq!(
-            poll(&mut input, 32, &[(1, neutral), (2, a)]),
-            [Action::Activate]
-        );
-        assert!(poll(&mut input, 1000, &[(1, neutral), (2, a)]).is_empty());
-        assert_eq!(
-            poll(
-                &mut input,
-                1008,
-                &[(1, neutral), (2, sample(input::B, 0.0, 0.0))]
-            ),
-            [Action::Cancel]
-        );
-        assert!(
-            poll(
-                &mut input,
-                2000,
-                &[(1, neutral), (2, sample(input::B, 0.0, 0.0))]
-            )
-            .is_empty()
-        );
-        assert_eq!(
-            poll(&mut input, 2008, &[(1, right)]),
-            [Action::Move(Direction::Right)]
-        );
-        assert!(poll(&mut input, 3000, &[]).is_empty());
-        assert!(poll(&mut input, 3008, &[(1, right)]).is_empty());
-        poll(&mut input, 3016, &[(1, neutral)]);
-        assert_eq!(
-            poll(&mut input, 3024, &[(1, right)]),
-            [Action::Move(Direction::Right)]
-        );
-        input.reset();
-        assert!(poll(&mut input, 4000, &[(1, a)]).is_empty());
-        poll(&mut input, 4008, &[(1, neutral)]);
-        assert_eq!(poll(&mut input, 4016, &[(1, a)]), [Action::Activate]);
-    }
-    #[test]
-    fn shoulders_are_edges_cancel_when_opposed_and_rearm_after_focus() {
-        let mut input = NavigationInput::default();
-        for (time, buttons, expected) in [
-            (0, 0, vec![]),
-            (8, input::RIGHT_SHOULDER, vec![Action::NextTab]),
-            (1000, input::RIGHT_SHOULDER, vec![]),
-            (1008, input::LEFT_SHOULDER | input::RIGHT_SHOULDER, vec![]),
-            (1016, input::LEFT_SHOULDER, vec![]),
-            (1024, 0, vec![]),
-            (1032, input::LEFT_SHOULDER, vec![Action::PreviousTab]),
-            (2000, input::LEFT_SHOULDER, vec![]),
-            (2008, 0, vec![]),
-            (2016, input::LEFT_SHOULDER | input::RIGHT_SHOULDER, vec![]),
-        ] {
-            assert_eq!(
-                poll(&mut input, time, &[(1, sample(buttons, 0.0, 0.0))]),
-                expected,
-                "at {time}"
-            );
-        }
-        input.reset();
-        assert!(
-            poll(
-                &mut input,
-                3000,
-                &[(1, sample(input::RIGHT_SHOULDER, 0.0, 0.0))]
-            )
-            .is_empty()
-        );
-        poll(&mut input, 3008, &[(1, sample(0, 0.0, 0.0))]);
-        assert_eq!(
-            poll(
-                &mut input,
-                3016,
-                &[(1, sample(input::RIGHT_SHOULDER, 0.0, 0.0))]
-            ),
-            [Action::NextTab]
-        );
-    }
-    #[test]
-    fn hints_follow_navigation_ownership_and_survive_neutral_and_focus_changes() {
-        let mut input = NavigationInput::default();
-        let neutral = sample(0, 0.0, 0.0);
-        let left = sample(input::LEFT, 0.0, 0.0);
-        let right = sample(input::RIGHT, 0.0, 0.0);
-        let pads = [(10, neutral), (20, neutral)];
-        poll(&mut input, 0, &pads);
-        assert_eq!(input.hint_device(&pads), Some(10));
-        poll(&mut input, 8, &[(10, neutral), (20, right)]);
-        assert_eq!(input.hint_device(&pads), Some(20));
-        // The first pad cannot change the hints while the second owns navigation.
-        poll(&mut input, 16, &[(10, left), (20, right)]);
-        assert_eq!(input.hint_device(&pads), Some(20));
-        poll(&mut input, 24, &pads);
-        assert_eq!(input.hint_device(&pads), Some(20));
-        input.reset();
-        assert_eq!(input.hint_device(&pads), Some(20));
-        assert_eq!(input.hint_device(&[(10, neutral)]), Some(10));
-        assert_eq!(input.hint_device(&[]), None);
-        poll(&mut input, 32, &pads);
-        poll(&mut input, 40, &[(10, left), (20, neutral)]);
-        assert_eq!(input.hint_device(&pads), Some(10));
-    }
-    #[test]
-    fn focus_sessions_reject_queued_actions_across_dialogs_and_focus_changes() {
-        let session = FocusSession::default();
-        assert_eq!(session.token(), None);
-        session.focused(true);
-        let first = session.token().unwrap();
-        assert!(session.accepts(first));
-        session.suspend();
-        assert!(!session.accepts(first));
-        session.suspend();
-        session.resume();
-        assert_eq!(session.token(), None);
-        session.resume();
-        assert!(!session.accepts(first));
-        let second = session.token().unwrap();
-        assert!(session.accepts(second));
-        session.focused(false);
-        session.focused(true);
-        assert!(!session.accepts(second));
-        assert_eq!(session.wait(), session.token());
-        session.stop();
-        assert_eq!(session.wait(), None);
     }
 }

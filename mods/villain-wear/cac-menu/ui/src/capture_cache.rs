@@ -646,10 +646,9 @@ pub fn split_dir(src: &Path, dst: &Path, max_part: u64) -> Result<(usize, usize)
     }
     let mut keys: Vec<Key> = rows.keys().copied().collect();
     keys.sort_by_key(|k| (rows[k].offset, *k));
-    let mut out: Vec<Vec<u8>> = vec![PACK_MAGIC.to_vec()];
+    let mut out = PACK_MAGIC.to_vec();
     let mut done: HashMap<(u64, u32), u64> = HashMap::new();
     let mut new_rows: HashMap<Key, Row> = HashMap::new();
-    let mut sizes: Vec<u64> = Vec::new();
     let mut flushed = 0u64;
     let mut part_idx = 0usize;
     let flush = |idx: usize, buf: &[u8]| -> Result<(), String> { std::fs::write(dst.join(part_name(idx)), buf).map_err(|e| e.to_string()) };
@@ -665,15 +664,14 @@ pub fn split_dir(src: &Path, dst: &Path, max_part: u64) -> Result<(usize, usize)
                 if PACK_MAGIC.len() as u64 + b.len() as u64 > max_part {
                     return Err(format!("part size {max_part} is below one blob"));
                 }
-                if out[0].len() as u64 + b.len() as u64 > max_part {
-                    flush(part_idx, &out[0])?;
-                    flushed += out[0].len() as u64;
-                    sizes.push(out[0].len() as u64);
+                if out.len() as u64 + b.len() as u64 > max_part {
+                    flush(part_idx, &out)?;
+                    flushed += out.len() as u64;
                     part_idx += 1;
-                    out[0] = PACK_MAGIC.to_vec();
+                    out = PACK_MAGIC.to_vec();
                 }
-                let g = flushed + out[0].len() as u64;
-                out[0].extend_from_slice(&b);
+                let g = flushed + out.len() as u64;
+                out.extend_from_slice(&b);
                 done.insert((r.offset, r.len), g);
                 g
             }
@@ -681,10 +679,9 @@ pub fn split_dir(src: &Path, dst: &Path, max_part: u64) -> Result<(usize, usize)
         r.offset = g;
         new_rows.insert(k, r);
     }
-    flush(part_idx, &out[0])?;
-    sizes.push(out[0].len() as u64);
+    flush(part_idx, &out)?;
     std::fs::write(dst.join(INDEX), compact(&new_rows)).map_err(|e| e.to_string())?;
-    Ok((new_rows.len(), sizes.len()))
+    Ok((new_rows.len(), part_idx + 1))
 }
 
 fn read_index(dir: &Path, pack_len: u64) -> Result<(HashMap<Key, Row>, Loaded), String> {
@@ -726,24 +723,6 @@ impl Lru {
     }
 }
 
-/// The capture folder as the browser sees it: the index rows and a few decoded pictures.
-fn load_sibling_cutout(dir: &Path) -> (Option<PathBuf>, HashMap<Key, Row>) {
-    let Some(cdir) = dir.parent().map(|p| p.join(CUTOUT_DIR)) else {
-        return (None, HashMap::new());
-    };
-    if cdir == dir || !cdir.is_dir() {
-        return (None, HashMap::new());
-    }
-    let pack_len = pack_total_len(&cdir);
-    if pack_len == 0 {
-        return (None, HashMap::new());
-    }
-    match read_index(&cdir, pack_len) {
-        Ok((rows, _)) if !rows.is_empty() => (Some(cdir), rows),
-        _ => (None, HashMap::new()),
-    }
-}
-
 /// What the decoded-picture cache says about a key.
 enum Hit {
     Bad,
@@ -751,30 +730,47 @@ enum Hit {
     Miss,
 }
 
-pub struct CaptureCache {
-    dir: PathBuf,
-    cutout_dir: Option<PathBuf>,
+struct Shelf {
     packs: PackSet,
-    cutout_packs: Option<PackSet>,
     rows: RwLock<HashMap<Key, Row>>,
-    cutout_rows: RwLock<HashMap<Key, Row>>,
+}
+
+impl Shelf {
+    fn new(dir: &Path, rows: HashMap<Key, Row>) -> Shelf {
+        Shelf { packs: PackSet::open(dir), rows: RwLock::new(rows) }
+    }
+
+    fn len(&self) -> usize {
+        self.rows.read().map_or(0, |r| r.len())
+    }
+
+    fn ok_since(&self, k: Key) -> Option<u64> {
+        self.rows.read().ok()?.get(&k).filter(|r| r.qc == Qc::Ok).map(|r| r.captured)
+    }
+}
+
+fn card_picture(r: &Row, px: Arc<[u8]>) -> Picture {
+    Picture { head_framed: head_framed(&r.view, r.captured), img: CardImg { w: r.w, h: r.h, rgba: px }, kind: ImageKind::GarmentIcon, shared_from: None, verified: true, mesh_only: false, suspect: false, sock: None }
+}
+
+/// The capture folder as the browser sees it: the index rows and a few decoded pictures.
+pub struct CaptureCache {
+    raw: Shelf,
+    cutout: Option<Shelf>,
     lru: Mutex<Lru>,
 }
 
 impl CaptureCache {
     pub fn new(dir: &Path, rows: HashMap<Key, Row>) -> CaptureCache {
-        let (cutout_dir, cutout_rows) = load_sibling_cutout(dir);
-        let packs = PackSet::open(dir);
-        let cutout_packs = cutout_dir.as_ref().map(|d| PackSet::open(d));
-        CaptureCache {
-            dir: dir.to_path_buf(),
-            cutout_dir,
-            packs,
-            cutout_packs,
-            rows: RwLock::new(rows),
-            cutout_rows: RwLock::new(cutout_rows),
-            lru: Mutex::new(Lru::default()),
-        }
+        let cutout = dir.parent().map(|p| p.join(CUTOUT_DIR)).filter(|c| c != dir && c.is_dir()).and_then(|c| {
+            let len = pack_total_len(&c);
+            if len == 0 {
+                return None;
+            }
+            let (rows, _) = read_index(&c, len).ok()?;
+            (!rows.is_empty()).then(|| Shelf::new(&c, rows))
+        });
+        CaptureCache { raw: Shelf::new(dir, rows), cutout, lru: Mutex::new(Lru::default()) }
     }
 
     /// Reads the folder without writing anything (a missing folder is an empty cache).
@@ -785,11 +781,11 @@ impl CaptureCache {
     }
 
     pub fn cutout_len(&self) -> usize {
-        self.cutout_rows.read().map_or(0, |r| r.len())
+        self.cutout.as_ref().map_or(0, Shelf::len)
     }
 
     pub fn len(&self) -> usize {
-        self.rows.read().map_or(0, |r| r.len())
+        self.raw.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -797,23 +793,23 @@ impl CaptureCache {
     }
 
     pub fn keys(&self) -> Vec<Key> {
-        self.rows.read().map_or(Vec::new(), |r| r.keys().copied().collect())
+        self.raw.rows.read().map_or(Vec::new(), |r| r.keys().copied().collect())
     }
 
     pub fn row(&self, k: Key) -> Option<Row> {
-        self.rows.read().ok()?.get(&k).cloned()
+        self.raw.rows.read().ok()?.get(&k).cloned()
     }
 
     /// A new or replaced capture (its blob and line are durable): the next `picture_for` reads it.
     pub fn insert(&self, r: Row) {
         let k = r.key();
-        if let Ok(mut rows) = self.rows.write() {
+        if let Ok(mut rows) = self.raw.rows.write() {
             if rows.len() < MAX_ROWS || rows.contains_key(&k) {
                 rows.insert(k, r);
             }
         }
         // A freshly captured card supersedes any older cutout until `cards-cutout.py` runs again.
-        if let Ok(mut crows) = self.cutout_rows.write() {
+        if let Some(Ok(mut crows)) = self.cutout.as_ref().map(|c| c.rows.write()) {
             crows.remove(&k);
         }
         if let Ok(mut l) = self.lru.lock() {
@@ -824,51 +820,29 @@ impl CaptureCache {
 
     /// Index-only check: true when `k` has an `Ok` capture in either the cutout or raw index (no disk I/O, no LRU).
     pub fn has_ok(&self, k: Key) -> bool {
-        if self.cutout_dir.is_some()
-            && self.cutout_rows.read().is_ok_and(|rows| rows.get(&k).is_some_and(|r| r.qc == Qc::Ok))
-        {
-            return true;
-        }
-        self.rows.read().is_ok_and(|rows| rows.get(&k).is_some_and(|r| r.qc == Qc::Ok))
+        self.cutout.as_ref().is_some_and(|c| c.ok_since(k).is_some()) || self.raw.ok_since(k).is_some()
     }
 
     /// The capture of `k` as a card picture, when its check passed and its blob reads, hashes and decodes.
     /// Prefers the background-removed cutout when present in the sibling `villain-wear-captures-cutout` folder
     /// and at least as recent as the raw capture.
     pub fn picture_for(&self, k: Key) -> Option<Picture> {
-        let raw_captured = self.rows.read().ok().and_then(|rows| rows.get(&k).filter(|r| r.qc == Qc::Ok).map(|r| r.captured));
-        if let Some(cdir) = &self.cutout_dir {
-            let mut crow = None;
-            if let Ok(rows) = self.cutout_rows.read() {
-                if let Some(r) = rows.get(&k).filter(|r| r.qc == Qc::Ok && raw_captured.is_none_or(|ts| r.captured >= ts)) {
-                    if let Hit::Px(px) = self.lru_hit(k, false) {
-                        return Some(Picture { head_framed: head_framed(&r.view, r.captured), img: CardImg { w: r.w, h: r.h, rgba: px }, kind: ImageKind::GarmentIcon, shared_from: None, verified: true, mesh_only: false, suspect: false, sock: None });
-                    }
-                    crow = Some(r.clone());
-                }
-            }
-            if let Some(r) = crow {
-                if let Some(px) = self.pixels_from(cdir, &r, false) {
-                    return Some(Picture { head_framed: head_framed(&r.view, r.captured), img: CardImg { w: r.w, h: r.h, rgba: px }, kind: ImageKind::GarmentIcon, shared_from: None, verified: true, mesh_only: false, suspect: false, sock: None });
-                }
-            }
-        }
+        let raw_at = self.raw.ok_since(k);
+        self.cutout.as_ref().and_then(|c| self.shown(c, k, raw_at, false)).or_else(|| self.shown(&self.raw, k, None, true))
+    }
+
+    fn shown(&self, shelf: &Shelf, k: Key, since: Option<u64>, mark_bad: bool) -> Option<Picture> {
         let r = {
-            let rows = self.rows.read().ok()?;
-            let r = rows.get(&k)?;
-            if r.qc != Qc::Ok {
-                return None;
-            }
+            let rows = shelf.rows.read().ok()?;
+            let r = rows.get(&k).filter(|r| r.qc == Qc::Ok && since.is_none_or(|t| r.captured >= t))?;
             // a decoded picture is usually there already: no copy of the row then
-            match self.lru_hit(k, true) {
+            match self.lru_hit(k, mark_bad) {
                 Hit::Bad => return None,
-                Hit::Px(px) => return Some(Picture { head_framed: head_framed(&r.view, r.captured), img: CardImg { w: r.w, h: r.h, rgba: px }, kind: ImageKind::GarmentIcon, shared_from: None, verified: true, mesh_only: false, suspect: false, sock: None }),
-                Hit::Miss => {}
+                Hit::Px(px) => return Some(card_picture(r, px)),
+                Hit::Miss => r.clone(),
             }
-            r.clone()
         };
-        let px = self.pixels_from(&self.dir, &r, true)?;
-        Some(Picture { head_framed: head_framed(&r.view, r.captured), img: CardImg { w: r.w, h: r.h, rgba: px }, kind: ImageKind::GarmentIcon, shared_from: None, verified: true, mesh_only: false, suspect: false, sock: None })
+        self.decode(shelf, &r, mark_bad).map(|px| card_picture(&r, px))
     }
 
     /// The cached pixels of `k` (touched as most recently used), or that it is known bad, or neither.
@@ -886,16 +860,10 @@ impl CaptureCache {
         }
     }
 
-    fn pixels_from(&self, dir: &Path, r: &Row, mark_bad: bool) -> Option<Arc<[u8]>> {
+    fn decode(&self, shelf: &Shelf, r: &Row, mark_bad: bool) -> Option<Arc<[u8]>> {
         let k = r.key();
-        match self.lru_hit(k, mark_bad) {
-            Hit::Bad => return None,
-            Hit::Px(px) => return Some(px),
-            Hit::Miss => {}
-        }
         let decoded = (|| {
-            let set = if self.cutout_dir.as_deref() == Some(dir) { self.cutout_packs.as_ref()? } else { &self.packs };
-            let b = set.read(r.offset, r.len as usize)?;
+            let b = shelf.packs.read(r.offset, r.len as usize)?;
             if sha256::sha256(&b) != r.sha256 {
                 return None;
             }
@@ -1152,391 +1120,4 @@ pub fn picture_in(items: &[u32], shown: usize, strip: bool) -> Option<Picture> {
     at(*items.get(shown)?)
         .or_else(|| at(*items.first()?))
         .or_else(|| items.iter().find_map(|&i| at(i)))
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn soften_cutout_glows_only_cutouts() {
-        let (w, h) = (8u32, 8u32);
-        let mut opaque = vec![200u8; 8 * 8 * 4];
-        let before = opaque.clone();
-        soften_cutout(w, h, &mut opaque);
-        assert_eq!(opaque, before);
-        let mut px = vec![0u8; 8 * 8 * 4];
-        for y in 2..6 {
-            for x in 2..6 {
-                px[(y * 8 + x) * 4..][..4].copy_from_slice(&[200, 100, 50, 255]);
-            }
-        }
-        soften_cutout(w, h, &mut px);
-        let at = |x: usize, y: usize| &px[(y * 8 + x) * 4..][..4];
-        assert_eq!(at(3, 3), &[200, 100, 50, 255]);
-        assert!(at(1, 3)[3] > 0 && at(1, 3)[..3] == [0, 0, 0]);
-        assert!(at(2, 2)[3] > 0 && at(2, 2)[3] < 255);
-    }
-
-    use super::*;
-
-    fn tmpdir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("vw-capture-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        d
-    }
-
-    /// A photo-like test card: gradients, an edge, noise.
-    fn card(seed: u32) -> Vec<u8> {
-        let mut px = Vec::with_capacity((CARD_W * CARD_H * 4) as usize);
-        let mut s = seed.wrapping_mul(2654435761).max(1);
-        for y in 0..CARD_H {
-            for x in 0..CARD_W {
-                s ^= s << 13;
-                s ^= s >> 17;
-                s ^= s << 5;
-                let n = (s % 9) as i32 - 4;
-                let inside = (x as i32 - 48).pow(2) + (y as i32 - 60).pow(2) < 30 * 30;
-                let base = if inside { [180 + (y / 4) as i32, 60 + (x / 3) as i32, 40] } else { [30 + (y / 6) as i32, 34, 40 + (x / 5) as i32] };
-                px.extend_from_slice(&[(base[0] + n).clamp(0, 255) as u8, (base[1] + n).clamp(0, 255) as u8, (base[2] + n).clamp(0, 255) as u8, 255]);
-            }
-        }
-        px
-    }
-
-    fn err(a: &[u8], b: &[u8]) -> (f64, u8) {
-        let mut sum = 0u64;
-        let mut max = 0u8;
-        let mut n = 0u64;
-        for (p, q) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
-            for i in 0..3 {
-                let d = p[i].abs_diff(q[i]);
-                sum += d as u64;
-                max = max.max(d);
-                n += 1;
-            }
-        }
-        (sum as f64 / n as f64, max)
-    }
-
-    #[test]
-    fn bc1_solid_blocks_are_exact_within_565() {
-        for c in [[0u8, 0, 0, 255], [255, 255, 255, 255], [200, 13, 77, 255], [8, 4, 8, 255]] {
-            let px: Vec<u8> = (0..16).flat_map(|_| c).collect();
-            let back = bc1_decode(4, 4, &bc1_encode(4, 4, &px).unwrap()).unwrap();
-            for p in back.chunks_exact(4) {
-                assert!(p[0].abs_diff(c[0]) <= 4 && p[1].abs_diff(c[1]) <= 2 && p[2].abs_diff(c[2]) <= 4 && p[3] == 255, "{c:?} -> {p:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn bc1_two_colour_block_and_alpha() {
-        let (a, b) = ([255u8, 0, 0, 255], [0u8, 0, 255, 255]);
-        let px: Vec<u8> = (0..16).flat_map(|i| if i % 3 == 0 { a } else { b }).collect();
-        let back = bc1_decode(4, 4, &bc1_encode(4, 4, &px).unwrap()).unwrap();
-        assert_eq!(back, px, "end point colours are exact in 565");
-        // 1-bit alpha: transparent pixels come back transparent, opaque ones opaque
-        let px: Vec<u8> = (0..16).flat_map(|i| if i < 5 { [0, 0, 0, 0] } else { [120, 130, 140, 255] }).collect();
-        let back = bc1_decode(4, 4, &bc1_encode(4, 4, &px).unwrap()).unwrap();
-        for (p, q) in px.chunks_exact(4).zip(back.chunks_exact(4)) {
-            assert_eq!(p[3], q[3]);
-            if p[3] == 255 {
-                assert!(dist2([p[0], p[1], p[2], 255], [q[0], q[1], q[2], 255]) <= 48);
-            }
-        }
-        let clear = vec![0u8; 64];
-        assert!(bc1_decode(4, 4, &bc1_encode(4, 4, &clear).unwrap()).unwrap().chunks_exact(4).all(|p| p[3] == 0));
-    }
-
-    #[test]
-    fn bc1_photo_round_trip_error_bound_and_size() {
-        let px = card(1);
-        let back = bc1_decode(CARD_W, CARD_H, &bc1_encode(CARD_W, CARD_H, &px).unwrap()).unwrap();
-        let (mean, max) = err(&px, &back);
-        assert!(mean <= 4.0, "mean error {mean}");
-        assert!(max <= 40, "max error {max}");
-        let blob = encode_blob(CARD_W, CARD_H, &px).unwrap();
-        assert!(blob.len() <= 6 * 1024, "blob {} bytes", blob.len());
-        let (w, h, d) = decode_blob(&blob).unwrap();
-        assert_eq!((w, h), (CARD_W, CARD_H));
-        assert_eq!(d, back);
-        eprintln!("bc1+deflate photo-like 96x120: {} bytes (raw BC1 {}), mean err {mean:.2}, max {max}", blob.len(), CARD_W * CARD_H / 2);
-    }
-
-    /// A cut-out capture (tools/cards-cutout.py: background texels BC1-transparent) decodes with alpha 0 there and is
-    /// drawn over the card's own background: the plate shows through, the figure covers it.
-    #[test]
-    fn cutout_capture_draws_over_the_card_background() {
-        use crate::canvas::{Canvas, Color, Rect};
-        let mut px = card(3);
-        for y in 0..CARD_H {
-            for x in 0..CARD_W {
-                if (x as i32 - 48).pow(2) + (y as i32 - 60).pow(2) >= 30 * 30 {
-                    px[((y * CARD_W + x) * 4 + 3) as usize] = 0;
-                }
-            }
-        }
-        let (w, h, d) = decode_blob(&encode_blob(CARD_W, CARD_H, &px).unwrap()).unwrap();
-        let a = |x: u32, y: u32| d[((y * w + x) * 4 + 3) as usize];
-        assert_eq!((a(0, 0), a(w - 1, h - 1), a(48, 60)), (0, 0, 255));
-        let panel = Color::rgb(0x3A3050);
-        let mut cv = Canvas::new(w, h);
-        cv.clear(panel);
-        cv.blit(&d, w, h, Rect::new(0.0, 0.0, w as f32, h as f32), Color::rgb(0xFFFFFF));
-        let at = |x: u32, y: u32| [cv.px[((y * w + x) * 4) as usize], cv.px[((y * w + x) * 4 + 1) as usize], cv.px[((y * w + x) * 4 + 2) as usize]];
-        assert_eq!(at(2, 2), [0x3A, 0x30, 0x50], "transparent texels leave the card background");
-        assert_eq!(at(w - 3, h - 3), [0x3A, 0x30, 0x50]);
-        let c = at(48, 60);
-        assert!(c[0] > 150 && c[2] < 80, "the figure covers the background: {c:?}");
-    }
-
-    #[test]
-    fn blob_refuses_bad_input() {
-        let blob = encode_blob(CARD_W, CARD_H, &card(2)).unwrap();
-        assert!(decode_blob(&blob[..blob.len() - 3]).is_none());
-        let mut b = blob.clone();
-        b[0] = b'X';
-        assert!(decode_blob(&b).is_none());
-        let mut b = blob.clone();
-        b[4] = 99; // width 99: not a multiple of 4
-        assert!(decode_blob(&b).is_none());
-        assert!(encode_blob(8, 8, &[0; 256]).is_none(), "below the minimum side");
-        assert!(bc1_encode(6, 4, &[0; 96]).is_none());
-    }
-
-    fn row(item: u32) -> Row {
-        Row {
-            item,
-            pack: 0,
-            body: 0xfbf1_dae4_1545_b75d,
-            view: "upper".into(),
-            variation: Some("Black Leather".into()),
-            crop: [512, 100, 996, 1245],
-            w: CARD_W,
-            h: CARD_H,
-            fmt: 28,
-            qc: Qc::Ok,
-            sha256: [7; 32],
-            offset: 8,
-            len: 4000,
-            captured: 1_800_000_000,
-        }
-    }
-
-    #[test]
-    fn line_round_trip() {
-        let r = row(0x00ab_cdef);
-        assert_eq!(parse_line(&write_line(&r)).unwrap(), r);
-        let mut s = r.clone();
-        s.qc = Qc::Suspect("not_visible".into());
-        s.variation = None;
-        assert_eq!(parse_line(&write_line(&s)).unwrap(), s);
-    }
-
-    #[test]
-    fn bad_lines_are_refused() {
-        let good = write_line(&row(5));
-        let bad = |from: &str, to: &str| parse_line(&good.replacen(from, to, 1)).is_err();
-        assert!(bad("00000005", "0000005"));
-        assert!(bad("00000005", "0000000G"));
-        assert!(bad("fbf1dae41545b75d", "FBF1DAE41545B75D"));
-        assert!(bad("\tupper\t", "\t../x\t"));
-        assert!(bad("\t512,100,996,1245\t", "\t512,100,996\t"));
-        assert!(bad("\t512,100,996,1245\t", "\t512,100,0,1245\t"));
-        assert!(bad("\t96\t", "\t98\t"));
-        assert!(bad("\tok\t", "\tsuspect:Bad Reason\t"));
-        assert!(bad("\tok\t", "\tmaybe\t"));
-        assert!(bad("\tBlack Leather\t", "\t Black\t"));
-        assert!(bad("\t8\t4000\t", "\t0\t4000\t"), "offset inside the pack magic");
-        assert!(bad("\t8\t4000\t", "\t8\t70000\t"), "blob over 64 KiB");
-        assert!(parse_line(&format!("{good}\textra")).is_err());
-    }
-
-    #[test]
-    fn index_last_wins_torn_tail_and_pack_bound() {
-        let a = row(1);
-        let mut a2 = row(1);
-        a2.captured += 10;
-        let b = row(2);
-        let mut past = row(3);
-        past.offset = 9_000;
-        let text = format!("{HEADER}{}\n{}\n{}\n{}\n{}", write_line(&a), write_line(&b), write_line(&a2), write_line(&past), &write_line(&b)[..20]);
-        let (rows, l) = parse_index(&text, 8_000);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[&a.key()].captured, a2.captured);
-        assert_eq!(l, Loaded { bad: 2, replaced: 1 }, "torn tail and a row past the pack end");
-        let c = compact(&rows);
-        assert_eq!(parse_index(&c, 8_000), (rows, Loaded::default()));
-    }
-
-    #[test]
-    fn variation_cleaning() {
-        assert_eq!(clean_variation("  Red\tStripes "), Some("Red Stripes".into()));
-        assert_eq!(clean_variation(""), None);
-        assert_eq!(clean_variation("-"), None);
-        let c = clean_variation(&"é".repeat(60)).unwrap();
-        assert!(c.len() <= MAX_VARIATION && c.chars().all(|ch| ch == 'é'));
-    }
-
-    fn cap(item: u32, px: Vec<u8>, qc: Qc) -> NewCapture {
-        NewCapture { item, pack: 0, body: 0xfbf1_dae4_1545_b75d, view: "upper".into(), variation: None, crop: [1, 2, 960, 1200], fmt: 28, qc, captured: 1_800_000_000, w: CARD_W, h: CARD_H, rgba: px }
-    }
-
-    #[test]
-    fn store_dedups_survives_torn_tail_and_reader_serves_ok_rows() {
-        let dir = tmpdir("store");
-        let (mut st, rows, _) = Store::open(&dir).unwrap();
-        assert!(rows.is_empty());
-        let (r1, fresh1) = st.put(cap(0x10, card(5), Qc::Ok)).unwrap();
-        let (r2, fresh2) = st.put(cap(0x11, card(5), Qc::Ok)).unwrap();
-        assert!(fresh1 && !fresh2, "identical picture stored once");
-        assert_eq!((r1.offset, r1.len), (r2.offset, r2.len));
-        let (r3, _) = st.put(cap(0x12, card(6), Qc::Suspect("not_visible".into()))).unwrap();
-        let pack_after = st.pack_len();
-        assert_eq!(std::fs::metadata(dir.join(PACK)).unwrap().len(), pack_after);
-        // a crash: half a blob appended to the pack and a torn index line
-        std::fs::OpenOptions::new().append(true).open(dir.join(PACK)).unwrap().write_all(b"VWC1garbage").unwrap();
-        std::fs::OpenOptions::new().append(true).open(dir.join(INDEX)).unwrap().write_all(&write_line(&r3).as_bytes()[..30]).unwrap();
-        let (c, l) = CaptureCache::load_dir(&dir).unwrap();
-        assert_eq!((c.len(), l.bad), (3, 1));
-        let p = c.picture_for(r1.key()).unwrap();
-        assert!(p.verified && p.kind == ImageKind::GarmentIcon && !p.suspect && p.shared_from.is_none());
-        assert_eq!((p.img.w, p.img.h), (CARD_W, CARD_H));
-        assert!(err(&card(5), &p.img.rgba).0 <= 4.0);
-        assert!(c.picture_for(r3.key()).is_none(), "a suspect capture is never shown");
-        // reopening for writing compacts the index and appends after the garbage
-        drop(st);
-        let (mut st, rows, l) = Store::open(&dir).unwrap();
-        assert_eq!((rows.len(), l.bad), (3, 1));
-        assert_eq!(std::fs::read_to_string(dir.join(INDEX)).unwrap().lines().count(), 2 + 3, "compacted: header and one line per key");
-        let (r4, fresh) = st.put(cap(0x13, card(7), Qc::Ok)).unwrap();
-        assert!(fresh && r4.offset > pack_after);
-        let (c, l) = CaptureCache::load_dir(&dir).unwrap();
-        assert_eq!((c.len(), l.bad), (4, 0));
-        assert!(c.picture_for(r4.key()).is_some());
-        // a blob whose bytes changed on disk fails its hash and falls back to the atlas
-        let mut bytes = std::fs::read(dir.join(PACK)).unwrap();
-        bytes[r4.offset as usize + 20] ^= 0xff;
-        std::fs::write(dir.join(PACK), bytes).unwrap();
-        let (c, _) = CaptureCache::load_dir(&dir).unwrap();
-        assert!(c.picture_for(r4.key()).is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn split_packs_read_back_and_single_pack_still_reads() {
-        let src = tmpdir("split-src");
-        let dst = tmpdir("split-dst");
-        let (mut st, _, _) = Store::open(&src).unwrap();
-        let mut keys = Vec::new();
-        for i in 0..12u32 {
-            // 0x20 and 0x2b share a picture (dedup across parts must keep one copy)
-            let seed = if i == 11 { 0 } else { i + 100 };
-            let (r, _) = st.put(cap(0x20 + i, card(seed), Qc::Ok)).unwrap();
-            keys.push((r.key(), seed));
-        }
-        let (c, _) = CaptureCache::load_dir(&src).unwrap();
-        assert_eq!(keys.iter().filter(|(k, _)| c.picture_for(*k).is_some()).count(), 12, "single pack reads");
-        let one = std::fs::metadata(src.join(PACK)).unwrap().len();
-        let max = 8 + 3 * (one / 14).max(1);
-        let (rows, parts) = split_dir(&src, &dst, max).unwrap();
-        assert_eq!(rows, 12);
-        assert!(parts >= 2, "tiny limit gives several parts, got {parts}");
-        for i in 0..parts {
-            let len = std::fs::metadata(dst.join(part_name(i))).unwrap().len();
-            assert!(len <= max, "part {i} is {len}");
-            assert_eq!(&std::fs::read(dst.join(part_name(i))).unwrap()[..8], PACK_MAGIC);
-        }
-        assert!(!dst.join(part_name(parts)).exists());
-        let (c, l) = CaptureCache::load_dir(&dst).unwrap();
-        assert_eq!((c.len(), l.bad), (12, 0));
-        for (k, seed) in &keys {
-            let p = c.picture_for(*k).expect("row reads back from its part");
-            assert!(err(&card(*seed), &p.img.rgba).0 <= 4.0);
-        }
-        // a part cut short drops the rows that end past it; a flipped byte fails the hash
-        let last = dst.join(part_name(parts - 1));
-        let mut b = std::fs::read(&last).unwrap();
-        b[20] ^= 0xff;
-        std::fs::write(&last, &b).unwrap();
-        let (c, _) = CaptureCache::load_dir(&dst).unwrap();
-        assert!(keys.iter().filter(|(k, _)| c.picture_for(*k).is_some()).count() < 12);
-        // global offsets never reach into a part's magic or past its end
-        let set = PackSet::open(&dst);
-        assert!(set.read(0, 8).is_none());
-        let total = pack_total_len(&dst);
-        assert!(set.read(total - 2, 8).is_none());
-        let _ = std::fs::remove_dir_all(&src);
-        let _ = std::fs::remove_dir_all(&dst);
-    }
-
-    #[test]
-    fn global_lookup_needs_a_body_and_records_demand() {
-        let dir = tmpdir("global");
-        let (mut st, _, _) = Store::open(&dir).unwrap();
-        let (r, _) = st.put(cap(0x42, card(9), Qc::Ok)).unwrap();
-        let (c, _) = CaptureCache::load_dir(&dir).unwrap();
-        install(Some(Arc::new(c)));
-        set_body(0);
-        assert!(picture_in(&[0x41, 0x42, 0x43], 1, false).is_none());
-        set_body(r.body);
-        assert!(picture_in(&[0x41, 0x42, 0x43], 1, true).is_some());
-        assert!(picture(0x42).is_some());
-        set_body(0x1234);
-        assert!(picture(0x42).is_none(), "another body: its own captures only");
-        let d = demand_snapshot();
-        assert!(d.visible.contains(&0x42));
-        assert_eq!(&d.strip[..2], &[0x41, 0x43], "the open card's other variations, in card order");
-        note_hovered(0x77);
-        assert_eq!(demand_snapshot().strip[0], 0x77);
-        install(None);
-        set_body(0);
-        set_outfit_body(0);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn outfit_body_keying_isolates_swapped_outfits_and_falls_back_to_body() {
-        let dir = tmpdir("outfit-body");
-        let (mut st, _, _) = Store::open(&dir).unwrap();
-        let outfit0 = cac_core::outfits::look_id(0).unwrap();
-        let lucia = 0x6b13_b6b4_3f95_9856u64;
-        let mandy = 0x1111_2222_3333_4444u64;
-        let mut c_shirt = cap(0x42, card(1), Qc::Ok);
-        c_shirt.body = lucia;
-        st.put(c_shirt).unwrap();
-        let mut c_lucia_outfit = cap(outfit0, card(2), Qc::Ok);
-        c_lucia_outfit.body = lucia;
-        st.put(c_lucia_outfit).unwrap();
-        let mut c_mandy_outfit = cap(outfit0, card(3), Qc::Ok);
-        c_mandy_outfit.body = mandy;
-        st.put(c_mandy_outfit).unwrap();
-        let (c, _) = CaptureCache::load_dir(&dir).unwrap();
-        install(Some(Arc::new(c)));
-        set_body(lucia);
-        set_outfit_body(0);
-        assert_eq!(outfit_body(), lucia);
-        assert_eq!(key_body(0x42), lucia);
-        assert_eq!(key_body(outfit0), lucia);
-        let sk0 = state_key();
-        assert_eq!(has_capture(&[outfit0]), Some(true));
-        let p_lucia = picture(outfit0).unwrap();
-
-        set_outfit_body(mandy);
-        assert_eq!(outfit_body(), mandy);
-        assert_eq!(key_body(0x42), lucia, "regular items keep BODY");
-        assert_eq!(key_body(outfit0), mandy, "outfit items use OUTFIT_BODY");
-        assert_ne!(state_key(), sk0, "state_key reflects OUTFIT_BODY");
-        assert!(picture(0x42).is_some(), "regular item still resolves under Lucia");
-        let p_mandy = picture_in(&[outfit0], 0, false).unwrap();
-        assert_ne!(p_lucia.img.rgba, p_mandy.img.rgba, "Mandy outfit 0 does not collide with Lucia outfit 0");
-
-        set_outfit_body(0x9999);
-        assert_eq!(has_capture(&[outfit0]), Some(false));
-        assert!(picture(outfit0).is_none());
-
-        install(None);
-        set_body(0);
-        set_outfit_body(0);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

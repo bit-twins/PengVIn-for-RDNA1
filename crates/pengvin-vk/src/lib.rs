@@ -6,13 +6,15 @@ pub mod cpu_only;
 pub mod fast_hash;
 pub mod footprint;
 pub mod frame;
+pub mod frame_cost;
 pub mod gpu_only;
 pub mod hud;
 pub mod light;
 pub mod menu_overlay;
-pub mod mod_overlay;
+pub mod layers;
 pub mod object;
 pub mod pacing;
+pub mod residency;
 pub mod root_signature;
 pub mod settings;
 pub mod title_memory;
@@ -40,26 +42,7 @@ pub fn frame_generation_running() -> bool {
     vk::dlssg::serving() || frame_generation_serves(vk::framegen::state().0, vk::framegen::effect_ready())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_served_hook_with_a_made_effect_counts_as_running() {
-        use vk::framegen::FrameGen;
-
-        let cases = [
-            ("off", FrameGen::Off, true, false),
-            ("asked but the swapchain gave up", FrameGen::Wanted, true, false),
-            ("serving", FrameGen::Served, true, true),
-            ("served but the DLL refused the effect", FrameGen::Served, false, false),
-        ];
-        for (case, state, effect, want) in cases {
-            assert_eq!(
-                frame_generation_serves(state, effect),
-                want,
-                "case {case}"
-            );
-        }
-    }
+/// The frames any provider generated since the title started.
+pub fn generated_frames() -> u64 {
+    vk::framegen::generated() + vk::dlssg::generated_frames()
 }

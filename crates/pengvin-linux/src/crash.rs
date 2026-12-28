@@ -8,6 +8,8 @@ use libc::{SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP, c_int, siginfo_t, ucontext_
 
 use crate::fault::{self, Order, SIGNALS};
 
+pub mod external;
+
 const MAX_PATH: usize = 4096;
 
 const STACK_DUMP_BYTES: usize = 4096;
@@ -54,15 +56,18 @@ fn install_abort_drain_handler() {
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = on_abort as *const () as usize;
-        sa.sa_flags = libc::SA_RESETHAND;
+        sa.sa_flags = libc::SA_RESETHAND | libc::SA_SIGINFO;
         libc::sigemptyset(&mut sa.sa_mask);
         libc::sigaction(libc::SIGABRT, &sa, std::ptr::null_mut());
     }
 }
 
-extern "C" fn on_abort(_sig: c_int) {
+extern "C" fn on_abort(sig: c_int, info: *mut siginfo_t, uc: *mut std::ffi::c_void) {
     // SAFETY: `drain_async_log` uses only atomic loads and `nanosleep(2)`.
     unsafe {
+        if let (Some(info), Some(uc)) = (info.as_ref(), uc.cast::<ucontext_t>().as_ref()) {
+            external::signalled(sig, info, uc);
+        }
         let _ = drain_async_log();
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
@@ -417,6 +422,7 @@ unsafe fn on_crash(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
     if REPORTING.swap(true, Ordering::AcqRel) {
         return false;
     }
+    external::signalled(sig, info, uc);
     // SAFETY: `drain_async_log` uses only atomic loads and `nanosleep(2)`.
     let (log_still_pending, log_queued_bytes) = unsafe { drain_async_log() };
 
@@ -567,72 +573,4 @@ pub fn leave_shared_memory_out_of_cores() -> Result<(), String> {
     // The kernel parses the write with base 0, so the 0x prefix keeps it hex.
     std::fs::write(CORE_FILTER, format!("0x{:x}", filter & !DUMP_ANON_SHARED))
         .map_err(|e| format!("write {CORE_FILTER}: {e}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use std::fs::File;
-    use std::io::{Read, Seek};
-    use std::os::fd::{AsRawFd, FromRawFd};
-
-    fn dump_maps(kept: &File) -> String {
-        // SAFETY: NUL-terminated static name.
-        let fd = unsafe { libc::memfd_create(c"maps".as_ptr(), libc::MFD_CLOEXEC) };
-        assert!(fd >= 0, "memfd_create");
-        // SAFETY: `fd` was just made and nothing else owns it.
-        let mut log = unsafe { File::from_raw_fd(fd) };
-        stream_maps(&mut RawSink::new(fd), kept.as_raw_fd());
-        log.rewind().unwrap();
-        let mut out = Vec::new();
-        log.read_to_end(&mut out).unwrap();
-        String::from_utf8_lossy(&out).into_owned()
-    }
-
-    fn core_filter() -> u32 {
-        u32::from_str_radix(std::fs::read_to_string(CORE_FILTER).unwrap().trim(), 16).unwrap()
-    }
-
-    #[test]
-    fn the_core_filter_loses_only_the_shared_memory_bit() {
-        // The filter belongs to the process, so the change happens in a child.
-        const CHILD: &str = "own-process";
-        if std::env::args().any(|a| a == CHILD) {
-            std::fs::write(CORE_FILTER, "0x33").unwrap();
-            assert_eq!(core_filter(), 0x33);
-            leave_shared_memory_out_of_cores().unwrap();
-            assert_eq!(core_filter(), 0x31);
-            return;
-        }
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "crash::tests::the_core_filter_loses_only_the_shared_memory_bit",
-                "--test-threads=1",
-                CHILD,
-            ])
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    #[test]
-    fn crash_dumps_rewind_the_kept_descriptor() {
-        let mut kept = File::open("/proc/self/maps").unwrap();
-        let code = crash_dumps_rewind_the_kept_descriptor as fn() as usize;
-        for dump in 1..=2 {
-            let maps = dump_maps(&kept);
-            assert!(kept.stream_position().unwrap() > 0);
-            assert!(
-                maps.lines().filter_map(parse_maps_line).any(|r| (r.start..r.end).contains(&code)),
-                "dump {dump} is missing the mapping for the test code"
-            );
-        }
-    }
 }

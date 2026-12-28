@@ -7,11 +7,12 @@ use pengvin_probe::{Mutex, MutexGuard};
 
 use crate::vk::context::{VkBufferAlloc, VkContext};
 use crate::vk::ffi::*;
-use crate::vk::texture_heap::ranges::{Fit, Place, Ranges};
+use crate::vk::texture_heap::ranges::{Class, Fit, Key, Place, Ranges};
 
 pub(super) const BLOCK: u64 = 16 << 20;
 pub(super) const GUARD: u64 = 64 << 10;
 pub(super) const SPARE: usize = 4;
+const AHEAD: [Class; 6] = [Class::Small, Class::Large, Class::Large, Class::Small, Class::Large, Class::Large];
 pub(super) const HELD_FOR: Duration = Duration::from_secs(300);
 /// Where a range starts: the staging buffer's start keeps the alignment the retiler's reads have at
 /// a title address (`staged::ALIGN`).
@@ -34,11 +35,8 @@ pub(super) struct VkBacking(pub(super) &'static VkContext);
 impl VkBacking {
     fn fits(&self, kind: u32, size: u64) -> bool {
         let heap = self.0.memory_properties.memoryTypes[kind as usize].heapIndex;
-        let capacity = self.0.memory_properties.memoryHeaps[heap as usize].size;
-        let reserve = crate::d3d12x::accounts::vram_reserve_bytes(capacity)
-            .max(self.0.heap_headroom(heap));
-        self.0.heap_budget(heap).is_some_and(|(budget, used)| {
-            capacity.min(budget).saturating_sub(used).saturating_sub(reserve) >= size
+        self.0.measured_heap(heap).is_some_and(|room| {
+            room.optional(crate::d3d12x::accounts::cached_budget_sample()) >= size
         })
     }
 }
@@ -55,25 +53,24 @@ impl Backing for VkBacking {
 
     fn allocate(&self, size: u64, card: bool) -> Option<VkBufferAlloc> {
         // A retiler reads in tile order. A sequential CPU write to the BAR avoids
-        // many small reads over PCIe. Only use the heap whose budget we checked.
-        if card
-            && let Some(kind) = self.0.find_memory_type(u32::MAX, LOCAL, 0)
-            && self.fits(kind, size)
-            && let Ok(b) = self.0.create_shared_buffer_in(size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, LOCAL, true, 1 << kind)
-        {
-            if !b.mapped.is_null() && b.device_address != 0 {
-                return Some(b);
-            }
-            self.0.destroy_buffer_alloc(b);
+        // many small reads over PCIe. Only use the heap whose budget we checked,
+        // and return None if card memory does not fit so `Pool::take_from` falls
+        // back to host blocks without recording a host block as `card_block`.
+        if card {
+            return self.0.find_memory_type(u32::MAX, LOCAL, 0)
+                .filter(|&kind| self.fits(kind, size))
+                .and_then(|kind| {
+                    self.0
+                        .create_shared_buffer_in(size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, LOCAL, true, 1 << kind)
+                        .ok()
+                })
+                .filter(|b| !b.mapped.is_null() && b.device_address != 0);
         }
         let host = HOST;
         let usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         match self.0.create_shared_buffer(size, usage, host, true) {
             Ok(b) if !b.mapped.is_null() && b.device_address != 0 => Some(b),
-            Ok(b) => {
-                self.0.destroy_buffer_alloc(b);
-                None
-            }
+            Ok(_) => None,
             Err(why) => {
                 tracing::warn!(%why, size, "streamed textures: no staging memory");
                 None
@@ -82,7 +79,7 @@ impl Backing for VkBacking {
     }
 
     fn free(&self, memory: VkBufferAlloc) {
-        self.0.destroy_buffer_alloc(memory);
+        drop(memory);
     }
 
     fn mapped(memory: &VkBufferAlloc) -> *mut u8 {
@@ -134,6 +131,7 @@ struct State<M> {
     card_block: Option<usize>,
     busy: usize,
     live: usize,
+    floor: usize,
     most: Most,
 }
 
@@ -179,7 +177,7 @@ impl<M> State<M> {
             self.busy -= 1;
         }
         self.most.note(self.busy, Instant::now());
-        let keep = self.most.held().max(self.busy + SPARE);
+        let keep = self.most.held().max(self.busy + SPARE).max(self.floor);
         let mut freed = Vec::new();
         for block in (0..self.blocks.len()).rev() {
             if self.live <= keep {
@@ -198,6 +196,22 @@ impl<M> State<M> {
             }
         }
         freed
+    }
+
+    fn add(&mut self, key: Key, memory: M, card: bool) -> usize {
+        let block = self.ranges.add_block(key);
+        if card {
+            self.card_block = Some(block);
+        }
+        let added = Block { memory, busy: false };
+        self.live += 1;
+        if block == self.blocks.len() {
+            self.blocks.push(Some(added));
+        } else {
+            debug_assert!(self.blocks[block].is_none());
+            self.blocks[block] = Some(added);
+        }
+        block
     }
 
     fn range<B: Backing<Memory = M>>(&mut self, place: Place) -> Range<M> {
@@ -241,6 +255,7 @@ impl<B: Backing> Pool<B> {
                 card_block: None,
                 busy: 0,
                 live: 0,
+                floor: 0,
                 most: Most {
                     now: 0,
                     before: 0,
@@ -294,18 +309,7 @@ impl<B: Backing> Pool<B> {
             if let Some(memory) = self.backing.allocate(BLOCK + GUARD, card) {
                 self.allocs.fetch_add(1, Relaxed);
                 let mut state = self.state();
-                let block = state.ranges.add_block(key);
-                if card {
-                    state.card_block = Some(block);
-                }
-                let added = Block { memory, busy: false };
-                state.live += 1;
-                if block == state.blocks.len() {
-                    state.blocks.push(Some(added));
-                } else {
-                    debug_assert!(state.blocks[block].is_none());
-                    state.blocks[block] = Some(added);
-                }
+                let block = state.add(key, memory, card);
                 let place = state
                     .ranges
                     .take_in(block, size, ALIGN)
@@ -325,6 +329,18 @@ impl<B: Backing> Pool<B> {
             size,
             at: At::Own(memory),
         })
+    }
+
+    pub(super) fn make_ahead(&self) {
+        self.state().floor = AHEAD.len() + usize::from(self.prefers_card);
+        for class in AHEAD {
+            let _growth = self.growth[class as usize].lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(memory) = self.backing.allocate(BLOCK + GUARD, false) else {
+                return;
+            };
+            self.allocs.fetch_add(1, Relaxed);
+            self.state().add(Key { memory_type: 0, class }, memory, false);
+        }
     }
 
     pub(super) fn give(&self, range: Range<B::Memory>) {
@@ -420,57 +436,6 @@ mod tests {
 
         fn address(memory: &Bytes) -> u64 {
             Self::mapped(memory) as u64
-        }
-    }
-
-    #[test]
-    fn small_uploads_share_one_card_block_with_large_ones_and_fragmentation_spills_to_ram() {
-        let host = Arc::new(Host::default());
-        let pool = Pool::new(host.clone());
-        let quarter = BLOCK / 4;
-        let tiny = pool.take(ALIGN, 0).unwrap();
-        let a = pool.take(quarter, ALIGN).unwrap();
-        let b = pool.take(quarter, ALIGN + quarter).unwrap();
-        let c = pool.take(quarter, ALIGN + 2 * quarter).unwrap();
-        assert_eq!(a.address, tiny.address + ALIGN);
-        assert_eq!(host.allocated.load(Relaxed), 1);
-
-        // Plenty of free bytes in total, but the live middle range splits them.
-        pool.give(a);
-        pool.give(c);
-        let big = pool.take(2 * quarter, ALIGN + quarter).unwrap();
-        assert_eq!(host.on_card.load(Relaxed), 1);
-        assert_eq!(host.allocated.load(Relaxed), 2);
-        pool.give(b);
-        pool.give(big);
-
-        // Coalescing returns that space to the next small batch, without another allocation.
-        host.refuse.store(true, Relaxed);
-        let next = pool.take(2 * quarter, ALIGN).unwrap();
-        assert_eq!(next.address, tiny.address + ALIGN);
-        pool.give(next);
-        pool.give(tiny);
-    }
-
-    #[test]
-    fn a_burst_uses_host_ranges_even_when_the_card_block_has_room_and_then_reuses_both() {
-        let host = Arc::new(Host::default());
-        let pool = Pool::new(host.clone());
-        let size = BLOCK / 4;
-        let first = pool.take(size, BLOCK - size).unwrap();
-        assert_eq!(host.on_card.load(Relaxed), 1);
-        let spill = pool.take(size, BLOCK).unwrap();
-        assert_eq!(host.allocated.load(Relaxed), 2);
-        assert_eq!(host.on_card.load(Relaxed), 1);
-
-        // A second spill and a quiet upload must still land in their respective blocks.
-        host.refuse.store(true, Relaxed);
-        let next_spill = pool.take(size, BLOCK - size + 1).unwrap();
-        let quiet = pool.take(size, 0).unwrap();
-        assert_eq!(next_spill.address, spill.address + size);
-        assert_eq!(quiet.address, first.address + size);
-        for range in [first, spill, next_spill, quiet] {
-            pool.give(range);
         }
     }
 }

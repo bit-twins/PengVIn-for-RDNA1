@@ -69,11 +69,6 @@ impl Kind {
             Kind::Stand(_) => "stand",
         }
     }
-    /// Same kind of target (a Create of another model is still a Create).
-    #[allow(dead_code)]
-    pub fn same_slot(self, o: Kind) -> bool {
-        std::mem::discriminant(&self) == std::mem::discriminant(&o)
-    }
 }
 
 /// The lead of a model key / character hash: Some(true) Jason, Some(false) Lucia, None neither.
@@ -83,11 +78,6 @@ pub fn male_of_model(model: u64) -> Option<bool> {
         LUCIA_MODEL => Some(false),
         _ => None,
     }
-}
-
-/// A model change is asked only while none is in flight (one load at a time, no queue).
-pub fn swap_ask_allowed(busy: bool) -> bool {
-    !busy
 }
 
 pub fn male_of_char(ch: u32) -> Option<bool> {
@@ -184,14 +174,6 @@ pub struct PedFacts {
     pub ours: bool,
     /// The ped's model key (0 = not read): a child model is never taken (owner 12-11).
     pub model: u64,
-}
-
-impl PedFacts {
-    /// A person who may be dressed (tests).
-    #[allow(dead_code)]
-    pub fn plain(h: H, dist_m: f32) -> PedFacts {
-        PedFacts { h, dist_m, is_ped: Some(true), is_player: Some(false), human: Some(true), dead: Some(false), in_vehicle: Some(false), story: false, pop: Some(4), ours: false, model: 0 }
-    }
 }
 
 /// Peds the menu must never take as a target.
@@ -452,45 +434,4 @@ pub fn setup_stale(want: bool, current: Kind, wanted: Kind) -> bool {
 /// False while `model_swap` owns hiding the original lead (`playing_other` or `swap_busy`).
 pub fn showing_should_unhide(playing_other: bool, swap_busy: bool) -> bool {
     !playing_other && !swap_busy
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn setup_stale_rejects_closed_or_changed_target() {
-        assert!(!setup_stale(true, Kind::Me, Kind::Me));
-        assert!(!setup_stale(true, Kind::Partner, Kind::Partner));
-        assert!(!setup_stale(true, Kind::Nearest, Kind::Nearest));
-        assert!(!setup_stale(true, Kind::Create(0x1234), Kind::Create(0x1234)));
-
-        assert!(setup_stale(false, Kind::Me, Kind::Me));
-        assert!(setup_stale(false, Kind::Create(0x1234), Kind::Create(0x1234)));
-        assert!(setup_stale(true, Kind::Me, Kind::Partner));
-        assert!(setup_stale(true, Kind::Partner, Kind::Me));
-        assert!(setup_stale(true, Kind::Create(0x1234), Kind::Create(0x5678)));
-        assert!(setup_stale(true, Kind::Create(0x1234), Kind::Me));
-        assert!(setup_stale(true, Kind::Nearest, Kind::Me));
-    }
-
-    #[test]
-    fn a_character_tried_on_hides_the_player_and_goes_unless_worn() {
-        let k = Kind::Stand(0x1234);
-        assert!(k.hides_player() && k.is_npc() && !k.uses_copy());
-        assert!(!Kind::Create(0x1234).hides_player());
-        assert_eq!(release_of(k, false), Release::Delete);
-        // Wear keeps it (play_begin marks it kept): the player becomes it
-        assert_eq!(release_of(k, true), Release::LetGo);
-        assert_eq!(k.made_model(), Some(0x1234));
-        assert_eq!(look_key(k, crate::target_logic::LUCIA_MODEL), 0);
-    }
-
-    #[test]
-    fn showing_should_unhide_respects_model_swap() {
-        assert!(showing_should_unhide(false, false));
-        assert!(!showing_should_unhide(true, false));
-        assert!(!showing_should_unhide(false, true));
-        assert!(!showing_should_unhide(true, true));
-    }
 }

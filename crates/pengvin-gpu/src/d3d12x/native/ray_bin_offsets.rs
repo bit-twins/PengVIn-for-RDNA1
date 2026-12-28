@@ -9,7 +9,7 @@ const RAY_BIN_OFFSETS: [u8; 32] = [
 
 // The fifth descriptor in the table pointed to by s5 supplies the
 // grid dimensions and the number of pages per tile.
-const GRID: UsedResource = UsedResource {
+pub(super) const GRID: UsedResource = UsedResource {
     kind: ResourceType::Cbv,
     root: RootType::Table,
     table_offset_dwords: 32,
@@ -20,10 +20,11 @@ const GRID: UsedResource = UsedResource {
     slot: 1,
 };
 
-pub(super) fn matches(code: &[u8], opts: &ShaderOptions) -> bool {
+pub(super) fn matches_abi(code: &[u8], opts: &ShaderOptions) -> bool {
+    let target = opts.target;
+    let supported = target.native_lanes() && (target.gfx != HostGfx::Gfx11 || target.gfx11_native_buffers);
     code.len() == 768
-        && opts.target.native_lanes()
-        && (opts.target.gfx != HostGfx::Gfx11 || opts.target.gfx11_native_buffers)
+        && supported
         && opts.wave64
         && opts.workgroup_size == [64, 1, 1]
         && opts.vgprs == 24
@@ -35,5 +36,8 @@ pub(super) fn matches(code: &[u8], opts: &ShaderOptions) -> bool {
         && opts.scratch_bytes == 0
         && !opts.vertex_buffer_extents.0
         && opts.table_cbvs.0.as_slice() == [GRID]
-        && Sha256::digest(code)[..] == RAY_BIN_OFFSETS
+}
+
+pub(super) fn matches(code: &[u8], opts: &ShaderOptions) -> bool {
+    matches_abi(code, opts) && Sha256::digest(code)[..] == RAY_BIN_OFFSETS
 }

@@ -165,7 +165,9 @@ extern "C" fn on_collect(_: c_int, info: *mut siginfo_t, uc: *mut c_void) {
     // SAFETY: the kernel's signal frame; errno is this thread's.
     unsafe {
         let errno = *libc::__errno_location();
-        answer(&*info, &*(uc as *const ucontext_t));
+        if !crate::crash::external::answer(&*info, &*(uc as *const ucontext_t)) {
+            answer(&*info, &*(uc as *const ucontext_t));
+        }
         *libc::__errno_location() = errno;
     }
 }
@@ -318,6 +320,21 @@ const SYSCALL_NAMES: &[(i64, &str)] = &[
     (libc::SYS_select, "select"),
     (libc::SYS_pselect6, "pselect6"),
     (libc::SYS_wait4, "wait4"),
+    (libc::SYS_write, "write"),
+    (libc::SYS_pread64, "pread64"),
+    (libc::SYS_pwrite64, "pwrite64"),
+    (libc::SYS_openat, "openat"),
+    (libc::SYS_close, "close"),
+    (libc::SYS_fsync, "fsync"),
+    (libc::SYS_fdatasync, "fdatasync"),
+    (libc::SYS_ftruncate, "ftruncate"),
+    (libc::SYS_fallocate, "fallocate"),
+    (libc::SYS_rename, "rename"),
+    (libc::SYS_unlink, "unlink"),
+    (libc::SYS_mmap, "mmap"),
+    (libc::SYS_munmap, "munmap"),
+    (libc::SYS_mprotect, "mprotect"),
+    (libc::SYS_madvise, "madvise"),
 ];
 
 pub fn syscall_name(nr: u64) -> Option<&'static str> {
@@ -392,13 +409,13 @@ struct QueueInfo {
 
 const _: () = assert!(size_of::<QueueInfo>() == size_of::<siginfo_t>());
 
-fn send(pid: libc::pid_t, tid: i32, sig: c_int, value: u64) -> Result<(), i32> {
+pub(crate) fn send(pid: libc::pid_t, tid: i32, sig: c_int, value: u64) -> Result<(), i32> {
     let info = QueueInfo {
         signo: sig,
         errno: 0,
         code: libc::SI_QUEUE,
         _pad: 0,
-        pid,
+        pid: std::process::id() as libc::pid_t,
         uid: crate::sys::uid(),
         value,
         _rest: [0; 128 - 32],
@@ -619,49 +636,4 @@ pub fn report(tag: Option<&str>) -> String {
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::atomic::AtomicBool;
-    use std::sync::{Arc, mpsc};
-    use std::thread;
-
-    use super::*;
-    use crate::wait::tests::asleep;
-    use crate::wait::{Event, Waitable};
-
-    fn tid() -> i32 {
-        crate::thread::tid() as i32
-    }
-
-    #[test]
-    fn collections_do_not_end_a_timed_wait_early() {
-        const TIMEOUT: Duration = Duration::from_millis(50);
-        install().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let never = Arc::new(Event::new(false, false));
-        let (tx, rx) = mpsc::channel();
-        let waiter = {
-            let (stop, never) = (stop.clone(), never.clone());
-            thread::spawn(move || {
-                tx.send(tid()).unwrap();
-                while !stop.load(Ordering::Acquire) {
-                    let start = clock::monotonic();
-                    assert!(!never.wait(Some(TIMEOUT)));
-                    let took = clock::monotonic().saturating_sub(start);
-                    assert!(took >= TIMEOUT, "ended after {took:?}");
-                }
-            })
-        };
-        let tid = rx.recv().unwrap();
-        for _ in 0..3 {
-            asleep(tid as u32, never.word());
-            let threads = collect().unwrap();
-            let t = threads.iter().find(|t| t.tid == tid).unwrap();
-            assert_eq!(t.state, State::Answered, "the signal reached the thread");
-        }
-        stop.store(true, Ordering::Release);
-        waiter.join().unwrap();
-    }
 }

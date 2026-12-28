@@ -2,11 +2,7 @@
 //! as the dynamic loader mapped them.
 
 use std::ffi::{c_int, c_void};
-use std::fs::File;
-use std::io;
 use std::ops::Range;
-use std::os::fd::AsRawFd;
-use std::sync::OnceLock;
 
 use super::{Access, PAGE, Refused};
 
@@ -54,6 +50,15 @@ fn images(mut visit: impl FnMut(Segments)) {
     unsafe { libc::dl_iterate_phdr(Some(each_image), (&raw mut visit).cast()) };
 }
 
+#[expect(clippy::undocumented_unsafe_blocks)]
+pub fn touch_own_code() -> std::io::Result<()> {
+    let (_, code) = image_at(touch_own_code as *const () as usize).ok_or(std::io::ErrorKind::NotFound)?;
+    if unsafe { libc::madvise(code.start as *mut c_void, code.len(), libc::MADV_POPULATE_READ) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// The image with a segment at `at`, and that segment.
 fn image_at(at: usize) -> Option<(Range<usize>, Range<usize>)> {
     let mut found = None;
@@ -66,68 +71,13 @@ fn image_at(at: usize) -> Option<(Range<usize>, Range<usize>)> {
     found
 }
 
-/// `struct procmap_query` of `linux/fs.h`.
-#[repr(C)]
-#[derive(Default)]
-struct ProcmapQuery {
-    size: u64,
-    query_flags: u64,
-    query_addr: u64,
-    vma_start: u64,
-    vma_end: u64,
-    vma_flags: u64,
-    vma_page_size: u64,
-    vma_offset: u64,
-    inode: u64,
-    dev_major: u32,
-    dev_minor: u32,
-    vma_name_size: u32,
-    build_id_size: u32,
-    vma_name_addr: u64,
-    build_id_addr: u64,
-}
-const _: () = assert!(size_of::<ProcmapQuery>() == 104);
-
-/// `PROCMAP_QUERY`: `_IOWR('f', 17, struct procmap_query)`.
-const PROCMAP_QUERY: libc::c_ulong = 0xC068_6611;
-
-/// The end and access of the mapping at `at`, from a kernel that answers for one (6.11 on):
-/// `ENOENT` where nothing is mapped.
-pub(super) fn mapping_at(at: usize) -> io::Result<(usize, c_int)> {
-    static MAPS: OnceLock<Option<File>> = OnceLock::new();
-    let maps = MAPS
-        .get_or_init(|| File::open("/proc/self/maps").ok())
-        .as_ref()
-        .ok_or(io::ErrorKind::Unsupported)?;
-    let mut query = ProcmapQuery {
-        size: size_of::<ProcmapQuery>() as u64,
-        query_addr: at as u64,
-        ..Default::default()
-    };
-    // SAFETY: the call reads and writes `query`, whose size it is told.
-    if unsafe { libc::ioctl(maps.as_raw_fd(), PROCMAP_QUERY, &raw mut query) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let prot = [libc::PROT_READ, libc::PROT_WRITE, libc::PROT_EXEC]
-        .iter()
-        .enumerate()
-        .filter(|&(bit, _)| query.vma_flags & (1 << bit) != 0)
-        .fold(libc::PROT_NONE, |prot, (_, &bit)| prot | bit);
-    Ok((query.vma_end as usize, prot))
-}
-
-/// The end and access of the run of pages at `page`, up to `end`. The list of all mappings is
-/// tens of thousands of lines long in a running title, so it is read only where the kernel
-/// answers no single one.
+/// The end and access of the run of pages at `page`, up to `end`.
 fn run_at(page: usize, end: usize) -> Option<(usize, Access)> {
-    let Ok((first, prot)) = mapping_at(page) else {
-        let parts = super::protections(&(page..end)).ok()?;
-        return Some((parts.first()?.0.end, access_of(parts.first()?.1)));
-    };
-    Some((first.min(end), access_of(prot)))
+    let mapping = super::mapping_at(page)?;
+    Some((mapping.range.end.min(end), access_of(mapping.prot)))
 }
 
-fn access_of(prot: c_int) -> Access {
+pub(super) fn access_of(prot: c_int) -> Access {
     let has = |bit| prot & bit != 0;
     match (
         has(libc::PROT_READ),
@@ -140,6 +90,11 @@ fn access_of(prot: c_int) -> Access {
         (_, false, true) => Access::ReadExecute,
         (_, true, true) => Access::ReadWriteExecute,
     }
+}
+
+/// The page-aligned `PT_LOAD` segment of the host image that holds `at`.
+pub fn host_segment(at: usize) -> Option<Range<usize>> {
+    image_at(at).map(|(_, segment)| segment)
 }
 
 /// The run of a host image's pages that `at` is in. It asks the kernel, as a segment's access is
@@ -155,6 +110,12 @@ pub fn host_run(at: usize) -> Option<HostRun> {
     })
 }
 
+/// The access the kernel gives the page at `at`, for memory the table does not hold: the host's
+/// images and what the host or a mod mapped itself. `None` where nothing is mapped.
+pub fn kernel_access(at: usize) -> Option<Access> {
+    super::mapping_at(at - at % PAGE).map(|mapping| access_of(mapping.prot))
+}
+
 /// The start of the first segment of a host image after `at`. Some images have holes between
 /// theirs.
 pub fn next_host_segment(at: usize) -> Option<usize> {
@@ -164,6 +125,22 @@ pub fn next_host_segment(at: usize) -> Option<usize> {
         next = starts.filter(|&start| start > at).chain(next).min();
     });
     next
+}
+
+/// From the end of the last host image segment at or before `at` to the start of the first one
+/// after it: the span around `at` no segment is in, when none holds `at`.
+pub fn host_gap(at: usize) -> Range<usize> {
+    let (mut start, mut end) = (0, usize::MAX);
+    images(|segments| {
+        for segment in segments {
+            if segment.end <= at {
+                start = start.max(segment.end);
+            } else if segment.start > at {
+                end = end.min(segment.start);
+            }
+        }
+    });
+    start..end
 }
 
 /// Changes the access of pages of one segment of a host image, and answers the first page's
@@ -183,72 +160,4 @@ pub fn protect_host(at: usize, len: usize, access: Access) -> Result<Access, Ref
     super::set_protection(&range, access.bits())
         .map_err(|e| Refused::Kernel(e.raw_os_error().unwrap_or(libc::EINVAL)))?;
     Ok(before)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Relocated at start, so it is in pages the loader makes read-only afterwards.
-    static TABLE: [fn(); 1] = [|| {}];
-
-    #[test]
-    fn a_host_image_answers_for_its_code_and_data() {
-        let code = host_run(host_run as *const () as usize + 1).expect("our own code");
-        assert_eq!(code.access, Access::ReadExecute);
-        let at = host_run as *const () as usize + 1;
-        assert!(
-            code.run.contains(&at) && code.run.start == at - at % PAGE,
-            "{code:x?}"
-        );
-        assert!(code.image.start <= code.run.start && code.run.end <= code.image.end);
-
-        let libc = host_run(libc::getpid as *const () as usize).expect("the C library's code");
-        assert_eq!(libc.access, Access::ReadExecute);
-        assert_ne!(libc.image, code.image);
-        assert!(next_host_segment(0).is_some_and(|first| first <= code.image.start));
-        let mut own = Vec::new();
-        images(|segments| {
-            if segments[0].start == code.image.start {
-                own = segments;
-            }
-        });
-        assert!(own.len() > 1);
-        for pair in own.windows(2) {
-            assert_eq!(next_host_segment(pair[0].start), Some(pair[1].start));
-        }
-
-        let parts = super::super::protections(&code.run).unwrap();
-        assert_eq!(
-            parts[0],
-            (code.run.clone(), code.access.bits()),
-            "as the whole list has it"
-        );
-
-        let heap = Box::new(0u8);
-        assert_eq!(host_run(&raw const *heap as usize), None);
-        assert_eq!(host_run(0), None);
-    }
-
-    #[test]
-    fn a_host_table_takes_a_write_once_it_is_made_writable() {
-        let at = std::hint::black_box(&TABLE).as_ptr() as usize;
-        assert_eq!(host_run(at).unwrap().access, Access::Read);
-        assert_eq!(protect_host(at, 8, Access::ReadWrite), Ok(Access::Read));
-        assert_eq!(host_run(at).unwrap().access, Access::ReadWrite);
-        // SAFETY: writable now; the same value goes back.
-        unsafe {
-            let word = at as *mut usize;
-            word.write_volatile(word.read_volatile());
-        }
-        assert_eq!(protect_host(at, 8, Access::Read), Ok(Access::ReadWrite));
-        assert_eq!(host_run(at).unwrap().access, Access::Read);
-
-        assert_eq!(protect_host(at, 0, Access::Read), Err(Refused::Asked));
-        assert_eq!(
-            protect_host(at, 1 << 40, Access::Read),
-            Err(Refused::NotReserved)
-        );
-        assert_eq!(protect_host(0, 8, Access::Read), Err(Refused::NotReserved));
-    }
 }

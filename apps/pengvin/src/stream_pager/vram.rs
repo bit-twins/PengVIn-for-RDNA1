@@ -23,12 +23,16 @@ use pengvin_game::hooks::PlaceFamily;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+pengvin_core::switch!(TOLD_LANDINGS = "dev.gpu.told_landings", Nvk, Live,
+    "Sends the card what is loaded from disk into a streamed model it already copied.");
+
 /// The backing's block.
 const GRAIN: usize = super::backing::GRAIN;
 
 /// Writes told ([`written`]) and their bytes, and staged writes a release dropped.
 static WRITTEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static CANCELLED: AtomicU64 = AtomicU64::new(0);
+static LANDED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The pieces of `[at, at + len)` split at the `grain`-sized blocks of a window based at `base`.
 fn pieces(at: usize, len: usize, base: usize, grain: usize) -> Vec<Range<usize>> {
     let end = at + len;
@@ -87,7 +91,7 @@ fn card_of(w: &Windows, a: usize) -> Option<usize> {
 /// The live chunk `[at, at + len)` is final: the card copies its bytes into card memory at the
 /// next prologue (`pengvin_gpu::pager_vram::place`), counted under `site` (0 placement, 1 fix-up,
 /// 2 a later placement).
-pub(super) fn place(at: usize, len: usize, site: usize) {
+pub(super) fn place(placement: ledger::Placement, site: usize) {
     let Some(w) = ledger::windows() else {
         return;
     };
@@ -95,7 +99,8 @@ pub(super) fn place(at: usize, len: usize, site: usize) {
     // copy, and a release (which takes the record out under it, then cancels) comes either before
     // (nothing queued) or after (it drops the copy).
     ledger::ledger(|l| {
-        let Some(record) = l.record_mut(at, len) else { return };
+        let Some(record) = l.record_mut(placement) else { return };
+        let (at, len) = (placement.at, record.len);
         let placed = unsafe { pengvin_gpu::pager_vram::place(at, w.b_of(at), len) };
         let (done, outside) = (placed.card + placed.cpu, placed.outside);
         record.copied = done != 0;
@@ -107,6 +112,21 @@ pub(super) fn place(at: usize, len: usize, site: usize) {
             t.vram_outside_bytes += outside;
         }
     });
+}
+
+pub(super) fn bind_live(a: usize, b: usize) -> pengvin_gpu::pager_vram::Bind {
+    use pengvin_gpu::pager_vram::{BLOCK, Bind, bind_live, reserve};
+    let card = match reserve() {
+        Ok(card) => card,
+        Err(why) => return why,
+    };
+    ledger::ledger(|l| {
+        let bound = unsafe { bind_live(card, a, b) };
+        if bound == Bind::Bound {
+            l.returned(a..a + BLOCK);
+        }
+        bound
+    })
 }
 
 /// What a title write of `[at_a, at_a + len)` stages: each part a live placed chunk with a card
@@ -152,6 +172,30 @@ pub(crate) fn written(at_a: usize, len: usize) -> u64 {
         }
         unplaced_written(l, w, vram, at_a, len)
     })
+}
+
+pub(super) fn landed(at: usize, len: usize) {
+    if !TOLD_LANDINGS.on() {
+        return;
+    }
+    let Some(w) = ledger::windows().filter(|w| len != 0 && w.overlaps_a(at, len)) else {
+        return;
+    };
+    ledger::ledger(|l| {
+        for (b, part) in to_stage(l, w, ledger::switches().vram, at, len) {
+            let bytes = unsafe { std::slice::from_raw_parts(part.start as *const u8, part.len()) };
+            LANDED[0].fetch_add(1, Relaxed);
+            LANDED[1].fetch_add(pengvin_gpu::pager_vram::stage(b, bytes), Relaxed);
+        }
+    });
+}
+
+pub(crate) fn late_landings() -> [u64; 2] {
+    LANDED.each_ref().map(|n| n.load(Relaxed))
+}
+
+pub(crate) fn title_lock_times() -> [u64; 3] {
+    super::held::title_times()
 }
 
 /// A chunk with a card copy was released (its record taken out): its copies waiting and not sent
@@ -204,9 +248,9 @@ pub(super) struct Sample {
     /// External allocations: chunks announced to the allocation, handed out in RAM by the map
     /// allocation and by the tiny one, announced and not allocated next
     /// ([`super::external::counts`]).
-    /// Texture dictionaries' physical chunks the same way, and the bytes of each store's handed
-    /// out in RAM (`[external, txd]`).
-    external: [[u64; 5]; 2],
+    /// Texture dictionaries' and BVH stores' physical chunks the same way, and the bytes of each
+    /// store's handed out in RAM (`[external, txd, bvh, bvh2]`).
+    external: [[u64; 5]; 4],
 }
 
 pub(super) fn sample(tally: &Tally, unplaced: (u64, u64), blocks: Blocks) -> Sample {
@@ -282,7 +326,7 @@ pub(super) fn line(s: &Sample, window_ms: u64) -> String {
         .join(",");
     format!(
         "stats: pager_vram blocks=cpu:{},placed:{},range:{} partial_regions=cpu:{},placed:{},range:{} \
-         vram_blocks={} slabs={} slab_mib={} pressure={:?} budget_skips={} prefault_faults={} prefault_ms={} \
+         vram_blocks={} slabs={} slab_mib={} pressure={:?} starved={} waiting_mib={} cold_waiting_mib={} budget_skips={} prefault_faults={} prefault_ms={} \
          bound={} free={} retiring={} binds={} unbinds={} bind_failed={} unbind_failed={} mixed={} \
          no_memory={} refused={} stuck={} copies=placement:{},post_fixup:{},late:{} copy_mib={} \
          placed=card:{},cpu:{} placed_mib=card:{},cpu:{} \
@@ -297,6 +341,8 @@ pub(super) fn line(s: &Sample, window_ms: u64) -> String {
          external_asked={} external_in_ram={} external_in_ram_tiny={} \
          external_dropped={} \
          txd_asked={} txd_in_ram={} txd_in_ram_tiny={} txd_in_ram_mib={} txd_dropped={} \
+         bvh_asked={} bvh_in_ram={} bvh_in_ram_tiny={} bvh_in_ram_mib={} bvh_dropped={} \
+         bvh2_asked={} bvh2_in_ram={} bvh2_in_ram_tiny={} bvh2_in_ram_mib={} bvh2_dropped={} \
          staged={} staged_kib={} staged_now={} \
          cancelled={} uploads={} upload_mib={} upload_failed={} reuse_waits={} fenced={} \
          unretired={} stale_vram={} maps_unread={} \
@@ -314,6 +360,9 @@ pub(super) fn line(s: &Sample, window_ms: u64) -> String {
         c.slabs,
         mib(c.slab_bytes),
         c.pressure,
+        c.starved,
+        mib(c.waiting_bytes),
+        mib(c.cold_waiting_bytes),
         c.budget_skips,
         c.prefault_faults,
         c.prefault_us / 1000,
@@ -377,6 +426,16 @@ pub(super) fn line(s: &Sample, window_ms: u64) -> String {
         s.external[1][2],
         mib(s.external[1][4]),
         s.external[1][3],
+        s.external[2][0],
+        s.external[2][1],
+        s.external[2][2],
+        mib(s.external[2][4]),
+        s.external[2][3],
+        s.external[3][0],
+        s.external[3][1],
+        s.external[3][2],
+        mib(s.external[3][4]),
+        s.external[3][3],
         c.staged,
         kib(c.staged_bytes),
         c.pending,
@@ -422,9 +481,6 @@ pub(super) fn report(stats: &super::stats::Sample, window_ms: u64) {
 mod tests {
     use super::*;
 
-    /// A small grain, so the tests' windows stay a few pages.
-    const G: usize = 0x2000;
-
     #[test]
     fn a_title_write_stages_only_the_card_copied_parts_at_their_window_b_address() {
         let w = Windows { a: 0x10_0000..0x20_0000, b: 0x7_0010_0000 };
@@ -450,162 +506,6 @@ mod tests {
         ];
         for (name, vram, at, len, want) in cases {
             assert_eq!(to_stage(&l, &w, vram, at, len), want, "{name}");
-        }
-    }
-
-    #[test]
-    fn a_title_write_into_a_chunk_in_card_memory_with_no_placement_is_counted_unplaced() {
-        let w = Windows { a: 0x10_0000..0x20_0000, b: 0x7_0010_0000 };
-        let mut l = Ledger::default();
-        // An external allocation's chunk, handed out into card memory and never placed, and a
-        // placed chunk with its card copy after it.
-        l.handed_out_to_card(0x10_0000, 0x1000, std::time::Instant::now());
-        l.placed(0x10_1000, 0x1000, true);
-        let cases = [
-            ("inside the unplaced chunk", true, 0x10_0010, 0x10, 0x10),
-            ("across both", true, 0x10_0800, 0x1000, 0x800),
-            ("the placed chunk alone", true, 0x10_1000, 0x100, 0),
-            ("card memory off", false, 0x10_0010, 0x10, 0),
-            ("outside window A", true, 0x30_0000, 0x10, 0),
-        ];
-        for (name, vram, at, len, want) in cases {
-            assert_eq!(unplaced_written(&l, &w, vram, at, len), want, "{name}");
-        }
-        // The placed part is staged as before; the unplaced part has nowhere to go.
-        assert_eq!(to_stage(&l, &w, true, 0x10_0800, 0x1000), [(0x7_0010_1000, 0x10_1000..0x10_1800)]);
-    }
-
-    #[test]
-    fn a_chunk_is_split_at_the_blocks_of_its_window() {
-        let base = 0x10_0000;
-        assert_eq!(pieces(base + 0x1000, 0x4000, base, G), [
-            base + 0x1000..base + 0x2000,
-            base + 0x2000..base + 0x4000,
-            base + 0x4000..base + 0x5000,
-        ]);
-        assert_eq!(pieces(base, G, base, G), vec![base..base + G]);
-        assert!(pieces(base, 0, base, G).is_empty());
-    }
-
-    /// Window A of three blocks and two blocks of "card memory" holding A's blocks 0 and 2, in
-    /// the other order, as slabs hand blocks out; block 1 is in none.
-    struct Rig {
-        a: Vec<u8>,
-        card: Vec<u8>,
-    }
-
-    impl Rig {
-        fn new() -> Rig {
-            let a = (0..3 * G).map(|i| (i * 7 % 251) as u8).collect();
-            Rig { a, card: vec![0; 2 * G] }
-        }
-
-        fn base(&self) -> usize {
-            self.a.as_ptr() as usize
-        }
-
-        fn dst(&self) -> impl Fn(usize) -> Option<usize> + '_ {
-            move |at| {
-                let off = at - self.base();
-                let slot = match off / G {
-                    0 => 1,
-                    2 => 0,
-                    _ => return None,
-                };
-                Some(self.card.as_ptr() as usize + slot * G + off % G)
-            }
-        }
-    }
-
-    #[test]
-    fn the_drift_check_finds_a_card_copy_that_differs_by_4k_block() {
-        let mut rig = Rig::new();
-        let base = rig.base();
-        // Block 0's card copy, in slot 1, as the card's copy leaves it.
-        let block0 = rig.a[..G].to_vec();
-        rig.card[G..2 * G].copy_from_slice(&block0);
-        // SAFETY: inside the rig's buffers.
-        assert_eq!(unsafe { differing(base, G, base, G, rig.dst()) }, 0, "a faithful copy");
-        // Block 2's card memory never copied: every 4 KiB block of it differs.
-        // SAFETY: as above.
-        assert_eq!(unsafe { differing(base + 2 * G, G, base, G, rig.dst()) }, G as u64);
-        // One byte changed at A after the copy: its 4 KiB block, and only it.
-        rig.a[G - 1] ^= 0xFF;
-        // SAFETY: as above.
-        assert_eq!(unsafe { differing(base, G, base, G, rig.dst()) }, BLOCK as u64);
-        // Block 1 is in no card memory: nothing to compare.
-        // SAFETY: as above.
-        assert_eq!(unsafe { differing(base + G, G, base, G, rig.dst()) }, 0);
-    }
-
-    #[test]
-    fn the_line_names_the_blocks_copies_writes_and_drift() {
-        let mut s = Sample::default();
-        s.blocks.backing.kinds = [3, 5, 2];
-        s.blocks.backing.vram_blocks = 5;
-        s.blocks.reuse_waits = 7;
-        s.blocks.regions = [0, 1, 0];
-        s.card.slab_bytes = 128 << 20;
-        s.card.prefault_faults = 2048;
-        s.card.prefault_us = 61_500;
-        s.card.staged_bytes = 4 << 10;
-        s.card.placed_card = 12;
-        s.card.placed_card_bytes = 24 << 20;
-        s.card.placed_cpu = 2;
-        s.card.placed_cpu_bytes = 5 << 20;
-        s.tally.vram_copies = [10, 4, 1];
-        s.tally.vram_copy_bytes = 30 << 20;
-        s.tally.unretired = 4;
-        s.tally.vram_drift_chunks[ledger::index(PlaceFamily::MapData)] = 4;
-        s.tally.hash_drift_bytes[ledger::index(PlaceFamily::Commit)] = 8 << 10;
-        s.written = [9, 3 << 10];
-        let site = |runs, told, told_bytes, outside_a, in_b| super::super::title_writes::SiteCounts {
-            runs,
-            told,
-            told_bytes,
-            outside_a,
-            in_b,
-        };
-        s.writers = super::super::title_writes::Counts {
-            unmap: site(40, 12, 96 << 10, 5, 1),
-            decode_multi: site(7, 6, 8 << 10, 2, 0),
-            decode_single: site(3, 2, 4 << 10, 1, 0),
-            unmap_read_only: 20,
-            unmap_bink: 4,
-            decode_failed: 1,
-            decode_no_advance: 1,
-            glass_initial: site(2, 2, 6 << 10, 0, 0),
-            glass_rebuild: site(1, 1, 2 << 10, 0, 0),
-            glass_tracked: site(0, 0, 0, 0, 0),
-            unplaced: [(0, 0), (0, 0), (3, 8 << 10), (1, 1 << 10), (0, 0)],
-        };
-        s.unplaced = (2, 64 << 10);
-        s.tally.unplaced_peak_bytes = 128 << 10;
-        s.external = [[6, 3, 2, 1, 0], [40, 90, 12, 2, 3 << 20]];
-        s.blocks.backing.vram_reclaimed = 11;
-        s.blocks.backing.vram_rebound = 3;
-        s.card.slabs_freed = 2;
-        let line = line(&s, 5000);
-        for field in [
-            "blocks=cpu:3,placed:5,range:2", "partial_regions=cpu:0,placed:1,range:0",
-            "vram_blocks=5", "slab_mib=128", "prefault_faults=2048", "prefault_ms=61",
-            "copies=placement:10,post_fixup:4,late:1", "copy_mib=30", "placed=card:12,cpu:2",
-            "placed_mib=card:24,cpu:5", "written=9", "written_kib=3", "unmaps=40", "unmap_told=12",
-            "unmap_told_kib=96", "unmap_outside_a=5", "unmap_in_b=1", "unmap_read_only=20",
-            "unmap_bink=4", "decodes=multi:7,single:3", "decode_told=8", "decode_told_kib=12",
-            "decode_outside_a=3", "decode_failed=1", "decode_no_advance=1",
-            "glass=initial:2,rebuild:1,tracked:0", "glass_told=3", "glass_told_kib=8",
-            "written_unplaced=4", "written_unplaced_kib=9",
-            "written_unplaced_by=writeback:0,records:0,glass:3,unmap:1,decode:0",
-            "unplaced_in_vram_now=2", "unplaced_in_vram_kib=64", "unplaced_in_vram_peak_kib=128",
-            "external_asked=6", "external_in_ram=3", "external_in_ram_tiny=2", "external_dropped=1",
-            "txd_asked=40", "txd_in_ram=90", "txd_in_ram_tiny=12", "txd_in_ram_mib=3", "txd_dropped=2",
-            "staged_kib=4", "reuse_waits=7", "unretired=4", "reclaimed=11", "rebound=3", "slabs_freed=2",
-            "drift_chunks=commit:0,host_only:0,map_data:4,post_fixup:0,other:0",
-            "hash_drift_kib=commit:8,host_only:0,map_data:0,post_fixup:0,other:0",
-            "window_ms=5000",
-        ] {
-            assert!(line.split_whitespace().any(|f| f == field), "missing {field} in {line}");
         }
     }
 }

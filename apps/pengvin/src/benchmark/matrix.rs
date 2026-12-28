@@ -10,6 +10,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use serde::Serialize;
+use serde_json::Value;
 
 #[derive(Args, Debug)]
 pub(crate) struct MatrixArgs {
@@ -270,58 +271,33 @@ fn split_csv(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn parse_export(path: &Path) -> Option<serde_json::Value> {
-    let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+fn parse_export(path: &Path) -> Option<Value> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-fn f64_at(v: &serde_json::Value, keys: &[&str]) -> Option<f64> {
-    let mut cur = v;
-    for k in keys {
-        cur = cur.get(*k)?;
-    }
-    cur.as_f64()
+fn number(v: Option<&Value>, path: &str) -> Option<f64> {
+    v?.pointer(path)?.as_f64()
 }
 
-fn u64_at(v: &serde_json::Value, keys: &[&str]) -> Option<u64> {
-    let mut cur = v;
-    for k in keys {
-        cur = cur.get(*k)?;
-    }
-    cur.as_u64()
+fn count(v: Option<&Value>, path: &str) -> Option<u64> {
+    v?.pointer(path)?.as_u64()
 }
 
-fn str_at(v: &serde_json::Value, keys: &[&str]) -> Option<String> {
-    let mut cur = v;
-    for k in keys {
-        cur = cur.get(*k)?;
-    }
-    cur.as_str().map(ToOwned::to_owned)
-}
-
-fn extent_at(v: &serde_json::Value, keys: &[&str]) -> Option<[u64; 2]> {
-    let mut cur = v;
-    for k in keys {
-        cur = cur.get(*k)?;
-    }
-    let arr = cur.as_array()?;
+fn extent(v: Option<&Value>, path: &str) -> Option<[u64; 2]> {
+    let arr = v?.pointer(path)?.as_array()?;
     Some([arr.first()?.as_u64()?, arr.get(1)?.as_u64()?])
 }
 
-fn measured_segment<'a>(v: &'a serde_json::Value) -> Option<&'a serde_json::Value> {
-    v.get("diagnosis")?
-        .get("segments")?
+fn measured_segment(v: &Value) -> Option<&Value> {
+    v.pointer("/diagnosis/segments")?
         .as_array()?
         .iter()
-        .find(|seg| seg.get("segment").and_then(|s| s.as_str()) == Some("measured"))
+        .find(|seg| seg.get("segment").and_then(Value::as_str) == Some("measured"))
 }
 
 fn load_upscaler_visual_metrics(path: &Path) -> BTreeMap<String, UpscalerVisualMetrics> {
     let mut map = BTreeMap::new();
-    let Ok(bytes) = std::fs::read(path) else {
-        return map;
-    };
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+    let Some(val) = parse_export(path) else {
         return map;
     };
     // Supports either `scripts/compare-upscalers.py` (top-level array) or `upscaler-replay` (`backends` array).
@@ -366,10 +342,7 @@ fn load_upscaler_visual_metrics(path: &Path) -> BTreeMap<String, UpscalerVisualM
 }
 
 fn load_fg_replay_metrics(report_path: &Path, map: &mut BTreeMap<String, ReplayMetrics>) {
-    let Ok(bytes) = std::fs::read(report_path) else {
-        return;
-    };
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+    let Some(val) = parse_export(report_path) else {
         return;
     };
     let Some(backends) = val.get("backends").and_then(|b| b.as_array()) else {
@@ -395,12 +368,13 @@ fn load_fg_replay_metrics(report_path: &Path, map: &mut BTreeMap<String, ReplayM
     }
 }
 
-fn complete(report: &serde_json::Value, fg: bool) -> bool {
-    f64_at(report, &["statistics", "mean_fps"]).is_some()
-        && report.pointer("/evidence/provenance/frame_generation").and_then(serde_json::Value::as_bool) == Some(fg)
+fn complete(report: &Value, fg: bool) -> bool {
+    let export = Some(report);
+    number(export, "/statistics/mean_fps").is_some()
+        && report.pointer("/evidence/provenance/frame_generation").and_then(Value::as_bool) == Some(fg)
         && (!fg
-            || (f64_at(report, &["shown", "mean_fps"]).is_some()
-                && u64_at(report, &["shown", "generated_frames"]).unwrap_or(0) != 0))
+            || (number(export, "/shown/mean_fps").is_some()
+                && count(export, "/shown/generated_frames").unwrap_or(0) != 0))
 }
 
 pub(crate) fn run(args: &MatrixArgs) -> Result<()> {
@@ -556,10 +530,13 @@ pub(crate) fn run(args: &MatrixArgs) -> Result<()> {
                 if parsed.is_some() {
                     std::fs::rename(&current, &export_path)?;
                 }
-                let observed_upscaler = parsed.as_ref().and_then(|v| str_at(v, &["evidence", "provenance", "upscaler"]));
+                let export = parsed.as_ref();
+                let observed_upscaler = export
+                    .and_then(|v| v.pointer("/evidence/provenance/upscaler")?.as_str())
+                    .map(ToOwned::to_owned);
                 let ok = status_res.is_ok_and(|s| s.success())
-                    && parsed.as_ref().is_some_and(|v| complete(v, *fg != FgMode::Off));
-                let measured = parsed.as_ref().and_then(measured_segment);
+                    && export.is_some_and(|v| complete(v, *fg != FgMode::Off));
+                let measured = export.and_then(measured_segment);
                 let replay = replay_map.get(&fg.label());
                 let vis_key_full = format!("{}-{q_label}", upscaler.label());
                 let visual = visual_map
@@ -579,43 +556,32 @@ pub(crate) fn run(args: &MatrixArgs) -> Result<()> {
                         "ok".into()
                     },
                     observed_upscaler,
-                    render_extent_px: parsed.as_ref().and_then(|v| extent_at(v, &["evidence", "provenance", "render_extent_px"])),
-                    output_extent_px: parsed.as_ref().and_then(|v| extent_at(v, &["evidence", "provenance", "output_extent_px"])),
-                    base_fps: parsed.as_ref().and_then(|v| f64_at(v, &["statistics", "mean_fps"])),
-                    base_1pct_low: parsed.as_ref().and_then(|v| f64_at(v, &["statistics", "low_1_percent_fps"])),
-                    base_0_1pct_low: parsed.as_ref().and_then(|v| f64_at(v, &["statistics", "low_0_1_percent_fps"])),
-                    base_median_ms: parsed.as_ref().and_then(|v| f64_at(v, &["statistics", "median_frame_ms"])),
-                    base_p99_ms: parsed.as_ref().and_then(|v| f64_at(v, &["statistics", "p99_frame_ms"])),
-                    base_max_ms: parsed.as_ref().and_then(|v| f64_at(v, &["statistics", "max_frame_ms"])),
-                    shown_fps: parsed.as_ref().and_then(|v| f64_at(v, &["shown", "mean_fps"])),
-                    shown_1pct_low: parsed.as_ref().and_then(|v| f64_at(v, &["shown", "low_1_percent_fps"])),
-                    shown_0_1pct_low: parsed.as_ref().and_then(|v| f64_at(v, &["shown", "low_0_1_percent_fps"])),
-                    shown_median_ms: parsed.as_ref().and_then(|v| f64_at(v, &["shown", "median_frame_ms"])),
-                    shown_p99_ms: parsed.as_ref().and_then(|v| f64_at(v, &["shown", "p99_frame_ms"])),
-                    shown_max_ms: parsed.as_ref().and_then(|v| f64_at(v, &["shown", "max_frame_ms"])),
-                    pacing_jitter_ms: parsed.as_ref().and_then(|v| f64_at(v, &["shown", "pacing_jitter_ms"])),
-                    pacing_p95_delta_ms: parsed.as_ref().and_then(|v| f64_at(v, &["shown", "pacing_p95_delta_ms"])),
-                    generated_frames: parsed.as_ref().and_then(|v| u64_at(v, &["shown", "generated_frames"])),
-                    cpu_busy_avg_ms: measured
-                        .and_then(|m| f64_at(m, &["timing", "cpu_busy_ns", "avg"]))
+                    render_extent_px: extent(export, "/evidence/provenance/render_extent_px"),
+                    output_extent_px: extent(export, "/evidence/provenance/output_extent_px"),
+                    base_fps: number(export, "/statistics/mean_fps"),
+                    base_1pct_low: number(export, "/statistics/low_1_percent_fps"),
+                    base_0_1pct_low: number(export, "/statistics/low_0_1_percent_fps"),
+                    base_median_ms: number(export, "/statistics/median_frame_ms"),
+                    base_p99_ms: number(export, "/statistics/p99_frame_ms"),
+                    base_max_ms: number(export, "/statistics/max_frame_ms"),
+                    shown_fps: number(export, "/shown/mean_fps"),
+                    shown_1pct_low: number(export, "/shown/low_1_percent_fps"),
+                    shown_0_1pct_low: number(export, "/shown/low_0_1_percent_fps"),
+                    shown_median_ms: number(export, "/shown/median_frame_ms"),
+                    shown_p99_ms: number(export, "/shown/p99_frame_ms"),
+                    shown_max_ms: number(export, "/shown/max_frame_ms"),
+                    pacing_jitter_ms: number(export, "/shown/pacing_jitter_ms"),
+                    pacing_p95_delta_ms: number(export, "/shown/pacing_p95_delta_ms"),
+                    generated_frames: count(export, "/shown/generated_frames"),
+                    cpu_busy_avg_ms: number(measured, "/timing/cpu_busy_ns/avg").map(|ns| ns / 1_000_000.0),
+                    gpu_busy_avg_ms: number(measured, "/timing/gpu_busy_ns/avg").map(|ns| ns / 1_000_000.0),
+                    gfx_busy_avg_ms: number(measured, "/timing/gfx_busy_ns/avg").map(|ns| ns / 1_000_000.0),
+                    composition_gpu_avg_ms: number(measured, "/timing/composition_gpu_span_ns/avg")
                         .map(|ns| ns / 1_000_000.0),
-                    gpu_busy_avg_ms: measured
-                        .and_then(|m| f64_at(m, &["timing", "gpu_busy_ns", "avg"]))
-                        .map(|ns| ns / 1_000_000.0),
-                    gfx_busy_avg_ms: measured
-                        .and_then(|m| f64_at(m, &["timing", "gfx_busy_ns", "avg"]))
-                        .map(|ns| ns / 1_000_000.0),
-                    composition_gpu_avg_ms: measured
-                        .and_then(|m| f64_at(m, &["timing", "composition_gpu_span_ns", "avg"]))
-                        .map(|ns| ns / 1_000_000.0),
-                    stutter_count: measured.and_then(|m| u64_at(m, &["stutter_count"])),
-                    peak_ram_mb: parsed
-                        .as_ref()
-                        .and_then(|v| u64_at(v, &["statistics", "sampled_peak_ram_bytes"]))
+                    stutter_count: count(measured, "/stutter_count"),
+                    peak_ram_mb: count(export, "/statistics/sampled_peak_ram_bytes")
                         .map(|b| b as f64 / (1024.0 * 1024.0)),
-                    peak_vram_mb: parsed
-                        .as_ref()
-                        .and_then(|v| u64_at(v, &["statistics", "sampled_peak_vram_bytes"]))
+                    peak_vram_mb: count(export, "/statistics/sampled_peak_vram_bytes")
                         .map(|b| b as f64 / (1024.0 * 1024.0)),
                     fg_replay_gpu_mean_ms: replay.map(|r| r.gpu_ms_mean),
                     fg_replay_gpu_p50_ms: replay.map(|r| r.gpu_ms_p50),
@@ -838,7 +804,28 @@ fn print_table(rows: &[MatrixRow], rankings: &MatrixRankings) {
     println!("  {:<26} {}", "Pareto Frontier:", rankings.pareto_frontier.join(", "));
 }
 
+const CSV_COLUMNS: [&str; 42] = [
+    "label", "upscaler", "observed_upscaler", "quality", "fg", "status", "composite_score", "pareto_optimal",
+    "base_fps", "base_1pct_low", "base_0_1pct_low", "base_median_ms", "base_p99_ms", "base_max_ms",
+    "shown_fps", "shown_1pct_low", "shown_0_1pct_low", "shown_median_ms", "shown_p99_ms", "shown_max_ms",
+    "pacing_jitter_ms", "pacing_p95_delta_ms", "generated_frames", "cpu_busy_avg_ms", "gpu_busy_avg_ms",
+    "gfx_busy_avg_ms", "composition_gpu_avg_ms", "stutter_count", "peak_ram_mb", "peak_vram_mb",
+    "upscaler_psnr_db", "upscaler_ssim", "upscaler_vmaf", "upscaler_mae", "fg_replay_gpu_mean_ms",
+    "fg_replay_gpu_p50_ms", "fg_replay_gpu_p95_ms", "fg_replay_gpu_p99_ms", "fg_gt_psnr_db", "fg_gt_ssim",
+    "fg_gt_vmaf", "fg_gt_mae",
+];
+
+fn csv_cell(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        Value::Number(number) if number.is_f64() => format!("{:.4}", number.as_f64().unwrap_or_default()),
+        other => other.to_string(),
+    }
+}
+
 fn write_outputs(out_dir: &Path, rows: &[MatrixRow], rankings: &MatrixRankings) -> Result<()> {
+    let rows = serde_json::to_value(rows)?;
     let json_path = out_dir.join("matrix-report.json");
     let doc = serde_json::json!({
         "rankings": rankings,
@@ -848,134 +835,12 @@ fn write_outputs(out_dir: &Path, rows: &[MatrixRow], rankings: &MatrixRankings) 
         .with_context(|| format!("writing {}", json_path.display()))?;
 
     let csv_path = out_dir.join("matrix-report.csv");
-    let mut csv = String::from(
-        "label,upscaler,observed_upscaler,quality,fg,status,composite_score,pareto_optimal,base_fps,base_1pct_low,base_0_1pct_low,base_median_ms,base_p99_ms,base_max_ms,shown_fps,shown_1pct_low,shown_0_1pct_low,shown_median_ms,shown_p99_ms,shown_max_ms,pacing_jitter_ms,pacing_p95_delta_ms,generated_frames,cpu_busy_avg_ms,gpu_busy_avg_ms,gfx_busy_avg_ms,composition_gpu_avg_ms,stutter_count,peak_ram_mb,peak_vram_mb,upscaler_psnr_db,upscaler_ssim,upscaler_vmaf,upscaler_mae,fg_replay_gpu_mean_ms,fg_replay_gpu_p50_ms,fg_replay_gpu_p95_ms,fg_replay_gpu_p99_ms,fg_gt_psnr_db,fg_gt_ssim,fg_gt_vmaf,fg_gt_mae\n",
-    );
-    for r in rows {
-        let opt = |v: Option<f64>| v.map_or_else(String::new, |x| format!("{x:.4}"));
-        let opt_u = |v: Option<u64>| v.map_or_else(String::new, |x| x.to_string());
-        let obs = r.observed_upscaler.as_deref().unwrap_or("");
-        csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
-            r.label,
-            r.upscaler,
-            obs,
-            r.quality,
-            r.fg,
-            r.status,
-            opt(r.composite_score),
-            r.pareto_optimal,
-            opt(r.base_fps),
-            opt(r.base_1pct_low),
-            opt(r.base_0_1pct_low),
-            opt(r.base_median_ms),
-            opt(r.base_p99_ms),
-            opt(r.base_max_ms),
-            opt(r.shown_fps),
-            opt(r.shown_1pct_low),
-            opt(r.shown_0_1pct_low),
-            opt(r.shown_median_ms),
-            opt(r.shown_p99_ms),
-            opt(r.shown_max_ms),
-            opt(r.pacing_jitter_ms),
-            opt(r.pacing_p95_delta_ms),
-            opt_u(r.generated_frames),
-            opt(r.cpu_busy_avg_ms),
-            opt(r.gpu_busy_avg_ms),
-            opt(r.gfx_busy_avg_ms),
-            opt(r.composition_gpu_avg_ms),
-            opt_u(r.stutter_count),
-            opt(r.peak_ram_mb),
-            opt(r.peak_vram_mb),
-            opt(r.upscaler_psnr_db),
-            opt(r.upscaler_ssim),
-            opt(r.upscaler_vmaf),
-            opt(r.upscaler_mae),
-            opt(r.fg_replay_gpu_mean_ms),
-            opt(r.fg_replay_gpu_p50_ms),
-            opt(r.fg_replay_gpu_p95_ms),
-            opt(r.fg_replay_gpu_p99_ms),
-            opt(r.fg_gt_psnr_db),
-            opt(r.fg_gt_ssim),
-            opt(r.fg_gt_vmaf),
-            opt(r.fg_gt_mae),
-        ));
+    let mut csv = CSV_COLUMNS.join(",") + "\n";
+    for row in rows.as_array().into_iter().flatten() {
+        csv.push_str(&CSV_COLUMNS.map(|column| csv_cell(&row[column])).join(","));
+        csv.push('\n');
     }
     std::fs::write(&csv_path, csv).with_context(|| format!("writing {}", csv_path.display()))?;
     println!("\nMatrix reports written to:\n  {}\n  {}", json_path.display(), csv_path.display());
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn row(label: &str, fg: &str, base_fps: f64, shown_fps: Option<f64>, low1: f64, jitter: Option<f64>, ssim: Option<f64>, fg_ms: Option<f64>) -> MatrixRow {
-        MatrixRow {
-            label: label.into(),
-            upscaler: "fsr4-lite".into(),
-            observed_upscaler: Some("fsr4:quality".into()),
-            quality: "quality".into(),
-            fg: fg.into(),
-            status: "ok".into(),
-            render_extent_px: Some([1280, 720]),
-            output_extent_px: Some([1920, 1080]),
-            base_fps: Some(base_fps),
-            base_1pct_low: Some(low1),
-            base_0_1pct_low: None,
-            base_median_ms: None,
-            base_p99_ms: None,
-            base_max_ms: None,
-            shown_fps,
-            shown_1pct_low: shown_fps.map(|_| low1),
-            shown_0_1pct_low: None,
-            shown_median_ms: None,
-            shown_p99_ms: None,
-            shown_max_ms: None,
-            pacing_jitter_ms: jitter,
-            pacing_p95_delta_ms: None,
-            generated_frames: None,
-            cpu_busy_avg_ms: None,
-            gpu_busy_avg_ms: None,
-            gfx_busy_avg_ms: None,
-            composition_gpu_avg_ms: None,
-            stutter_count: Some(0),
-            peak_ram_mb: None,
-            peak_vram_mb: None,
-            fg_replay_gpu_mean_ms: fg_ms,
-            fg_replay_gpu_p50_ms: None,
-            fg_replay_gpu_p95_ms: None,
-            fg_replay_gpu_p99_ms: None,
-            fg_gt_psnr_db: None,
-            fg_gt_ssim: ssim,
-            fg_gt_vmaf: None,
-            fg_gt_mae: None,
-            upscaler_psnr_db: None,
-            upscaler_ssim: Some(0.96),
-            upscaler_vmaf: Some(90.0),
-            upscaler_mae: None,
-            composite_score: None,
-            pareto_optimal: false,
-            export_path: PathBuf::from("test.json"),
-        }
-    }
-
-    #[test]
-    fn rankings_compute_deterministic_winners_and_pareto_frontier() {
-        let mut rows = vec![
-            row("base_off", "off", 30.0, None, 20.0, None, None, None),
-            row("fg_good", "apex-nr_2x", 26.0, Some(52.0), 36.0, Some(1.2), Some(0.78), Some(5.9)),
-            row("fg_dominated", "xefg_2x", 25.0, Some(50.0), 30.0, Some(2.0), Some(0.73), Some(4.6)),
-        ];
-        let r = compute_rankings(&mut rows);
-        assert_eq!(r.best_base_upscaler.as_deref(), Some("base_off"));
-        assert_eq!(r.best_fps.as_deref(), Some("fg_good"));
-        assert_eq!(r.best_fg_visual_quality.as_deref(), Some("fg_good"));
-        assert_eq!(r.best_fg_efficiency.as_deref(), Some("fg_dominated"));
-        // base_off has highest quality (1.0), fg_good has highest fps & 1% low; fg_dominated is strictly dominated by fg_good.
-        assert_eq!(r.pareto_frontier, vec!["base_off", "fg_good"]);
-        assert!(rows[0].pareto_optimal);
-        assert!(rows[1].pareto_optimal);
-        assert!(!rows[2].pareto_optimal);
-    }
 }

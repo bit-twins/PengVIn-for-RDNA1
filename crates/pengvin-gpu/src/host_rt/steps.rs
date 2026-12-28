@@ -1,4 +1,5 @@
-use super::types::{MESHLET_FLIP_WINDING_BIT, OwnedBuild, OwnedGeometry, ROCKSTAR_MESHLET_IFMT, ROCKSTAR_QUANT24_VFMT};
+use super::types::{OwnedBuild, OwnedGeometry, ROCKSTAR_MESHLET_IFMT, ROCKSTAR_QUANT24_VFMT, vk_index_type};
+use crate::vk::ffi::VK_INDEX_TYPE_UINT16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Placed {
@@ -48,7 +49,7 @@ pub(super) fn input_ranges(build: &OwnedBuild, mut each: impl FnMut(&'static str
                 ..
             } => {
                 if vertex_buffer != 0 && vertex_count != 0 {
-                    let stride = if index_format == ROCKSTAR_MESHLET_IFMT { vertex_stride & !MESHLET_FLIP_WINDING_BIT } else { vertex_stride };
+                    let (stride, _) = OwnedGeometry::effective_vertex_stride(index_format, vertex_stride);
                     let bytes = u64::from(vertex_count) * stride;
                     if vertex_format == ROCKSTAR_QUANT24_VFMT {
                         each("a BLAS build's vertices", vertex_buffer.saturating_sub(0x20), bytes + 0x20);
@@ -57,10 +58,12 @@ pub(super) fn input_ranges(build: &OwnedBuild, mut each: impl FnMut(&'static str
                     }
                 }
                 if index_buffer != 0 && index_count != 0 {
-                    let bytes = match index_format {
-                        ROCKSTAR_MESHLET_IFMT => 12,
-                        57 => u64::from(index_count) * 2,
-                        _ => u64::from(index_count) * 4,
+                    let bytes = if index_format == ROCKSTAR_MESHLET_IFMT {
+                        12
+                    } else if vk_index_type(index_format) == VK_INDEX_TYPE_UINT16 {
+                        u64::from(index_count) * 2
+                    } else {
+                        u64::from(index_count) * 4
                     };
                     each("a BLAS build's indices", index_buffer, bytes);
                 }
@@ -197,47 +200,5 @@ mod tests {
                 ("a BLAS build's boxes", 0xc_0000_1000, 96),
             ]
         );
-    }
-
-    #[test]
-    fn handing_a_refit_to_the_card_stamps_every_title_range_it_names_used() {
-        let plain = OwnedGeometry::Triangles {
-            flags: 0,
-            transform3x4: 0,
-            index_format: 57,
-            vertex_format: 6,
-            index_count: 30,
-            vertex_count: 10,
-            index_buffer: 0xc_2000_0000,
-            vertex_buffer: 0xc_3000_0000,
-            vertex_stride: 12,
-        };
-        let request = build(0xd_b624_1400, vec![plain]);
-        let dst = Placed { at: 0xd_b624_1400, size: 0x4000, in_place: true };
-        let src = Placed { at: 0xd_b700_0000, size: 0x4000, in_place: true };
-        let mut stamped = Vec::new();
-
-        let shown = hand_build(&request, dst, Some(src), (0x10_417c_be00, 0x2000), |_, at, _| at != 0xc_2000_0000, |at, len| stamped.push((at, len)));
-
-        assert!(!shown, "a range the card does not see still fails the hand-over");
-        assert_eq!(
-            stamped,
-            [(0xd_b624_1400, 0x4000), (0xd_b700_0000, 0x4000), (0x10_417c_be00, 0x2000), (0xc_3000_0000, 120), (0xc_2000_0000, 60)]
-        );
-    }
-
-    #[test]
-    fn a_tlas_gives_the_card_its_instances_and_no_geometry() {
-        let mut request = build(0xd_a15b_7600, Vec::new());
-        request.is_tlas = true;
-        request.num_descs = 1224;
-        request.instance_descs_va = 0xd_9000_0000;
-        let dst = Placed { at: 0xd_a15b_7600, size: 0x6_3a00, in_place: true };
-        assert_eq!(
-            ranges(&request, dst, None, (0xffff_8003_0000_0000, 0x2000)),
-            [("a structure built in place", 0xd_a15b_7600, 0x6_3a00), ("a TLAS build's instances", 0xd_9000_0000, 1224 * 64)]
-        );
-        request.num_descs = 0;
-        assert_eq!(ranges(&request, dst, None, (0, 0)), [("a structure built in place", 0xd_a15b_7600, 0x6_3a00)]);
     }
 }

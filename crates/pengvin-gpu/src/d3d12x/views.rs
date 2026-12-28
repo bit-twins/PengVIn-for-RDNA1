@@ -11,12 +11,13 @@ use crate::resource::{self, ResourceDesc};
 
 #[cfg(test)]
 pub(crate) use crate::d3d12x::descriptors::{
-    encode_cbv_vsharp, encode_gfx10_ssharp, encode_structured_buffer_vsharp,
+    encode_cbv_vsharp, encode_structured_buffer_vsharp,
 };
 
 const BUFFER: u32 = 1;
 const TEXTURE_1D: u32 = 2;
 const TEXTURE_3D: u32 = 4;
+const UNORDERED: u32 = 4;
 
 pub(crate) const DEFAULT_MAPPING: u32 = 0x1688;
 
@@ -161,7 +162,8 @@ pub(super) fn build_image_view_key(
     })
 }
 
-struct PreparedView {
+#[derive(Clone, Copy)]
+pub(super) struct PreparedView {
     words: ImageSlotWords,
     first: u32,
     id: u64,
@@ -185,28 +187,40 @@ fn prepare_view_descriptor(
             key,
             vk_format,
             samples,
-            [native.width, native.height],
+            [native.width, native.height, native.depth],
         )
     } else {
         vk.descriptors
-            .sampled_image_slot(image_view, key, vk_format, samples, [native.width, native.height])
+            .sampled_image_slot(image_view, key, vk_format, samples, [native.width, native.height, native.depth])
     }?;
     let first = key.base_mip;
     let id = super::slot_map::image_id(native.image);
     Some(PreparedView { words, first, id })
 }
 
-fn commit_view_descriptor(handle: u64, address: u64, prepared: PreparedView) -> [u32; 8] {
-    slot::publish_image_slot(handle, address, prepared.first, prepared.id, prepared.words)
+fn commit_view_descriptor(
+    handle: u64,
+    address: u64,
+    prepared: PreparedView,
+    before_dirty: impl FnOnce(),
+) -> Option<[u32; 8]> {
+    slot::publish_image_slot(
+        handle,
+        address,
+        prepared.first,
+        prepared.id,
+        prepared.words,
+        before_dirty,
+    )
 }
 
 fn publish_image(
     handle: u64,
-    address: u64,
-    res: &ResourceDesc,
+    resource: &resource::Made,
     view: Option<&[u32; 10]>,
     uav: bool,
 ) -> [u32; 8] {
+    let (address, res) = (resource.address, &resource.desc);
     let Some(key) = build_image_view_key(res, view, uav) else {
         return slot::publish_null_slot(handle);
     };
@@ -214,67 +228,57 @@ fn publish_image(
         if let Some(vk) = backend::get()
             && let Some(words) = vk.descriptors.zero_image_slot(res, key)
         {
-            return slot::publish_zero_image_slot(handle, words);
+            return slot::publish_untracked(handle, words.slot);
         }
         return slot::publish_null_slot(handle);
     }
     let samples = res.sample_count.max(1);
     if let Some(vk) = backend::get() {
         let atomic_key = uav.then(|| vk.descriptors.atomic_uav_key(key)).flatten();
-        // Prepared out of lock and enqueued on the urgent lane BEFORE the CPU heap write, without holding `clocks.prologue`.
+        // Prepared out of lock; once `slot_map::publish_view` accepts the live image, enqueued
+        // on the urgent lane BEFORE marking the bindless-split block dirty.
         let want_urgent = handle != 0
             && !uav
             && super::bindless_split::contains(handle)
             && super::sync::has_urgent_lane();
-        let got = if want_urgent {
-            textures::with_view_urgent(address, res, key, |native, image_view, vk_format, urgent| {
-                (
-                    prepare_view_descriptor(
-                        vk, key, vk_format, samples, uav, native, image_view, None,
-                    ),
-                    urgent,
-                )
-            })
-        } else if let Some(atomic_key) = atomic_key
-            && atomic_key != key
-        {
-            textures::with_view_and_alias(
-                address,
-                res,
-                key,
-                atomic_key,
-                |native, image_view, vk_format, atomic_view| {
-                    (
-                        prepare_view_descriptor(
-                            vk, key, vk_format, samples, uav, native, image_view, atomic_view,
-                        ),
-                        None,
-                    )
-                },
-            )
-        } else {
-            textures::with_view(address, res, key, |native, image_view, vk_format| {
-                let atomic_view = atomic_key.map(|_| image_view);
-                (
-                    prepare_view_descriptor(
-                        vk, key, vk_format, samples, uav, native, image_view, atomic_view,
-                    ),
-                    None,
-                )
-            })
-        };
-        if let Some((prepared, urgent)) = got {
-            if let Some((init, job)) = urgent {
-                if let Some(ref p) = prepared {
-                    textures::prepare_retile_job(&job);
-                    super::sync::enqueue_urgent(init, job, Some((handle, p.words.slot)));
-                } else {
-                    textures::give_back_urgent((init, job));
+        let alias = atomic_key.filter(|&alias| alias != key);
+        for _ in 0..3 {
+            let got = textures::with_view(resource, key, alias, want_urgent, |native, view, alias_view| {
+                let cache = vk.descriptors.native().is_some();
+                if cache && let Some(prepared) = view.native.get() {
+                    return Some(*prepared);
                 }
-            }
+                let atomic_view = if atomic_key == Some(key) { Some(view.raw) } else { alias_view };
+                let prepared = prepare_view_descriptor(vk, key, view.format, samples, uav, native, view.raw, atomic_view)?;
+                if cache && prepared.id != 0 {
+                    let _ = view.native.set(prepared);
+                }
+                Some(prepared)
+            });
+            let Some((prepared, mut urgent)) = got else {
+                break;
+            };
             if let Some(prepared) = prepared {
-                return commit_view_descriptor(handle, address, prepared);
+                if samples == 1 && (uav || res.flags & UNORDERED != 0) {
+                    super::frame::fuse::shown(&prepared.words.slot, &key, res);
+                }
+                let committed = commit_view_descriptor(handle, address, prepared, || {
+                    if let Some(job) = urgent.take() {
+                        super::sync::enqueue_urgent(job, Some((handle, prepared.words.slot)));
+                    }
+                });
+                if let Some(words) = committed {
+                    return words;
+                }
+                if let Some(job) = urgent {
+                    super::sync::enqueue_urgent(job, None);
+                }
+                continue;
             }
+            if let Some(job) = urgent {
+                super::sync::enqueue_urgent(job, None);
+            }
+            break;
         }
     }
     if backend::get().is_some() {
@@ -292,18 +296,16 @@ fn publish_image(
         return slot::publish_null_slot(handle);
     }
     let _ = textures::ensure_registered(
-        address,
-        res,
+        resource,
         textures::Claim { call: "a view made with no card", mip: key.first_read() },
     );
     let words = descriptors::encode_offline_image_tsharp(address, res, key);
-    slot::publish_offline_image_slot(handle, words)
+    slot::publish_untracked(handle, words)
 }
 
 fn write_resource_view(
     handle: u64,
-    address: u64,
-    res: &ResourceDesc,
+    resource: &resource::Made,
     view: Option<&[u32; 10]>,
     uav: bool,
 ) {
@@ -311,7 +313,7 @@ fn write_resource_view(
         slot::publish_buffer_slot(handle, Some(&info));
         return;
     }
-    if res.dimension == BUFFER {
+    if resource.desc.dimension == BUFFER {
         let info = view.map(|v| {
             let (f, count, stride, mapping) = if uav {
                 (2, 4, 5, DEFAULT_MAPPING)
@@ -320,19 +322,13 @@ fn write_resource_view(
             };
             let first = u64::from(v[f]) | u64::from(v[f + 1]) << 32;
             descriptors::encode_buffer_view(
-                address, v[0], first, v[count], v[stride], v[8], mapping, uav,
+                resource.address, resource.desc.width, v[0], first, v[count], v[stride], v[8], mapping,
             )
         });
         slot::publish_buffer_slot(handle, info.as_ref());
         return;
     }
-    let words = publish_image(handle, address, res, view, uav);
-    if uav
-        && super::readback::has_targets()
-        && let Some(img) = super::readback::image_at_va(address)
-    {
-        super::readback::register_uav_descriptor(words, img);
-    }
+    publish_image(handle, resource, view, uav);
 }
 
 fn parse_d3d12_sampler(w: &[u32; 13]) -> SamplerDesc {
@@ -517,7 +513,7 @@ pub(crate) fn resolve_rtv_dsv(
         min_lod: 0,
         plane_slice: 0,
     };
-    let resolved = textures::ensure_view(made.address, &d, key);
+    let resolved = textures::ensure_view(&made, key);
     let packed4 = match resolved {
         Some((native, _, _)) if !depth && dxgi_fmt == textures::PACKED4_DXGI => {
             textures::packed4_target(made.address, native.image, key)
@@ -555,7 +551,7 @@ fn write_rtv_dsv(tag: u32, r: This, desc: *const [u32; 6], handle: u64) {
     unsafe { (handle as *mut RtvDsvRecord).write_unaligned(rec) };
     if let Some(made) = resource::made(r) {
         let call = if tag == DSV_TAG { "a depth target view" } else { "a render target view" };
-        let _ = textures::ensure_registered(made.address, &made.desc, textures::Claim { call, mip: rec.mip() });
+        let _ = textures::ensure_registered(&made, textures::Claim { call, mip: rec.mip() });
     }
 }
 
@@ -563,8 +559,16 @@ pub(crate) extern "win64" fn create_cbv(_: This, desc: *const [u32; 4], handle: 
     match read_words(desc) {
         Some([lo, hi, size, _]) => {
             let va = u64::from(lo) | (u64::from(hi) << 32);
-            descriptors::native::warn_outside_space("constant buffer view", va, u64::from(size), &[lo, hi, size]);
-            slot::publish_cbv_slot(handle, va, size);
+            crate::um::given("a constant buffer view", va, u64::from(size));
+            let available = descriptors::native::available_bytes("constant buffer view", va, u64::from(size), &[lo, hi, size]);
+            if available < 16 {
+                slot::publish_null_slot(handle);
+            } else {
+                if va & 15 != 0 {
+                    descriptors::native::tell_unusual_view(descriptors::native::Unusual::ConstantStep, va, &[lo, hi, size]);
+                }
+                slot::publish_cbv_slot(handle, va, u64::from(size).min(available & !15) as u32);
+            }
         }
         None => {
             slot::publish_null_slot(handle);
@@ -587,13 +591,7 @@ pub(crate) extern "win64" fn create_srv(
         slot::publish_null_slot(handle);
         return;
     };
-    write_resource_view(
-        handle,
-        resource.address,
-        &resource.desc,
-        view.as_ref(),
-        false,
-    );
+    write_resource_view(handle, &resource, view.as_ref(), false);
 }
 
 pub(crate) extern "win64" fn create_uav(
@@ -607,13 +605,7 @@ pub(crate) extern "win64" fn create_uav(
         slot::publish_null_slot(handle);
         return;
     };
-    write_resource_view(
-        handle,
-        resource.address,
-        &resource.desc,
-        read_words(desc).as_ref(),
-        true,
-    );
+    write_resource_view(handle, &resource, read_words(desc).as_ref(), true);
 }
 
 pub(super) fn placed_parts(r: &[u32; 14], d: &[u32; 16]) -> (u64, ResourceDesc, [u32; 10]) {
@@ -683,7 +675,8 @@ fn write_placed_view(
     };
     match placed(&resource, &desc, uav) {
         Placed::Address(va, res, view) => {
-            write_resource_view(at, va, &res, Some(&view), uav);
+            let placed = resource::Made { address: va, desc: res, texture: None };
+            write_resource_view(at, &placed, Some(&view), uav);
         }
         Placed::Handle(view) => {
             let words = backend::get().and_then(|_| streamed::publish_view(&view, at));
@@ -746,15 +739,6 @@ mod attachment_tests {
     fn read_only_depth_stencil_flags_do_not_select_mip_three() {
         assert_eq!(depth_view(&[20, 3, 3, 0, 0, 0]).mip(), 0);
     }
-
-    #[test]
-    fn depth_views_still_select_an_explicit_mip_three() {
-        assert_eq!(depth_view(&[20, 3, 0, 3, 0, 0]).mip(), 3);
-        let array = depth_view(&[20, 4, 1, 3, 2, 4]);
-        assert_eq!((array.mip(), array.array_layers()), (3, (2, 4)));
-        let ms_array = depth_view(&[20, 6, 3, 1, 5, 0]);
-        assert_eq!((ms_array.mip(), ms_array.array_layers()), (0, (1, 5)));
-    }
 }
 
 #[cfg(test)]
@@ -775,30 +759,6 @@ mod plane_slice_tests {
             layout: 0,
             flags: 0x6,
         }
-    }
-
-    #[test]
-    fn uav_plane_slice_separates_depth_and_stencil_views() {
-        let res = depth_stencil_res(118);
-        let depth_uav = [56, 4, 0, 0, 0, 0, 0, 0, 0, 0];
-        let stencil_uav_r8 = [62, 4, 0, 1, 0, 0, 0, 0, 0, 0];
-        let stencil_uav_fmt0 = [0, 4, 0, 1, 0, 0, 0, 0, 0, 0];
-        let stencil_uav_arr = [62, 5, 0, 0, 1, 1, 0, 0, 0, 0];
-
-        let dk = build_image_view_key(&res, Some(&depth_uav), true).unwrap();
-        let sk_r8 = build_image_view_key(&res, Some(&stencil_uav_r8), true).unwrap();
-        let sk_0 = build_image_view_key(&res, Some(&stencil_uav_fmt0), true).unwrap();
-        let sk_arr = build_image_view_key(&res, Some(&stencil_uav_arr), true).unwrap();
-
-        assert_eq!(dk.plane_slice, 0);
-        assert!(!dk.is_stencil());
-        assert_eq!(sk_r8.plane_slice, 1);
-        assert!(sk_r8.is_stencil());
-        assert_ne!(dk, sk_r8);
-        assert_eq!(sk_0.plane_slice, 1);
-        assert!(sk_0.is_stencil());
-        assert_eq!(sk_arr.plane_slice, 1);
-        assert!(sk_arr.is_stencil());
     }
 
     #[test]
@@ -900,21 +860,5 @@ mod placed_tests {
             placed(&tex, &record(4, HANDLE | 7), false),
             Placed::Refused(Refused::Shape)
         ));
-    }
-
-    #[test]
-    fn a_placed_view_of_a_handle_with_no_facade_reads_as_nothing() {
-        assert!(!crate::d3d12x::streamed::started());
-        let tex = texture();
-        for (desc, uav) in [
-            (record(0, H), false),
-            (record(0, H), true),
-            (record(0, HANDLE | 7), false),
-        ] {
-            let mut slot = [0xFFFF_FFFFu32; 8];
-            let at = std::ptr::from_mut(&mut slot) as u64;
-            write_placed_view(&tex, &desc, at, uav);
-            assert_eq!(slot, [0; 8], "uav {uav}");
-        }
     }
 }

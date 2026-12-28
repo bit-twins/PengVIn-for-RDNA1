@@ -115,15 +115,21 @@ impl Checkpoint {
     pub fn clear(&self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+    fn seed(&self) -> PathBuf {
+        self.0.join("seed")
+    }
+    fn unseeded(&self, exp: &model::Experiment) -> bool {
+        exp.settings.cache == Policy::Incremental && !self.seed().is_dir()
+    }
     pub fn completed(&self, exp: &model::Experiment) -> usize {
-        if exp.settings.cache == Policy::Incremental && !self.0.join("seed").is_dir() {
+        if self.unseeded(exp) {
             return 0;
         }
         let mut count = [0];
         File::open(self.0.join("completed"))
             .and_then(|mut f| f.read_exact(&mut count))
             .ok()
-            .map_or(0, |_| usize::from(count[0]).min(exp.plan.sequence().len()))
+            .map_or(0, |_| usize::from(count[0]).min(exp.plan.order.len()))
     }
     fn restore(&self, exp: &model::Experiment, result: &mut Execution) -> Result<usize> {
         let path = self.0.join("completed");
@@ -140,19 +146,17 @@ impl Checkpoint {
         if prior.issue(exp).is_some() {
             return Ok(0);
         }
-        let prep_only =
-            exp.settings.mode() == Mode::Compilation || exp.settings.scenario == Scenario::Device;
         ensure!(
-            passes <= exp.plan.sequence().len()
+            passes <= exp.plan.order.len()
                 && passes
-                    == if prep_only {
-                        prior.preparations.len()
-                    } else {
+                    == if exp.settings.launches_title() {
                         prior.measurements.len()
+                    } else {
+                        prior.preparations.len()
                     },
             "Incomplete checkpoint"
         );
-        if exp.settings.cache == Policy::Incremental && !self.0.join("seed").is_dir() {
+        if self.unseeded(exp) {
             return Ok(0);
         }
         *result = prior;
@@ -171,7 +175,7 @@ impl Checkpoint {
     }
 }
 pub(super) struct Build {
-    pub(super) radv: Option<crate::radv::Artifact>,
+    pub(super) mesa: Option<crate::mesa::Artifact>,
     pub(super) binary: PathBuf,
     hash: String,
     revision: String,
@@ -179,21 +183,12 @@ pub(super) struct Build {
 impl Build {
     fn read(path: &Path) -> Result<Self> {
         let binary = path.join("pengvin");
-        let mut exe = regular(&binary, BINARY_BYTES)?;
-        let mut magic = [0; 4];
-        exe.read_exact(&mut magic)?;
-        ensure!(&magic == b"\x7fELF", "invalid executable");
-        let hash = blake3::Hasher::new()
-            .update(&magic)
-            .update_reader(exe)?
-            .finalize()
-            .to_hex()
-            .to_string();
+        let hash = elf_digest(&binary, BINARY_BYTES, "invalid executable")?;
         let mut revision = String::new();
         regular(&path.join("revision"), 40)?.read_to_string(&mut revision)?;
         ensure!(model::hex(&revision, 40), "invalid local build revision");
         Ok(Self {
-            radv: None,
+            mesa: None,
             binary,
             hash,
             revision,
@@ -265,6 +260,19 @@ pub(crate) fn regular(path: &Path, limit: u64) -> Result<File> {
         "invalid output file"
     );
     Ok(file)
+}
+
+pub(crate) fn elf_digest(path: &Path, limit: u64, invalid: &'static str) -> Result<String> {
+    let mut file = regular(path, limit)?;
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic)?;
+    ensure!(&magic == b"\x7fELF", invalid);
+    Ok(blake3::Hasher::new()
+        .update(&magic)
+        .update_reader(file)?
+        .finalize()
+        .to_hex()
+        .to_string())
 }
 
 async fn cancellable<T>(
@@ -380,9 +388,9 @@ impl Executor {
                 let config = self.profile.benchmark_config(exp, &settings)?;
                 let driver = exp
                     .settings
-                    .radv
+                    .mesa
                     .as_ref()
-                    .map_or_else(String::new, |r| r.key(i));
+                    .map_or_else(String::new, |r| r.build_key(i));
                 Ok(model::digest(&serde_json::to_vec(&(
                     &self.device,
                     driver,
@@ -458,8 +466,8 @@ impl Executor {
         storage::folder(&folder)?;
         let cached = folder.join(content);
         *failure = Some(Failure::Build);
-        let driver = input.experiment.settings.radv.as_ref();
-        let mut radv = driver.and_then(|p| p.cached(which));
+        let driver = input.experiment.settings.mesa.as_ref();
+        let mut mesa = driver.and_then(|p| p.cached(which));
         let mut existing = Build::read(&cached).ok().filter(|build| {
             build.revision == *content
                 && fs::read_to_string(cached.join("checksum")).is_ok_and(|text| text == build.hash)
@@ -468,10 +476,10 @@ impl Executor {
             let _ = File::open(&build.binary)
                 .and_then(|f| f.set_modified(std::time::SystemTime::now()));
         }
-        if (driver.is_none() || radv.is_some())
+        if (driver.is_none() || mesa.is_some())
             && let Some(mut build) = existing.take()
         {
-            build.radv = radv;
+            build.mesa = mesa;
             return Ok(build);
         }
         *failure = Some(Failure::Source);
@@ -487,7 +495,7 @@ impl Executor {
         let scratch = tempfile::tempdir_in(storage::cache())
             .context(SourceIssue("Could not create a temporary build folder"))?;
         let work = scratch.path();
-        source::unpack(work, base, delta, &bytes)
+        source::unpack(work, base, delta, &bytes, input.experiment.min_protocol)
             .context(SourceIssue("Could not unpack the source changes"))?;
         let extract = sandbox::extract(work, self.profile.compile_keep_free)
             .context(SourceIssue("Could not prepare the source sandbox"))?;
@@ -498,19 +506,19 @@ impl Executor {
             "The extracted source did not pass verification",
         ))?;
         if let Some(plan) = driver
-            && radv.is_none()
+            && mesa.is_none()
         {
             *failure = Some(Failure::Driver);
             progress(Stage::BuildingDriver, which + 1, builds.len(), None);
             let started = Instant::now();
-            radv = Some(
+            mesa = Some(
                 plan.build(which, &self.profile, &work.join("src"), cancel)
                     .await?,
             );
-            times.record("radv", millis(started));
+            times.record("driver", millis(started));
         }
         if let Some(mut build) = existing {
-            build.radv = radv;
+            build.mesa = mesa;
             scratch.close()?;
             return Ok(build);
         }
@@ -554,7 +562,7 @@ impl Executor {
         scratch.close()?;
         times.record("build", millis(started));
         let mut build = Build::read(&cached)?;
-        build.radv = radv;
+        build.mesa = mesa;
         Ok(build)
     }
     pub async fn execute(
@@ -563,15 +571,7 @@ impl Executor {
         mut cancel: watch::Receiver<bool>,
         mut progress: impl FnMut(Stage, usize, usize, Option<Tasks>),
     ) -> Execution {
-        let mut result = Execution {
-            stopped: None,
-            build_log: None,
-            traces: vec![],
-            preparations: Vec::new(),
-            measurements: Vec::new(),
-            outcome: Outcome::Failed,
-            failure: Some(Failure::Source),
-        };
+        let mut result = Execution::failed(Failure::Source, None);
         let mut last = None;
         let mut report = |stage, step, total, tasks| {
             last = Some((stage, step));
@@ -616,14 +616,9 @@ impl Executor {
             && let Some((stage, step)) = last
         {
             let mut stopped = model::Stopped::at(exp, stage, step);
-            let per_pass = if exp.settings.collect.contains(&Collector::Allocations) {
-                2
-            } else {
-                1
-            };
             let trace = result
                 .traces
-                .get((step - 1) * per_pass..)
+                .get((step - 1) * exp.settings.traces_per_pass()..)
                 .and_then(|traces| traces.last())
                 .filter(|t| stage == Stage::Benchmarking && t.variant == stopped.variant);
             stopped.end = trace.map(|t| t.end);
@@ -674,7 +669,7 @@ impl Executor {
             Some(c) => c.save(passes, result),
             None => Ok(()),
         };
-        if resume == exp.plan.sequence().len() {
+        if resume == exp.plan.order.len() {
             return Ok(());
         }
         let story = if let Some(payload) = &exp.save {
@@ -698,7 +693,7 @@ impl Executor {
         let view = view.path();
         result.failure = Some(Failure::Build);
         let mut times = crate::cache::Times::read(&self.hardware);
-        let remaining = &exp.plan.sequence()[resume..];
+        let remaining = &exp.plan.order[resume..];
         let mut builds = std::collections::HashMap::new();
         for &index in remaining {
             if builds.contains_key(&index) {
@@ -716,8 +711,8 @@ impl Executor {
                 .await?;
             builds.insert(index, build);
         }
-        if let Some(plan) = &exp.settings.radv {
-            crate::radv::prune(plan);
+        if let Some(plan) = &exp.settings.mesa {
+            crate::mesa::prune(plan);
         }
         self.prune(
             &snapshots
@@ -727,9 +722,11 @@ impl Executor {
         );
         let mode = exp.settings.mode();
         let study = &exp.settings;
-        let order = exp.plan.sequence();
-        let configs = (0..snapshots.len())
-            .map(|v| self.profile.benchmark_config(exp, &exp.config(v)))
+        let order = &exp.plan.order;
+        let configs = exp
+            .configs()
+            .iter()
+            .map(|config| self.profile.benchmark_config(exp, config))
             .collect::<Result<Vec<_>>>()?;
         let runner = |v: usize| Runner {
             view,
@@ -741,7 +738,8 @@ impl Executor {
                 Some(Precompile::First) => true,
                 Some(Precompile::All | Precompile::Off) => false,
                 None => {
-                    mode == Mode::FirstUse || (mode == Mode::Performance && self.profile.nvidia)
+                    mode == Mode::FirstUse
+                        || (mode == Mode::Performance && self.hardware.vendor == model::Vendor::Nvidia)
                 }
             },
             timeout: study.timeout,
@@ -752,12 +750,7 @@ impl Executor {
                 let run = runner(variant);
                 progress(Stage::PreparingShaders, pass + 1, order.len(), None);
                 let started = Instant::now();
-                let mut prep = Preparation {
-                    variant,
-                    snapshot: snapshots[variant].content.clone(),
-                    radv_binary: builds[&variant].radv.as_ref().map(|r| r.digest.clone()),
-                    ..Default::default()
-                };
+                let mut prep = run.preparation(&builds[&variant]);
                 let indices: Vec<_> = if study.scenario == Scenario::Device {
                     vec![None]
                 } else {
@@ -851,21 +844,18 @@ impl Executor {
                     .filter(|&i| hints[i] == hints[v])
                     .find_map(|i| caches.get(&i))
                     .map(|path| path.join("PengVIn"))
-                    .or_else(|| build.radv.is_none().then(|| self.profile.shader_cache.clone()));
+                    .or_else(|| build.mesa.is_none().then(|| self.profile.shader_cache.clone()));
                 let cache = store
-                    .select(&key, &build.revision, seed, self.profile.nvidia, cancel)
+                    .select(&key, &build.revision, seed, self.profile.mesa.is_none(), cancel)
                     .await?;
-                let phase = if !matches!(exp.config(v).precompile, Some(Precompile::Off))
+                let phase = if !exp.config(v).precompile_off()
                     && caches.values().any(|p| p == &cache)
                 {
                     Phase::Verify(&cache)
                 } else {
                     Phase::Prepare(&cache)
                 };
-                let (mut prep, status) = run.prepare(build, phase, cancel, report).await?;
-                prep.variant = v;
-                prep.snapshot = snapshots[v].content.clone();
-                prep.radv_binary = build.radv.as_ref().map(|r| r.digest.clone());
+                let (prep, status) = run.prepare(build, phase, cancel, report).await?;
                 let ready = prep.ready;
                 if ready {
                     times.record(study.prep_key(prep.reused, false), prep.millis);
@@ -879,7 +869,7 @@ impl Executor {
             }
         }
         let seed = match &self.checkpoint {
-            Some(c) if study.cache == Policy::Incremental => c.0.join("seed"),
+            Some(c) if study.cache == Policy::Incremental => c.seed(),
             _ => view.join("seed"),
         };
         if study.cache == Policy::Incremental && resume == 0 {
@@ -888,9 +878,9 @@ impl Executor {
             }
             storage::folder(&seed)?;
         }
-        let diagnostic = study.collect.contains(&Collector::Allocations);
-        let budget = 11_000_000 / order.len() / if diagnostic { 2 } else { 1 };
-        let interval_limit = 360_000 / order.len();
+        let runs = study.traces_per_pass();
+        let budget = 11_000_000 / order.len() / runs;
+        let interval_limit = exp.plan.frame_limit();
         for (pass, &variant) in order.iter().enumerate().skip(resume) {
             let compiled = &builds[&variant];
             let run = runner(variant);
@@ -900,7 +890,9 @@ impl Executor {
             } else {
                 result.failure = Some(Failure::Shaders);
                 cold = tempfile::tempdir_in(view)?;
-                progress(Stage::PreparingShaders, pass + 1, order.len(), None);
+                let mut report =
+                    |tasks| progress(Stage::PreparingShaders, pass + 1, order.len(), tasks);
+                report(None);
                 let phase = if study.cache == Policy::Incremental {
                     if pass == 0 {
                         Phase::Prepare(&seed)
@@ -910,14 +902,7 @@ impl Executor {
                 } else {
                     Phase::Prepare(cold.path())
                 };
-                let (mut prep, status) = run
-                    .prepare(compiled, phase, cancel, |tasks| {
-                        progress(Stage::PreparingShaders, pass + 1, order.len(), tasks)
-                    })
-                    .await?;
-                prep.variant = variant;
-                prep.snapshot = snapshots[variant].content.clone();
-                prep.radv_binary = compiled.radv.as_ref().map(|r| r.digest.clone());
+                let (prep, status) = run.prepare(compiled, phase, cancel, report).await?;
                 let ready = (!prep.reused || study.cache == Policy::Incremental) && prep.ready;
                 if ready {
                     times.record(
@@ -935,10 +920,7 @@ impl Executor {
                 cold.path()
             };
             result.failure = Some(Failure::Benchmark);
-            for diag in [false, true]
-                .into_iter()
-                .take(if diagnostic { 2 } else { 1 })
-            {
+            for diag in [false, true].into_iter().take(runs) {
                 let mut report = |frames, expected, route| {
                     progress(
                         Stage::Benchmarking,
@@ -965,7 +947,7 @@ impl Executor {
                 let started = Instant::now();
                 let mut startup_ms = 0;
                 let mut capture = Capture::new(study, variant, budget, diag);
-                let mut remaining = pengvin_core::measurement::scene::PIXELS / order.len();
+                let mut remaining = exp.plan.pixel_budget();
                 let mut reported = 0;
                 let mut frames = 0;
                 let phase = if study.native() {
@@ -991,7 +973,7 @@ impl Executor {
                         }
                         if let Event::Picture {source} = event {
                             use base64::Engine;
-                            ensure!(!diag && source.iter().all(|v| (1..=16384).contains(v)), "unexpected capture");
+                            ensure!(!diag && source.iter().all(crate::evidence::side), "unexpected capture");
                             let index = capture.data.pictures.len();
                             let shot = study.shots.get(index).context("unexpected capture")?;
                             let mut picture = crate::evidence::Picture {source,area: shot.region(source),rgb:None};
@@ -1034,7 +1016,7 @@ impl Executor {
                 exp.compact_readings(
                     &mut readings,
                     if diag { Scope::Diagnostic } else { Scope::Run },
-                    trace.start_us.zip(trace.end_us),
+                    trace.measured(),
                 );
                 trace.readings = readings;
                 if let Some(exit) = status
@@ -1214,7 +1196,18 @@ struct Runner<'a> {
     timeout: u64,
 }
 
-impl Runner<'_> {
+impl<'a> Runner<'a> {
+    fn setup(&self) -> &'a model::Config {
+        &self.exp.plan.variants[self.variant].config
+    }
+    fn preparation(&self, build: &Build) -> Preparation {
+        Preparation {
+            variant: self.variant,
+            snapshot: self.exp.plan.variants[self.variant].build.content.clone(),
+            driver_binary: build.mesa.as_ref().map(|r| r.digest.clone()),
+            ..Default::default()
+        }
+    }
     fn folder(&self) -> Result<tempfile::TempDir> {
         let folder = tempfile::tempdir_in(self.view)?;
         fs::create_dir(folder.path().join("out"))?;
@@ -1232,13 +1225,12 @@ impl Runner<'_> {
     ) -> Result<()> {
         let seconds = match phase {
             Phase::Identify | Phase::Verify(_) => 120,
-            Phase::Prepare(_) => 16 * 3600,
+            Phase::Prepare(_) | Phase::Update(_) => 16 * 3600,
             Phase::Measure(_) | Phase::Diagnostics(_) | Phase::Native(..) | Phase::Probe(_) => {
                 self.timeout
             }
-            Phase::Update(_) => 16 * 3600,
         };
-        let config = &self.exp.plan.variants[self.variant].config;
+        let config = self.setup();
         let settings = &self.exp.settings;
         let scope = match phase {
             Phase::Identify => settings.configuration.then_some(Scope::Prepare),
@@ -1248,7 +1240,7 @@ impl Runner<'_> {
             Phase::Measure(_) | Phase::Native(_, _, false, ..) => Some(Scope::Run),
         };
         let instruments =
-            scope.and_then(|s| settings.instruments(s, config, self.exp.plan.order.len()));
+            scope.and_then(|s| settings.instruments(s, config, self.exp.plan.pixel_budget()));
         let count = instruments.as_ref().map_or(0, |i| i.metrics.len());
         let display = crate::display::Display::open()?;
         let mut child = sandbox::benchmark(
@@ -1351,19 +1343,16 @@ impl Runner<'_> {
                 if let Event::ShaderKey { digest } = e
                     && model::hex(&digest, 64)
                 {
-                    let knobs = &self.exp.plan.variants[self.variant].config.parameters;
+                    let config = self.setup();
                     let mut id = format!("{}:{digest}", self.first);
-                    if let Some(driver) = &build.radv {
+                    if let Some(driver) = &build.mesa {
                         id.push_str(&driver.digest);
                     }
-                    if matches!(
-                        self.exp.plan.variants[self.variant].config.precompile,
-                        Some(Precompile::Off)
-                    ) {
+                    if config.precompile_off() {
                         id.push_str(":off");
                     }
-                    if !knobs.is_empty() {
-                        id.push_str(&model::digest(&serde_json::to_vec(knobs)?));
+                    if !config.parameters.is_empty() {
+                        id.push_str(&model::digest(&serde_json::to_vec(&config.parameters)?));
                     }
                     key = Some(id);
                 }
@@ -1388,7 +1377,7 @@ impl Runner<'_> {
         let mut prep = Preparation {
             driver_base_bytes: crate::cache::driver_bytes(base),
             overlay: !matches!(phase, Phase::Prepare(_)),
-            ..Default::default()
+            ..self.preparation(build)
         };
         let started = Instant::now();
         let mut finished = false;

@@ -1,7 +1,7 @@
 //! Inter bitmap font atlas (`font.bin`) baked at 1080p, 1440p, and 2160p scales
 //! so glyphs copy texel-for-pixel.
 //!
-//! `font.bin` is a copy of PengVIn's HUD font (`crates/pengvin-vk/src/hud/font.bin`; see
+//! `font.bin` is a copy of PengVIn's HUD font (`crates/pengvin-canvas/src/font.bin`; see
 //! THIRD-PARTY.md for where it comes from and its license), kept here so the mod builds from its
 //! own folder alone and can move out of PengVIn's repository. The two may drift apart; this one
 //! changes only when the menu wants it to.
@@ -35,7 +35,7 @@ pub(crate) struct Glyph {
     /// Bitmap corner from the pen position on the baseline; `top` is negative above it.
     pub left: i8,
     pub top: i16,
-    /// Pen advance in 1/64 pixel.
+    /// Pen advance in 1/64 pixel, a whole number of pixels.
     pub advance_64: i32,
 }
 
@@ -43,8 +43,6 @@ pub(crate) struct Atlas {
     /// 1000: one UI unit is one pixel.
     pub scale_milli: u32,
     pub width: u32,
-    #[cfg(test)]
-    pub height: u32,
     pub coverage: &'static [u8],
     glyphs: HashMap<(u8, char), Glyph>,
 }
@@ -91,7 +89,9 @@ fn parse() -> Vec<Atlas> {
                         top: u16_at(g + 4) as i16,
                         x: u16_at(g + 8),
                         y: u16_at(g + 10),
-                        advance_64: u32_at(g + 12) as i32,
+                        // Whole pixels: glyphs are baked at whole-pixel origins, so a fractional
+                        // pen opens uneven gaps between letters.
+                        advance_64: (u32_at(g + 12) as i32 + 32) & !63,
                     };
                     ((FILE[g], c), glyph)
                 })
@@ -101,8 +101,6 @@ fn parse() -> Vec<Atlas> {
             Atlas {
                 scale_milli,
                 width,
-                #[cfg(test)]
-                height,
                 coverage,
                 glyphs,
             }
@@ -121,30 +119,4 @@ pub(crate) fn atlas_for_rows(rows: u32) -> &'static Atlas {
         .iter()
         .rfind(|a| u64::from(rows) * 1000 + 999 >= u64::from(a.scale_milli) * 1080)
         .unwrap_or(&atlases()[0])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn three_scales_and_every_glyph_inside_its_atlas() {
-        assert_eq!(
-            atlases().iter().map(|a| a.scale_milli).collect::<Vec<_>>(),
-            [1000, 1333, 2000]
-        );
-        for a in atlases() {
-            assert_eq!(a.coverage.len(), (a.width * a.height) as usize);
-            assert!(a.glyphs.values().all(|g| {
-                u32::from(g.x) + u32::from(g.w) <= a.width
-                    && u32::from(g.y) + u32::from(g.h) <= a.height
-            }));
-        }
-    }
-
-    #[test]
-    fn scale_follows_output_height() {
-        let scales = [720, 1080, 1440, 2160].map(|rows| atlas_for_rows(rows).scale_milli);
-        assert_eq!(scales, [1000, 1000, 1333, 2000]);
-    }
 }

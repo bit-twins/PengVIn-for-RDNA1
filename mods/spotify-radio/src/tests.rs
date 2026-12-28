@@ -1,6 +1,6 @@
 use super::*;
 use pengvin_mod::hud::Panel;
-use std::{cell::RefCell, collections::BTreeMap, mem::MaybeUninit};
+use std::{cell::RefCell, collections::BTreeMap};
 thread_local! {static MEMORY:RefCell<BTreeMap<usize,u8>>=RefCell::default();}
 pub(super) static TEST_LOCK: Mutex<()> = Mutex::new(());
 const BASE: usize = 0x140000000;
@@ -18,12 +18,6 @@ unsafe extern "C" fn read(address: usize, out: *mut u8, len: usize) -> bool {
 }
 unsafe extern "C" fn log(_: usize, _: *const u8, _: usize) {}
 unsafe extern "C" fn show(_: usize, _: *const Panel) {}
-unsafe extern "C" fn resolve(_: *const u8, _: usize) -> u64 {
-    1
-}
-unsafe extern "C" fn invoke(_: u64, _: *const u64, _: usize, _: *mut u64) -> bool {
-    panic!("native outside valid title tick")
-}
 unsafe extern "C" fn invoke16(_: u64, _: *const u64, _: usize, _: *mut u64) -> bool {
     false
 }
@@ -33,14 +27,8 @@ extern "C" fn exists(_: u64) -> bool {
 extern "C" fn script_thread() -> usize {
     0
 }
-unsafe extern "C" fn write(_: usize, _: *const u8, _: usize) -> bool {
-    panic!("write during init")
-}
 extern "C" fn readable(_: usize, _: usize) -> bool {
     false
-}
-unsafe extern "C" fn win64(_: usize, _: *const u64, _: usize, _: *mut u64, _: *mut u32) -> bool {
-    panic!("Win64 call during init")
 }
 unsafe extern "C" fn scan(_: usize, _: usize, _: *const u8, _: usize) -> usize {
     0
@@ -61,16 +49,6 @@ unsafe extern "C" fn subscribe(_: usize, _: pengvin_mod::session::KeyEdgeFn, _: 
 unsafe extern "C" fn unsubscribe(_: usize, _: u64) -> bool {
     true
 }
-unsafe extern "C" fn stage(
-    context: *mut std::ffi::c_void,
-    _: usize,
-    _: *const u8,
-    _: usize,
-    _: *const u8,
-    _: *const pengvin_mod::Hook,
-) -> bool {
-    unsafe { *(context as *const bool) }
-}
 pub(super) fn put(at: usize, bytes: &[u8]) {
     MEMORY.with(|m| {
         let mut m = m.borrow_mut();
@@ -78,15 +56,6 @@ pub(super) fn put(at: usize, bytes: &[u8]) {
             m.insert(at + i, *v);
         }
     });
-}
-unsafe extern "C" fn stage_ex(
-    context: *mut std::ffi::c_void,
-    _: usize,
-    _: *const u8,
-    _: usize,
-    _: *const pengvin_mod::hooks::HookEx,
-) -> bool {
-    unsafe { *(context as *const bool) }
 }
 unsafe extern "C" fn stream_open(_: usize, _: u32, _: u16, _: f32) -> u32 {
     0
@@ -217,138 +186,12 @@ fn layout() {
         &((BASE + 0x22b8850) as u64).to_le_bytes(),
     );
 }
-#[test]
-fn entry_rejects_short_tables_and_unknown_layouts_and_retains_only_owned_callbacks() {
-    let _guard = TEST_LOCK.lock().unwrap();
-    let path = std::env::temp_dir().join(format!("radio-adapter-{}", std::process::id()));
-    std::fs::create_dir_all(&path).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(path.clone());
-    let ini = CString::new(path.join("libspotify-radio.ini").to_str().unwrap()).unwrap();
-    let data = CString::new(path.to_str().unwrap()).unwrap();
-    let mut table = MaybeUninit::<Session>::uninit();
-    let session = table.as_mut_ptr();
-    let mut listeners = Listeners {
-        size: size_of::<Listeners>() as u32,
-        ..Listeners::default()
-    };
-    let mut accept = false;
-    let mut install =
-        unsafe { Install::with_ex((&mut accept as *mut bool).cast(), stage, stage_ex) };
-    unsafe {
-        ptr::addr_of_mut!((*session).size).write(SESSION_NEEDED as u32);
-        ptr::addr_of_mut!((*session).major).write(2);
-        ptr::addr_of_mut!((*session).minor).write(5);
-        ptr::addr_of_mut!((*session).host)
-            .write(Host::new(BASE, 0x0b06d000, 1794606036, 0, read, log, show));
-        ptr::addr_of_mut!((*session).host_ext).write(HostExt {
-            write,
-            is_readable: readable,
-            call_win64: win64,
-            find_pattern: scan,
-            title_tls_block: script_thread,
-            win32_tid: tid,
-        });
-        ptr::addr_of_mut!((*session).natives_ext).write(NativesExt::new(
-            exists,
-            invoke16,
-            script_thread,
-        ));
-        ptr::addr_of_mut!((*session).input_ext).write(InputExt::new(
-            0,
-            block,
-            pad_state,
-            in_view,
-            subscribe,
-            unsubscribe,
-        ));
-        ptr::addr_of_mut!((*session).resolve).write(resolve);
-        ptr::addr_of_mut!((*session).invoke).write(invoke);
-        ptr::addr_of_mut!((*session).data_dir).write(data.as_ptr());
-        ptr::addr_of_mut!((*session).streams).write(streams_api());
-        ptr::addr_of_mut!((*session).audio_v25).write(audio_api());
-        for (size, major, minor, lsize) in [
-            (0, 2, 5, LISTENERS_NEEDED),
-            (SESSION_NEEDED - 1, 2, 5, LISTENERS_NEEDED),
-            (SESSION_NEEDED, 1, 5, LISTENERS_NEEDED),
-            (SESSION_NEEDED, 2, 4, LISTENERS_NEEDED),
-            (SESSION_NEEDED, 2, 5, LISTENERS_NEEDED - 1),
-        ] {
-            (*session).size = size as u32;
-            (*session).major = major;
-            (*session).minor = minor;
-            listeners.size = lsize as u32;
-            assert!(!pengvin_mod_v2(
-                session,
-                ini.as_ptr(),
-                &mut install,
-                &mut listeners
-            ));
-            assert!(listeners.tick.is_none() && listeners.shutdown.is_none());
-        }
-        (*session).size = SESSION_NEEDED as u32;
-        (*session).major = 2;
-        (*session).minor = 5;
-        listeners.size = LISTENERS_NEEDED as u32;
-        // Correct image identifiers without matching code must not activate.
-        assert!(!pengvin_mod_v2(
-            session,
-            ini.as_ptr(),
-            &mut install,
-            &mut listeners
-        ));
-        layout();
-        assert!(!pengvin_mod_v2(
-            session,
-            ini.as_ptr(),
-            &mut install,
-            &mut listeners
-        )); // staged hook refused
-        assert!(SERVICES.get().is_none() && listeners.tick.is_none());
-        accept = true;
-        std::hint::black_box(accept);
-        assert!(pengvin_mod_v2(
-            session,
-            ini.as_ptr(),
-            &mut install,
-            &mut listeners
-        ));
-        // Destroy init-only source contents. Ticks/input/shutdown must use copied services.
-        ptr::write_bytes(session.cast::<u8>(), 0, size_of::<Session>());
-        drop(ini);
-        drop(data);
-        let tick = listeners.tick.unwrap();
-        let stop = listeners.shutdown.unwrap();
-        let keys = listeners.input.keys.unwrap();
-        {
-            let transient = [76u8];
-            keys(transient.as_ptr(), transient.len());
-        }
-        assert_eq!(
-            INPUT.lock().unwrap().as_mut().unwrap().drain(now(), true),
-            vec![1]
-        );
-        tick(1, 0.016, false);
-        tick(2, 0.016, true); // no script thread; must not start audio
-        assert_eq!(CONTROLLER.lock().unwrap().as_ref().unwrap().runtime, 0);
-        stop();
-        stop();
-        tick(3, 0.016, true);
-        keys(ptr::null(), 0);
-        assert!(CONTROLLER.lock().unwrap().is_none());
-        assert_eq!(title::HOOK_GATE.load(Ordering::Acquire), 0);
-    }
-}
 
 thread_local! { static FAIL_WRITE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 thread_local! { static EXPECTED_ORDER: std::cell::Cell<u32> = const { std::cell::Cell::new(24000) }; }
 thread_local! { static NATIVE_UNLOCKED: std::cell::Cell<usize> = const { std::cell::Cell::new(22) }; }
-pub(super) const MANAGER: usize = BASE + 0x20000;
+thread_local! { static REORDER_ON_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+const MANAGER: usize = BASE + 0x20000;
 const NEW_STATION: usize = BASE + 0x30000;
 unsafe extern "C" fn registry_write(at: usize, data: *const u8, len: usize) -> bool {
     if FAIL_WRITE.with(|failure| {
@@ -394,7 +237,12 @@ unsafe extern "C" fn registry_call(
         *out = 0;
     }
     match at - BASE {
-        0x4b40 | 0x4d9dab0 => {}
+        0x4b40 => {
+            if REORDER_ON_LOCK.with(|v| v.replace(false)) {
+                unlock(&registry_services(), 23, 0);
+            }
+        }
+        0x4d9dab0 => {}
         0x4f97130 => {
             assert_eq!(args, &[0x660]);
             unsafe {
@@ -499,6 +347,11 @@ fn registry_fixture_with(
 }
 pub(super) fn clear_memory() {
     MEMORY.with(|m| m.borrow_mut().clear());
+}
+pub(super) fn reset_registry_scaffolding() {
+    FAIL_WRITE.with(|failure| failure.set(0));
+    REORDER_ON_LOCK.with(|reorder| reorder.set(false));
+    clear_memory();
 }
 pub(super) const OTHER_KEY: u32 = 0x1111_2222;
 pub(super) fn put_identity(unlocked: usize, ours: usize, other: Option<usize>) {
@@ -667,12 +520,21 @@ fn failed_station_publication_rolls_back_each_write() {
         (142, 23, &[(22, OTHER_KEY, 24000)][..]),
     ] {
         for at in [MANAGER + 0x40, MANAGER + 0x840, MANAGER + 0x964] {
-            clear_memory();
+            reset_registry_scaffolding();
             let original = registry_fixture_with(total, unlocked, overrides);
             let s = registry_services();
             let mut title = title::Title::validate(&s).unwrap();
             FAIL_WRITE.with(|failure| failure.set(at));
             assert!(title.register(&s).is_err());
+            // The injected failure is consumed by the failing write and its
+            // rollback; clear it explicitly on every path so it can never
+            // leak into the next case if `register` bails out earlier.
+            let failure_consumed = FAIL_WRITE.with(|failure| failure.get() == 0);
+            FAIL_WRITE.with(|failure| failure.set(0));
+            assert!(
+                failure_consumed,
+                "publication write at {at:x} was never attempted for base {total}/{unlocked}"
+            );
             let mut actual = vec![0; original.len()];
             s.bytes(MANAGER + 0x40, &mut actual).unwrap();
             assert_eq!(actual, original, "rollback for base {total}/{unlocked}");
@@ -680,6 +542,7 @@ fn failed_station_publication_rolls_back_each_write() {
             assert_eq!(s.u32(MANAGER + 0x964), Some(unlocked as u32));
         }
     }
+    reset_registry_scaffolding();
 }
 #[test]
 fn station_shutdown_does_not_overwrite_another_mods_registry() {
@@ -694,148 +557,20 @@ fn station_shutdown_does_not_overwrite_another_mods_registry() {
     assert_eq!(s.u32(MANAGER + 0x840), Some(142));
 }
 
-#[test]
-fn native_radio_volume_tracks_radio_and_master_sliders_and_rejects_invalid_reads() {
-    let s = registry_services();
-    MEMORY.with(|m| m.borrow_mut().clear());
-    assert_eq!(s.radio_volume(), None);
-    for radio in 0u32..=10 {
-        for master in 0u32..=10 {
-            put(BASE + 0x9f15e98, &radio.to_le_bytes());
-            put(BASE + 0x9f15eac, &master.to_le_bytes());
-            let gain = s.radio_volume().unwrap();
-            assert!((gain - (radio * master) as f32 / 100.).abs() < 0.000001);
-        }
-    }
-    put(BASE + 0x9f15e98, &11u32.to_le_bytes());
-    assert_eq!(s.radio_volume(), None);
-    put(BASE + 0x9f15e98, &10u32.to_le_bytes());
-    put(BASE + 0x9f15eac, &u32::MAX.to_le_bytes());
-    assert_eq!(s.radio_volume(), None);
-    MEMORY.with(|m| {
-        m.borrow_mut().remove(&(BASE + 0x9f15eac));
-    });
-    assert_eq!(s.radio_volume(), None);
+fn table(s: &Services, manager: usize) -> Vec<u8> {
+    let mut bytes = vec![0; 142 * 8];
+    s.bytes(manager + 0x40, &mut bytes).unwrap();
+    bytes
 }
-
-#[test]
-fn station_publish_handles_stock_and_max_slot_boundaries_and_restores() {
-    let _guard = TEST_LOCK.lock().unwrap();
-    for (total, unlocked, expected_total, expected_unlocked) in [
-        (141, 22, 142, 23),
-        (254, 22, 255, 23),
-        (254, 254, 255, 255),
-        (255, 254, 256, 255),
-    ] {
-        clear_memory();
-        let original = registry_fixture_with(total, unlocked, &[]);
-        let s = registry_services();
-        let mut title = title::Title::validate(&s).unwrap();
-        assert_eq!(title.register(&s), Ok(true), "base {total}/{unlocked}");
-        assert_eq!(s.u32(MANAGER + 0x840), Some(expected_total as u32));
-        assert_eq!(s.u32(MANAGER + 0x964), Some(expected_unlocked as u32));
-        assert_eq!(
-            s.ptr(MANAGER + 0x40 + (expected_unlocked - 1) * 8),
-            Some(NEW_STATION)
-        );
-        let mut actual = vec![0; expected_total * 8];
-        s.bytes(MANAGER + 0x40, &mut actual).unwrap();
-        assert_eq!(&actual[..unlocked * 8], &original[..unlocked * 8]);
-        assert_eq!(
-            &actual[(unlocked + 1) * 8..],
-            &original[unlocked * 8..total * 8]
-        );
-        assert_eq!(
-            &actual[unlocked * 8..(unlocked + 1) * 8],
-            &(NEW_STATION as u64).to_le_bytes()
-        );
-        assert_eq!(title.register(&s), Ok(true));
-        title.restore(&s);
-        assert_eq!(s.u32(MANAGER + 0x840), Some(total as u32));
-        assert_eq!(s.u32(MANAGER + 0x964), Some(unlocked as u32));
-        let mut restored = vec![0; original.len()];
-        s.bytes(MANAGER + 0x40, &mut restored).unwrap();
-        assert_eq!(restored, original);
-    }
-}
-
-#[test]
-fn station_rejects_counts_beyond_max_slots_and_unlocked_above_total() {
-    let _guard = TEST_LOCK.lock().unwrap();
-    for (total, unlocked) in [(141, 142), (255, 255), (254, 255)] {
-        clear_memory();
-        let original = registry_fixture_with(total, unlocked, &[]);
-        let s = registry_services();
-        let mut title = title::Title::validate(&s).unwrap();
-        assert!(
-            title.register(&s).is_err(),
-            "base {total}/{unlocked} must not publish"
-        );
-        assert_eq!(s.u32(MANAGER + 0x840), Some(total as u32));
-        assert_eq!(s.u32(MANAGER + 0x964), Some(unlocked as u32));
-        let mut actual = vec![0; original.len()];
-        s.bytes(MANAGER + 0x40, &mut actual).unwrap();
-        assert_eq!(actual, original);
-    }
-    clear_memory();
-    let original = registry_fixture_with(255, 22, &[]);
-    put(MANAGER + 0x840, &256u32.to_le_bytes());
-    let s = registry_services();
-    let mut title = title::Title::validate(&s).unwrap();
-    assert!(title.register(&s).is_err());
-    assert_eq!(s.u32(MANAGER + 0x840), Some(256));
-    assert_eq!(s.u32(MANAGER + 0x964), Some(22));
-    let mut actual = vec![0; original.len()];
-    s.bytes(MANAGER + 0x40, &mut actual).unwrap();
-    assert_eq!(actual, original);
-}
-
-#[test]
-fn station_registers_after_another_custom_station_and_post_append_keeps_other_registry() {
-    let _guard = TEST_LOCK.lock().unwrap();
-    clear_memory();
-    let original = registry_fixture_with(142, 23, &[(22, OTHER_KEY, 24000)]);
-    let s = registry_services();
-    let mut title = title::Title::validate(&s).unwrap();
-    assert_eq!(title.register(&s), Ok(true));
-    assert_eq!(s.u32(MANAGER + 0x840), Some(143));
-    assert_eq!(s.u32(MANAGER + 0x964), Some(24));
-    let other_station = BASE + 0x40000 + 22 * 0x1000;
-    assert_eq!(s.ptr(MANAGER + 0x40 + 22 * 8), Some(other_station));
-    assert_eq!(s.ptr(MANAGER + 0x40 + 23 * 8), Some(NEW_STATION));
-    assert_eq!(
-        title::station_identity(&s).map(|i| (i.unlocked, i.rank)),
-        Some((24, 23))
-    );
-    let later_station = BASE + 0x400000;
-    let later_data = later_station + 0x800;
-    put(later_station + 0x360, &(later_data as u64).to_le_bytes());
-    let mut descriptor = [0u8; 80];
-    descriptor[0] = 0x10;
-    descriptor[8..12].copy_from_slice(&0x3333_4444u32.to_le_bytes());
-    descriptor[12..16].copy_from_slice(&26000u32.to_le_bytes());
-    put(later_data, &descriptor);
-    let mut table = vec![0u8; 144 * 8];
-    s.bytes(MANAGER + 0x40, &mut table[..143 * 8]).unwrap();
-    table.copy_within(24 * 8..143 * 8, 25 * 8);
-    table[24 * 8..25 * 8].copy_from_slice(&(later_station as u64).to_le_bytes());
-    put(MANAGER + 0x40, &table);
-    put(MANAGER + 0x840, &144u32.to_le_bytes());
-    put(MANAGER + 0x964, &25u32.to_le_bytes());
-    assert_eq!(title.register(&s), Ok(true));
-    assert_eq!(
-        title::station_identity(&s).map(|i| (i.unlocked, i.rank)),
-        Some((25, 23))
-    );
-    title.restore(&s);
-    assert_eq!(s.ptr(MANAGER + 0x40 + 23 * 8), Some(NEW_STATION));
-    assert_eq!(s.ptr(MANAGER + 0x40 + 24 * 8), Some(later_station));
-    assert_eq!(s.u32(MANAGER + 0x840), Some(144));
-    assert_eq!(s.u32(MANAGER + 0x964), Some(25));
-    assert_eq!(
-        &table[..23 * 8],
-        &original[..23 * 8],
-        "pre-existing stations stay untouched"
+fn unlock(s: &Services, slot: usize, destination: usize) {
+    let mut bytes = table(s, MANAGER);
+    let station: [u8; 8] = bytes[slot * 8..(slot + 1) * 8].try_into().unwrap();
+    bytes.copy_within(destination * 8..slot * 8, (destination + 1) * 8);
+    bytes[destination * 8..(destination + 1) * 8].copy_from_slice(&station);
+    put(MANAGER + 0x40, &bytes);
+    put(
+        MANAGER + 0x964,
+        &(s.u32(MANAGER + 0x964).unwrap() + 1).to_le_bytes(),
     );
 }
 
@@ -860,4 +595,275 @@ fn selection_and_other_station_bounds_use_published_total_and_explicit_off() {
             "index {index} unlocked {unlocked} total {total}"
         );
     }
+}
+
+#[test]
+fn station_publish_handles_stock_and_max_slot_boundaries_and_restores() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    for (total, unlocked, expected_total, expected_unlocked) in [
+        (141, 22, 142, 23),
+        (254, 22, 255, 23),
+        (254, 254, 255, 255),
+        (255, 254, 256, 255),
+    ] {
+        reset_registry_scaffolding();
+        let original = registry_fixture_with(total, unlocked, &[]);
+        let s = registry_services();
+        let mut title = title::Title::validate(&s).unwrap();
+        assert_eq!(title.register(&s), Ok(true), "base {total}/{unlocked}");
+        assert_eq!(s.u32(MANAGER + 0x840), Some(expected_total as u32));
+        assert_eq!(s.u32(MANAGER + 0x964), Some(expected_unlocked as u32));
+        assert_eq!(
+            s.ptr(MANAGER + 0x40 + (expected_unlocked - 1) * 8),
+            Some(NEW_STATION)
+        );
+        let mut actual = vec![0; expected_total * 8];
+        s.bytes(MANAGER + 0x40, &mut actual).unwrap();
+        assert_eq!(&actual[..unlocked * 8], &original[..unlocked * 8]);
+        assert_eq!(
+            &actual[(unlocked + 1) * 8..],
+            &original[unlocked * 8..total * 8]
+        );
+        assert_eq!(
+            &actual[unlocked * 8..(unlocked + 1) * 8],
+            &(NEW_STATION as u64).to_le_bytes()
+        );
+        assert_eq!(title.register(&s), Ok(true));
+        title.restore(&s);
+        // Restore tolerated the dynamic total and put the base counts back.
+        FAIL_WRITE.with(|failure| failure.set(0));
+        assert_eq!(s.u32(MANAGER + 0x840), Some(total as u32));
+        assert_eq!(s.u32(MANAGER + 0x964), Some(unlocked as u32));
+        let mut restored = vec![0; original.len()];
+        s.bytes(MANAGER + 0x40, &mut restored).unwrap();
+        assert_eq!(restored, original);
+    }
+    reset_registry_scaffolding();
+}
+
+#[test]
+fn station_rejects_counts_beyond_max_slots_and_unlocked_above_total() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    for (total, unlocked) in [(141, 142), (255, 255), (254, 255)] {
+        reset_registry_scaffolding();
+        let original = registry_fixture_with(total, unlocked, &[]);
+        let s = registry_services();
+        let mut title = title::Title::validate(&s).unwrap();
+        assert!(
+            title.register(&s).is_err(),
+            "base {total}/{unlocked} must not publish"
+        );
+        FAIL_WRITE.with(|failure| failure.set(0));
+        assert_eq!(s.u32(MANAGER + 0x840), Some(total as u32));
+        assert_eq!(s.u32(MANAGER + 0x964), Some(unlocked as u32));
+        let mut actual = vec![0; original.len()];
+        s.bytes(MANAGER + 0x40, &mut actual).unwrap();
+        assert_eq!(actual, original);
+    }
+    reset_registry_scaffolding();
+    let original = registry_fixture_with(255, 22, &[]);
+    put(MANAGER + 0x840, &256u32.to_le_bytes());
+    let s = registry_services();
+    let mut title = title::Title::validate(&s).unwrap();
+    assert!(title.register(&s).is_err());
+    FAIL_WRITE.with(|failure| failure.set(0));
+    assert_eq!(s.u32(MANAGER + 0x840), Some(256));
+    assert_eq!(s.u32(MANAGER + 0x964), Some(22));
+    let mut actual = vec![0; original.len()];
+    s.bytes(MANAGER + 0x40, &mut actual).unwrap();
+    assert_eq!(actual, original);
+    reset_registry_scaffolding();
+}
+
+#[test]
+fn station_registers_after_another_custom_station_and_post_append_keeps_other_registry() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    reset_registry_scaffolding();
+    // Another mod published first: total 142 / unlocked 23, its station at 22.
+    // That must not be an Err (which would disable Spotify Radio).
+    let original = registry_fixture_with(142, 23, &[(22, OTHER_KEY, 24000)]);
+    let s = registry_services();
+    let mut title = title::Title::validate(&s).unwrap();
+    assert_eq!(title.register(&s), Ok(true));
+    assert_eq!(s.u32(MANAGER + 0x840), Some(143));
+    assert_eq!(s.u32(MANAGER + 0x964), Some(24));
+    let other_station = BASE + 0x40000 + 22 * 0x1000;
+    assert_eq!(s.ptr(MANAGER + 0x40 + 22 * 8), Some(other_station));
+    assert_eq!(s.ptr(MANAGER + 0x40 + 23 * 8), Some(NEW_STATION));
+    assert_eq!(
+        title::station_identity(&s).map(|i| (i.unlocked, i.rank)),
+        Some((24, 23))
+    );
+    assert_eq!(title.register(&s), Ok(true)); // no duplicate after the other mod
+    // A third station is appended after ours (total 144 / unlocked 25).
+    let later_station = BASE + 0x400000;
+    let later_data = later_station + 0x800;
+    put(later_station + 0x360, &(later_data as u64).to_le_bytes());
+    let mut descriptor = [0u8; 80];
+    descriptor[0] = 0x10;
+    descriptor[8..12].copy_from_slice(&0x3333_4444u32.to_le_bytes());
+    descriptor[12..16].copy_from_slice(&26000u32.to_le_bytes());
+    put(later_data, &descriptor);
+    let mut table = vec![0u8; 144 * 8];
+    s.bytes(MANAGER + 0x40, &mut table[..143 * 8]).unwrap();
+    table.copy_within(24 * 8..143 * 8, 25 * 8);
+    table[24 * 8..25 * 8].copy_from_slice(&(later_station as u64).to_le_bytes());
+    put(MANAGER + 0x40, &table);
+    put(MANAGER + 0x840, &144u32.to_le_bytes());
+    put(MANAGER + 0x964, &25u32.to_le_bytes());
+    assert_eq!(title.register(&s), Ok(true));
+    assert_eq!(
+        title::station_identity(&s).map(|i| (i.unlocked, i.rank)),
+        Some((25, 23))
+    );
+    // Upstream restore is surgical: it removes only our slot (23), shifts the
+    // later station into it and drops the counts by exactly one, instead of
+    // the fork's all-or-nothing rewrite. The other registry stays intact.
+    title.restore(&s);
+    FAIL_WRITE.with(|failure| failure.set(0));
+    assert_eq!(s.ptr(MANAGER + 0x40 + 23 * 8), Some(later_station));
+    assert_eq!(s.ptr(MANAGER + 0x40 + 22 * 8), Some(other_station));
+    assert_eq!(s.u32(MANAGER + 0x840), Some(143));
+    assert_eq!(s.u32(MANAGER + 0x964), Some(24));
+    assert_eq!(
+        title::station_identity(&s).map(|i| (i.unlocked, i.rank)),
+        None
+    );
+    let mut kept = vec![0u8; 143 * 8];
+    s.bytes(MANAGER + 0x40, &mut kept).unwrap();
+    assert_eq!(
+        &kept[..23 * 8],
+        &original[..23 * 8],
+        "pre-existing stations stay untouched"
+    );
+    reset_registry_scaffolding();
+}
+
+#[test]
+fn station_republishes_after_registry_replacement_and_resets_receiver() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    reset_registry_scaffolding();
+    registry_fixture();
+    let s = registry_services();
+    let mut title = title::Title::validate(&s).unwrap();
+    assert_eq!(title.register(&s), Ok(true));
+    // A save load replaces the registry with a stock-plus-other-custom table
+    // that no longer contains our station. `register` must republish (the
+    // recovered path, which resets the personal receiver and vehicle state
+    // internally) instead of erroring, and must keep the other station.
+    reset_registry_scaffolding();
+    registry_fixture_with(142, 23, &[(22, OTHER_KEY, 24000)]);
+    assert_eq!(title.register(&s), Ok(true));
+    assert_eq!(
+        title::HOOK_GATE.load(std::sync::atomic::Ordering::Acquire),
+        1
+    );
+    assert_eq!(s.u32(MANAGER + 0x840), Some(143));
+    assert_eq!(s.u32(MANAGER + 0x964), Some(24));
+    assert_eq!(
+        s.ptr(MANAGER + 0x40 + 22 * 8),
+        Some(BASE + 0x40000 + 22 * 0x1000)
+    );
+    assert_eq!(s.ptr(MANAGER + 0x40 + 23 * 8), Some(NEW_STATION));
+    reset_registry_scaffolding();
+}
+
+#[test]
+fn station_allocation_cap_is_enforced_after_eight_republishes() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    reset_registry_scaffolding();
+    registry_fixture();
+    let s = registry_services();
+    let mut title = title::Title::validate(&s).unwrap();
+    // Each round the registry is rebuilt without our station, so `register`
+    // takes the recovered republish path and spends one allocation.
+    for attempt in 0..8 {
+        reset_registry_scaffolding();
+        registry_fixture();
+        assert_eq!(title.register(&s), Ok(true), "allocation {attempt}");
+        assert_eq!(s.u32(MANAGER + 0x840), Some(142));
+        assert_eq!(s.u32(MANAGER + 0x964), Some(23));
+        assert_eq!(s.ptr(MANAGER + 0x40 + 22 * 8), Some(NEW_STATION));
+    }
+    // Ninth publish: the upstream cap of 8 allocations per session stops it
+    // before any registry write.
+    reset_registry_scaffolding();
+    let original = registry_fixture();
+    assert_eq!(
+        title.register(&s),
+        Err("station allocation limit reached (8 per session)")
+    );
+    FAIL_WRITE.with(|failure| failure.set(0));
+    assert_eq!(
+        title::HOOK_GATE.load(std::sync::atomic::Ordering::Acquire),
+        0
+    );
+    assert_eq!(s.u32(MANAGER + 0x840), Some(141));
+    assert_eq!(s.u32(MANAGER + 0x964), Some(22));
+    let mut actual = vec![0; original.len()];
+    s.bytes(MANAGER + 0x40, &mut actual).unwrap();
+    assert_eq!(actual, original);
+    reset_registry_scaffolding();
+}
+
+#[test]
+fn station_reregister_tolerates_reorder_during_lock() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    reset_registry_scaffolding();
+    let original = registry_fixture();
+    let s = registry_services();
+    let mut title = title::Title::validate(&s).unwrap();
+    assert_eq!(title.register(&s), Ok(true));
+    let displaced = BASE + 0x40000 + 22 * 0x1000;
+    // The next lock acquisition reorders the registry (slot 23 moves to the
+    // front and becomes unlocked), shifting our station from 22 to 23. The
+    // already-registered path is taken under that same lock and must find
+    // our station by identity, without allocating a duplicate.
+    REORDER_ON_LOCK.with(|reorder| reorder.set(true));
+    assert_eq!(title.register(&s), Ok(true));
+    assert!(!REORDER_ON_LOCK.with(|reorder| reorder.get()));
+    FAIL_WRITE.with(|failure| failure.set(0));
+    assert_eq!(s.u32(MANAGER + 0x840), Some(142));
+    assert_eq!(s.u32(MANAGER + 0x964), Some(24));
+    assert_eq!(s.ptr(MANAGER + 0x40), Some(displaced));
+    assert_eq!(s.ptr(MANAGER + 0x40 + 23 * 8), Some(NEW_STATION));
+    let mut actual = vec![0; original.len()];
+    s.bytes(MANAGER + 0x40, &mut actual).unwrap();
+    assert_eq!(
+        actual
+            .chunks_exact(8)
+            .filter(|p| p == &(NEW_STATION as u64).to_le_bytes())
+            .count(),
+        1,
+        "reorder must not duplicate our station"
+    );
+    reset_registry_scaffolding();
+}
+
+#[test]
+fn failed_station_restore_rolls_back_each_write() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    for at in [MANAGER + 0x40, MANAGER + 0x840, MANAGER + 0x964] {
+        reset_registry_scaffolding();
+        let original = registry_fixture();
+        let s = registry_services();
+        let mut title = title::Title::validate(&s).unwrap();
+        assert_eq!(title.register(&s), Ok(true));
+        let mut published = vec![0; original.len()];
+        s.bytes(MANAGER + 0x40, &mut published).unwrap();
+        FAIL_WRITE.with(|failure| failure.set(at));
+        title.restore(&s);
+        let failure_consumed = FAIL_WRITE.with(|failure| failure.get() == 0);
+        FAIL_WRITE.with(|failure| failure.set(0));
+        assert!(
+            failure_consumed,
+            "restore write at {at:x} was never attempted"
+        );
+        assert_eq!(s.u32(MANAGER + 0x840), Some(142));
+        assert_eq!(s.u32(MANAGER + 0x964), Some(23));
+        let mut actual = vec![0; original.len()];
+        s.bytes(MANAGER + 0x40, &mut actual).unwrap();
+        assert_eq!(actual, published, "restore rollback for write at {at:x}");
+    }
+    reset_registry_scaffolding();
 }

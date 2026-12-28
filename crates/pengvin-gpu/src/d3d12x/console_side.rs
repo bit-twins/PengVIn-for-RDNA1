@@ -5,7 +5,7 @@ use crate::vk::VkContext;
 use crate::vk::ffi::{VkCommandBuffer, VkImage, VkResult, VkSemaphore};
 use crate::vk::texture_heap;
 
-use super::{backend, bound, readback, streamed, sync, textures};
+use super::{backend, bound, queue, readback, streamed, sync, textures};
 
 struct D3d12x;
 
@@ -44,6 +44,10 @@ impl ConsoleSide for D3d12x {
         sync::lane_points()
     }
 
+    fn active_points(&self) -> Result<Vec<(VkSemaphore, u64)>, VkResult> {
+        sync::active_points()
+    }
+
     fn turn(&self, cmd: VkCommandBuffer) -> u64 {
         sync::turn(cmd)
     }
@@ -56,16 +60,20 @@ impl ConsoleSide for D3d12x {
         sync::hold(cmd, thing);
     }
 
-    fn retire_submitted(&self, thing: Box<dyn Send>) {
-        sync::retire_submitted(thing);
-    }
-
     fn retire_since(&self, thing: Box<dyn Send>, born: u64) {
         sync::retire_since(thing, born);
     }
 
     fn quiet(&self, timeout: Duration) -> bool {
         sync::quiet(timeout)
+    }
+
+    fn past_card_waits(&self, timeout: Duration, work: &mut dyn FnMut()) {
+        queue::past_card_waits(timeout, work);
+    }
+
+    fn with_lists_held(&self, work: &mut dyn FnMut()) -> bool {
+        queue::with_lists_held(work)
     }
 
     fn shift(&self, force: bool, place: &mut dyn FnMut() -> bool, timeout: Duration) -> Shift {

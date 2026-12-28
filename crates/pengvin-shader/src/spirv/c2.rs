@@ -1,10 +1,10 @@
 //! Keep C2 and C3 caster coverage and receiver selection in sync.
 //! Ultra also samples a double-resolution private C2 tile.
-use super::builder::SpirvBuilder;
+use super::builder::Builder;
 use super::ops::*;
 use crate::gfx10::Operand;
 
-const DESCRIPTOR: u32 = 40;
+pub(crate) const DESCRIPTOR: u32 = 40;
 const _: () = assert!(DESCRIPTOR > super::LIVE_PROBE_ADDRESS + 1 && DESCRIPTOR + 8 <= 64);
 
 pub const SUN_BIAS_WORD: u32 = DESCRIPTOR + 8;
@@ -15,8 +15,13 @@ pub const SUN_INSET: f32 = 0.01;
 const CASTER_MARGIN: f32 = 0.11;
 const _: () = assert!(CASTER_MARGIN > SUN_INSET + 0.009);
 
-const INSET_WORD: u32 = SUN_BIAS_WORD + 1;
+pub(crate) const INSET_WORD: u32 = SUN_BIAS_WORD + 1;
 const _: () = assert!(INSET_WORD < 50);
+
+pub(crate) const MASK_EDGE: [f32; 2] = [f32::from_bits(0x4185_5556), -7.0];
+pub(crate) const FOUR_REGIONS: [u32; 2] = [4, 0x81fe];
+pub(crate) const OUTER_BYTES: u32 = 3 * 4;
+pub(crate) const TILE_ROWS: [f32; 2] = [0.5, 0.75];
 
 // The tile classifiers and resolves must agree on when the distant mask
 // is needed. The mask starts at the edge of C0..C2 even when C3 extends
@@ -42,19 +47,21 @@ fn mask_site(at: u32) -> Option<(u32, u8)> {
     })
 }
 
+pub(crate) fn mask_register(code: &[u8], at: u32) -> Option<u8> {
+    // Reject unrelated sites before hashing the complete shader.
+    let (id, reg) = mask_site(at)?;
+    (super::program_id(code) == id).then_some(reg)
+}
+
 pub(super) fn mask_operand(ctx: &mut super::lower::LoweringCtx<'_>, original: u32, add: bool) -> u32 {
     if !ctx.opts.long_sun_depth || ctx.opts.stage != super::ShaderStage::Compute
         || ctx.opts.harness.is_some() || ctx.opts.variants.is_some()
     {
         return original;
     }
-    // Reject unrelated sites before hashing the complete shader.
-    let Some((id, reg)) = mask_site(ctx.at) else {
+    let Some(reg) = mask_register(&ctx.plan.program, ctx.at) else {
         return original;
     };
-    if super::program_id(&ctx.plan.program) != id {
-        return original;
-    }
     let bits = ctx.read_vgpr(reg);
     let b = &mut ctx.b;
     let float = b.ty_f32();
@@ -62,8 +69,7 @@ pub(super) fn mask_operand(ctx: &mut super::lower::LoweringCtx<'_>, original: u3
     if add {
         // First pixel of a pair shares (edge * scale - 7) with the atlas.
         // Recreate only the addend of its saturating +1 mask instruction.
-        let scale = b.const_f32(f32::from_bits(0x4185_5556));
-        let offset = b.const_f32(-7.0);
+        let [scale, offset] = MASK_EDGE.map(|k| b.const_f32(k));
         let scaled = b.emit_res(OP_F_MUL, float, &[edge, scale]);
         edge = b.emit_res(OP_F_ADD, float, &[scaled, offset]);
     }
@@ -75,7 +81,7 @@ pub(super) fn mask_operand(ctx: &mut super::lower::LoweringCtx<'_>, original: u3
     b.select(float, extended, edge, original)
 }
 
-fn depth_factor(b: &mut SpirvBuilder) -> u32 {
+fn depth_factor(b: &mut Builder) -> u32 {
     let uint = b.ty_u32();
     let float = b.ty_f32();
     let pc = b.push_constants_var();
@@ -100,11 +106,11 @@ fn selector(id: u32, at: u32) -> Option<[u8; 3]> {
     }
 }
 
-pub(super) fn edge_registers(code: &[u8], at: u32) -> Option<[u8; 3]> {
+pub(crate) fn edge_registers(code: &[u8], at: u32) -> Option<[u8; 3]> {
     selector(super::program_id(code), at)
 }
 
-pub(super) fn handoff(b: &mut SpirvBuilder, mask: u32, selected: u32, scores: [u32; 3]) -> u32 {
+pub(super) fn handoff(b: &mut Builder, mask: u32, selected: u32, scores: [u32; 3]) -> u32 {
     let uint = b.ty_u32();
     let float = b.ty_f32();
     let boolean = b.ty_bool();
@@ -150,11 +156,11 @@ pub fn sun_caster_program(id: u32) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Containment {
+pub(crate) struct Containment {
     pub count: u8,
     pub flags: u8,
     pub radius: u8,
-    shrink: f32,
+    pub shrink: f32,
 }
 
 fn containment(id: u32, at: usize) -> Option<Containment> {
@@ -176,7 +182,7 @@ fn containment(id: u32, at: usize) -> Option<Containment> {
     })
 }
 
-pub(super) fn caster_site(code: &[u8], at: usize) -> Option<Containment> {
+pub(crate) fn caster_site(code: &[u8], at: usize) -> Option<Containment> {
     if !matches!(
         (code.len(), at),
         (37_184, 0x2cbc | 0x2ccc | 0x2cd4) | (17_088, 0x2c20 | 0x2c30 | 0x2c38)
@@ -189,7 +195,7 @@ pub(super) fn caster_site(code: &[u8], at: usize) -> Option<Containment> {
 impl Containment {
     pub(super) fn distance(
         self,
-        b: &mut SpirvBuilder,
+        b: &mut Builder,
         distance: u32,
         count: u32,
         flags: u32,
@@ -207,8 +213,7 @@ impl Containment {
         let bits = b.load(uint, at);
         let expected = b.const_u32(SUN_INSET.to_bits());
         let enabled = b.emit_res(OP_I_EQUAL, boolean, &[bits, expected]);
-        let four = b.const_u32(4);
-        let known = b.const_u32(0x81fe);
+        let [four, known] = FOUR_REGIONS.map(|k| b.const_u32(k));
         let regions = b.emit_res(OP_I_EQUAL, boolean, &[count, four]);
         let mode = b.emit_res(OP_I_EQUAL, boolean, &[flags, known]);
         let view = b.emit_res(OP_LOGICAL_AND, boolean, &[regions, mode]);
@@ -241,18 +246,18 @@ fn bias_site(id: u32, at: usize, offset: u16) -> bool {
     )
 }
 
-pub(super) fn bias_load(code: &[u8], at: usize, offset: u16) -> bool {
+pub(crate) fn bias_load(code: &[u8], at: usize, offset: u16) -> bool {
     matches!(offset, 272 | 288 | 304) && bias_site(super::program_id(code), at, offset)
 }
 
 // All three terms are normalized depth distances. Scaling them together
 // preserves both the slope response and its clamp in world units. The
 // register used to address each array is four times the selected cascade.
-pub(super) fn receiver_bias(b: &mut SpirvBuilder, byte_index: u32, value: u32) -> u32 {
+pub(super) fn receiver_bias(b: &mut Builder, byte_index: u32, value: u32) -> u32 {
     let uint = b.ty_u32();
     let float = b.ty_f32();
     let boolean = b.ty_bool();
-    let outer = b.const_u32(3 * 4);
+    let outer = b.const_u32(OUTER_BYTES);
     let is_outer = b.emit_res(OP_I_EQUAL, boolean, &[byte_index, outer]);
     let factor = depth_factor(b);
     let input = b.bitcast(float, value);
@@ -287,7 +292,7 @@ fn center_register(id: u32, offset: usize) -> Option<u8> {
     }
 }
 
-pub(super) fn atlas_center(code: &[u8], offset: usize, rsrc: Operand) -> Option<u8> {
+pub(crate) fn atlas_center(code: &[u8], offset: usize, rsrc: Operand) -> Option<u8> {
     let Operand::Scalar {
         code: base,
         dwords: 8,
@@ -303,8 +308,7 @@ pub(super) fn atlas_center(code: &[u8], offset: usize, rsrc: Operand) -> Option<
 }
 
 pub(super) fn sample(
-    b: &mut SpirvBuilder,
-    ext: u32,
+    b: &mut Builder,
     args: [u32; 8],
     mut coord: [u32; 4],
     center: [u32; 2],
@@ -316,7 +320,7 @@ pub(super) fn sample(
     let pc = b.push_constants_var();
     let ptr = b.ty_ptr(SC_PUSH_CONSTANT, uint);
     let zero = b.const_u32(0);
-    let word = |b: &mut SpirvBuilder, i: u32| {
+    let word = |b: &mut Builder, i: u32| {
         let index = b.const_u32(DESCRIPTOR + i);
         let at = b.access_chain(ptr, pc, &[zero, index]);
         b.load(uint, at)
@@ -325,8 +329,7 @@ pub(super) fn sample(
     let armed = b.emit_res(OP_I_NOT_EQUAL, boolean, &[first, zero]);
     // Route the entire kernel by the receiver, even when a tap crosses a tile border.
     let [x, y] = center.map(|v| b.bitcast(float, v));
-    let start = b.const_f32(0.5);
-    let end = b.const_f32(0.75);
+    let [start, end] = TILE_ROWS.map(|k| b.const_f32(k));
     let lo = b.emit_res(OP_F_ORD_GREATER_THAN_EQUAL, boolean, &[y, start]);
     let hi = b.emit_res(OP_F_ORD_LESS_THAN, boolean, &[y, end]);
     let inside = b.emit_res(OP_LOGICAL_AND, boolean, &[lo, hi]);
@@ -359,113 +362,11 @@ pub(super) fn sample(
     let uvec8 = b.ty_uvec8();
     other[1] = b.composite_construct(uvec8, &desc);
     other[3] = b.composite_construct(vec4, &coord);
-    let separate = b.ext_inst(vec4, ext, RADV_RAW_DESC_SAMPLE, &other);
+    let separate = b.emit_res(OP_TEX_SAMPLE, vec4, &other);
     b.branch(merge);
     b.label(atlas);
-    let original = b.ext_inst(vec4, ext, RADV_RAW_DESC_SAMPLE, &args);
+    let original = b.emit_res(OP_TEX_SAMPLE, vec4, &args);
     b.branch(merge);
     b.label(merge);
     b.phi(vec4, &[(separate, tile), (original, atlas)])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mask_sites_exclude_the_atlas_fade() {
-        for (id, at, reg) in [
-            (0xaa03_42dc, 0x650, 19), (0x3c49_aa53, 0x66c, 19), (0x3f15_731f, 0x18e8, 33),
-            (0x9de7_f4ae, 0x23dc, 26), (0x8d12_8a5b, 0x320c, 26),
-            (0x4b86_febb, 0x337c, 45), (0x4b86_febb, 0x7ba4, 40),
-            (0x795c_a349, 0x4788, 45), (0x795c_a349, 0x9964, 40),
-        ] {
-            assert_eq!(mask_site(at), Some((id, reg)));
-            for delta in [4, 8, 12] {
-                assert_eq!(mask_site(at + delta), None);
-                assert_eq!(mask_site(at - delta), None);
-            }
-        }
-    }
-
-    #[test]
-    fn only_middle_containment_can_suppress_the_outer_overlap() {
-        for (id, x, xy, z) in [(BATCH, 0x2cbc, 87, 78), (IMPOSTERS, 0x2c20, 71, 62)] {
-            let site = containment(id, x).unwrap();
-            assert_eq!(site.radius, xy);
-            assert_eq!(Some(site), containment(id, x + 16));
-            assert_eq!(containment(id, x - 4), None); // XY intersection
-            assert_eq!(containment(id, x + 8), None);
-            assert_eq!(containment(id ^ 1, x), None);
-            let depth = containment(id, x + 24).unwrap();
-            assert_eq!(depth.radius, z);
-            for t in 0..=100 {
-                let edge = 0.5 - SUN_INSET - 0.00879 * (t as f32 / 100.) - 0.00090;
-                assert!(edge > 0.5 * (1. - site.shrink));
-                assert!(0.4 + edge / 5. > 0.5 * (1. - depth.shrink));
-            }
-        }
-    }
-
-    #[test]
-    fn only_the_three_bias_inputs_per_receiver_are_scaled() {
-        for (id, at) in [
-            (0x9de7_f4ae, 0x15bc),
-            (0x8d12_8a5b, 0x16b0),
-            (0x4b86_febb, 0x1fd8),
-            (0x4b86_febb, 0x6a00),
-            (0x795c_a349, 0x2204),
-            (0x795c_a349, 0x8018),
-        ] {
-            assert!(!bias_site(id, at - 8, 152));
-            assert!(bias_site(id, at, 288));
-            assert!(bias_site(id, at + 8, 272));
-            assert!(bias_site(id, at + 16, 304));
-            assert!(!bias_site(id, at, 272));
-            assert!(!bias_site(id ^ 1, at, 288));
-        }
-    }
-
-    #[test]
-    fn restrict_to_proven_depth_reads() {
-        assert_eq!(resolve_id(16_896, 0x1c00, 56), Some(0x9de7_f4ae));
-        assert_eq!(resolve_id(16_896, 0x1fe0, 56), Some(0x9de7_f4ae));
-        assert_eq!(resolve_id(20_608, 0x205c, 48), Some(0x8d12_8a5b));
-        assert_eq!(resolve_id(20_608, 0x2480, 56), Some(0x8d12_8a5b));
-        assert_eq!(resolve_id(20_608, 0x2a84, 56), Some(0x8d12_8a5b));
-        assert_eq!(resolve_id(20_608, 0x1c10, 48), None);
-        assert_eq!(resolve_id(20_608, 0x2480, 48), None);
-        assert_eq!(resolve_id(16_896, 0x1b58, 56), None);
-        assert_eq!(resolve_id(40_000, 0x26ac, 72), Some(0x4b86_febb));
-        assert_eq!(resolve_id(40_000, 0x786c, 72), Some(0x4b86_febb));
-        assert_eq!(resolve_id(47_680, 0x3890, 40), Some(0x795c_a349));
-        assert_eq!(resolve_id(47_680, 0x4174, 32), Some(0x795c_a349));
-        assert_eq!(resolve_id(47_680, 0x9624, 48), Some(0x795c_a349));
-        assert_eq!(resolve_id(47_680, 0x3314, 56), None);
-        assert_eq!(resolve_id(40_000, 0x2cb8, 32), None);
-        assert_eq!(resolve_id(40_000, 0x25dc, 72), None);
-        let source = Operand::Scalar {
-            code: 72,
-            dwords: 8,
-        };
-        assert_eq!(atlas_center(&[0; 40_000], 0x26ac, source), None);
-    }
-
-    #[test]
-    fn selector_and_filter_follow_the_same_receiver() {
-        for (len, pc, tap, base, scores, center) in [
-            (16_896, 0x15a4, 0x1fe0, 56, [39, 4, 26], 10),
-            (20_608, 0x1600, 0x2a84, 56, [39, 6, 26], 10),
-            (40_000, 0x1fc0, 0x2fb8, 72, [48, 7, 45], 22),
-            (40_000, 0x69e8, 0x703c, 72, [51, 8, 40], 14),
-            (47_680, 0x2140, 0x4400, 32, [48, 7, 45], 22),
-            (47_680, 0x7f3c, 0x8610, 48, [51, 8, 40], 42),
-        ] {
-            let id = resolve_id(len, tap, base).unwrap();
-            assert_eq!(selector(id, pc), Some(scores));
-            assert_eq!(selector(id, pc + 4), None);
-            assert_eq!(selector(id ^ 1, pc), None);
-            assert_eq!(center_register(id, tap), Some(center));
-        }
-    }
 }

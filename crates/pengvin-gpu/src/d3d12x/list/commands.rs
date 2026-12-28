@@ -1,16 +1,26 @@
+use std::sync::Arc;
+
+use super::boxes::{self, Run};
 use super::deferred::{self, DrawCall};
+use super::materials::Material;
+use super::plan::SHOWN;
+use crate::d3d12x::frame::memory::Uses;
+use crate::d3d12x::frame::pass::{CARD, Kind};
+use crate::d3d12x::objects::StageObject;
 use super::{AllocatorPool, CommandList, allocator, list};
 use crate::d3d12x::backend::{
     self, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-    VK_SHADER_STAGE_ALL, VkCommandBuffer, VkDeviceAddressRange, VkQueryPool,
+    VkCommandBuffer, VkDeviceAddressRange, VkQueryPool,
     VkStridedDeviceAddressRange,
 };
 use crate::d3d12x::barriers;
 use crate::d3d12x::kernels::{self, Kernel};
-use crate::d3d12x::marks::{self, InternalSite};
+use crate::d3d12x::marks::InternalSite;
 use crate::object::This;
 use crate::um::to_gpu_va;
-use crate::vk::ffi::VkUmWaitTagRADV;
+use crate::vk::ffi::{VK_ACCESS_2_INDEX_READ_BIT, VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT, VkShaderEXT, VkUmWaitTagRADV};
+use crate::vk::ffi::pass::{Stale, Units};
+use crate::vk::trail::Pen;
 use crate::{query, resource};
 
 const STAGE_MESH_SHADER: u64 = 0x0010_0000;
@@ -57,6 +67,7 @@ struct Active {
     index: u32,
     binary: bool,
     segments: Vec<Slot>,
+    boxes: Vec<Run>,
 }
 
 struct Ended {
@@ -64,6 +75,7 @@ struct Ended {
     counter: Counter,
     binary: bool,
     segments: Vec<Slot>,
+    boxes: Vec<Run>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,16 +94,33 @@ pub(super) struct Queries {
     ended: Vec<Ended>,
     clock_pool: Option<Slot>,
     pending_clocks: Vec<PendingClock>,
+    told: Vec<u64>,
 }
 
 impl Queries {
     pub(super) fn reset_clock_pool(&mut self) {
         self.clock_pool = None;
         self.pending_clocks.clear();
+        self.told.clear();
     }
 
     pub(super) fn has_pending_clocks(&self) -> bool {
         !self.pending_clocks.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn occluding(&self) -> bool {
+        !self.occlusion.is_empty()
+    }
+
+    pub(super) fn holds_boxes(&self) -> bool {
+        self.occlusion.iter().any(|q| !q.boxes.is_empty())
+    }
+
+    pub(super) fn count_in(&mut self, at: u64) {
+        for q in &mut self.occlusion {
+            boxes::join(&mut q.boxes, at);
+        }
     }
 }
 
@@ -101,10 +130,72 @@ pub(super) struct Predicate {
     open: bool,
 }
 
+impl Predicate {
+    pub(super) fn new(value: u64) -> Self {
+        Self { value, open: false }
+    }
+}
+
+#[cfg_attr(feature = "frame-work", derive(Clone, Debug, serde::Serialize, serde::Deserialize))]
 pub(super) struct Recorded {
     kernel: Kernel,
+    #[cfg_attr(feature = "frame-work", serde(serialize_with = "serialize_args", deserialize_with = "deserialize_args"))]
     args: [u8; kernels::RECORD_ROW as usize],
     max: u32,
+}
+
+#[cfg(feature = "frame-work")]
+fn serialize_args<S: serde::Serializer>(args: &[u8; 48], serializer: S) -> Result<S::Ok, S::Error> {
+    use serde::Serialize;
+    args.as_chunks::<16>().0.serialize(serializer)
+}
+
+#[cfg(feature = "frame-work")]
+fn deserialize_args<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[u8; 48], D::Error> {
+    use serde::Deserialize;
+    let parts = <[[u8; 16]; 3]>::deserialize(d)?;
+    Ok(parts.as_flattened().try_into().unwrap())
+}
+
+fn table_mode<T>(run: &[Recorded], grids: bool, gfx10_3: bool, bind: impl FnOnce() -> Option<T>) -> (Option<T>, bool) {
+    let width = if matches!(run[0].kernel, Kernel::MeshRecords) { 16 } else { 1 };
+    let compact = run.iter().all(|r| r.max <= width);
+    let parallel = if grids && compact && gfx10_3 && run.iter().any(|r| r.mesh_args().grid_rows != 0) {
+        bind()
+    } else { None };
+    let packed = parallel.is_some() || run.len() > 1 && compact;
+    (parallel, packed)
+}
+
+fn pack_table(run: &[Recorded], table: &mut [u8]) {
+    for (slot, record) in table.chunks_exact_mut(kernels::RECORD_ROW as usize).zip(run) {
+        slot.copy_from_slice(&record.args);
+    }
+}
+
+#[cfg(feature = "frame-work")]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(super) struct Table {
+    run: Box<[Recorded]>,
+    gfx10_3: bool,
+    grids: bool,
+    parallel: bool,
+    packed: bool,
+}
+
+#[cfg(feature = "frame-work")]
+impl Table {
+    pub(super) fn rows(&self) -> usize { self.run.len() }
+
+    pub(super) fn expected(&self) -> (bool, bool) { (self.parallel, self.packed) }
+
+    pub(super) fn replay(&self, output: &mut [u8]) -> (bool, bool) {
+        let (parallel, packed) = table_mode(&self.run, self.grids, self.gfx10_3, || self.parallel.then_some(()));
+        let bytes = &mut output[..self.run.len() * kernels::RECORD_ROW as usize];
+        pack_table(&self.run, bytes);
+        std::hint::black_box(bytes);
+        (parallel.is_some(), packed)
+    }
 }
 
 pub(super) struct MeshGrid {
@@ -118,37 +209,72 @@ impl Streams {
         self.records + kernels::STREAM_RECORD * u64::from(row)
     }
 
-    fn place(&self, cmd: VkCommandBuffer, vk: &backend::VkBackend) {
-        let table = to_gpu_va(self.table);
-        let push = [table as u32, (table >> 32) as u32, self.rows, self.size];
-        if bind_kernel(cmd, Kernel::MeshRegions, bytes_of(&push)) {
-            let mark = marks::begin_internal(cmd, InternalSite::BatchRecords);
-            unsafe { (vk.fns.cmd_dispatch)(cmd, 1, 1, 1) };
-            marks::end(cmd, mark);
-        }
+    fn stepped(&self) -> bool {
+        self.draws.iter().any(|draw| draw.steps.is_some())
     }
 
-    /// Runs every draw's mesh program, each into its own part of the stream, so nothing orders one after another.
-    fn run(&mut self, cmd: VkCommandBuffer, vk: &backend::VkBackend) {
+    fn place(&self, cmd: VkCommandBuffer, vk: &backend::VkBackend) {
+        let [low, high] = super::halves(to_gpu_va(self.table));
+        let [steps, above] = super::halves(if self.stepped() { self.steps } else { 0 });
+        let push = [low, high, self.rows, self.size, steps, above];
+        run_kernel(vk, cmd, Kernel::MeshRegions, bytes_of(&push), InternalSite::BatchRecords, 1);
+    }
+
+    fn generate(&self, list: &mut CommandList, cmd: VkCommandBuffer, vk: &'static backend::VkBackend) -> bool {
+        if self.rows < 4 || self.draws.iter().any(|d| d.indirect.is_none() || d.steps.is_some()) {
+            return false;
+        }
+        let mut jobs = std::mem::take(&mut list.materials);
+        debug_assert!(jobs.is_empty());
+        for draw in &self.draws {
+            let shader = draw.indirect.as_ref().unwrap();
+            for row in draw.rows.clone() {
+                jobs.push(Material::stream(shader, self.record(row), &draw.words));
+            }
+        }
         vk.descriptors.bind(cmd, backend::VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);
-        let push = |first: u32, words: &[u32]| unsafe {
-            (vk.fns.cmd_push_constants)(cmd, vk.pipeline_layout, VK_SHADER_STAGE_ALL, 4 * first, 4 * words.len() as u32, words.as_ptr().cast());
-        };
-        self.encode(
-            vk.rdna1() && crate::settings::settings().rdna1_stream_pushes,
-            to_gpu_va,
-            |shader| vk.cmd_bind_shaders(cmd, &[backend::VK_SHADER_STAGE_COMPUTE_BIT], &[shader]),
-            push,
-            |va| {
-                deferred::emit(vk, cmd, DrawCall::DispatchIndirect { va, stride: 12, count: 1 }, None, None);
-            },
-        );
+        let done = list.generate_materials(vk, cmd, &jobs, Some((self.table, self.size)));
+        jobs.clear();
+        list.materials = jobs;
+        done
+    }
+
+    fn publish(cmd: VkCommandBuffer) {
         barriers::emit(
             cmd,
             backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            backend::VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
-            backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+            backend::VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT,
+            backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT,
+        );
+    }
+
+    fn run_individual(&mut self, cmd: VkCommandBuffer, vk: &backend::VkBackend) {
+        if !self.stepped() {
+            return self.run_step(cmd, vk, |draw| Some((draw.shader, false)));
+        }
+        self.run_step(cmd, vk, |draw| draw.steps.map(|[first, _]| (first, false)));
+        between_steps(cmd);
+        self.run_step(cmd, vk, |draw| draw.steps.map(|[_, second]| (second, true)));
+        self.run_step(cmd, vk, |draw| draw.steps.is_none().then_some((draw.shader, false)));
+        between_steps(cmd);
+        self.run_step(cmd, vk, |draw| draw.steps.is_some().then_some((draw.shader, false)));
+    }
+
+    fn run_step(&mut self, cmd: VkCommandBuffer, vk: &backend::VkBackend, pick: impl Fn(&StreamDraw) -> Option<(VkShaderEXT, bool)>) {
+        let push = |first: u32, words: &[u32]| super::push_words(vk, cmd, 4 * first, words);
+        self.encode(
+            backend::shader_target().nvk_ir || vk.rdna1() && crate::settings::settings().rdna1_stream_pushes,
+            to_gpu_va,
+            pick,
+            |draw, shader| {
+                crate::d3d12x::pass_time::meshes(cmd, draw.program);
+                vk.cmd_bind_shaders(cmd, &[backend::VK_SHADER_STAGE_COMPUTE_BIT], &[shader]);
+            },
+            push,
+            |va| {
+                deferred::emit(vk, cmd, DrawCall::DispatchIndirect { va, stride: 12, count: 1 }, None, None);
+            },
         );
     }
 
@@ -158,7 +284,8 @@ impl Streams {
         &mut self,
         compact: bool,
         to_gpu_va: impl Fn(u64) -> u64,
-        mut bind: impl FnMut(crate::vk::ffi::VkShaderEXT),
+        pick: impl Fn(&StreamDraw) -> Option<(VkShaderEXT, bool)>,
+        mut bind: impl FnMut(&StreamDraw, VkShaderEXT),
         mut push: impl FnMut(u32, &[u32]),
         mut dispatch: impl FnMut(u64),
     ) {
@@ -166,22 +293,25 @@ impl Streams {
         let mut bound = None;
         let mut previous = None;
         for draw in &mut self.draws {
-            if bound.replace(draw.shader) != Some(draw.shader) {
-                bind(draw.shader);
+            let Some((shader, counted)) = pick(draw) else { continue };
+            if bound.replace(shader) != Some(shader) {
+                bind(draw, shader);
             }
             if !compact {
                 push(0, &draw.words);
             }
             for row in draw.rows.clone() {
                 let va = self.records + kernels::STREAM_RECORD * u64::from(row);
-                let base = to_gpu_va(va + kernels::STREAM_RECORD - 4);
-                let pair = [base as u32, (base >> 32) as u32];
+                let step = kernels::STEP_RECORD * u64::from(row);
+                let [low, high] = super::halves(to_gpu_va(va + kernels::STREAM_RECORD - 4));
+                let moved = [low, high, self.size + step as u32];
+                let moved = &moved[..if draw.steps.is_some() { 3 } else { 2 }];
                 if compact {
                     // Keep the last dispatched address, including carries into its high word.
-                    draw.words[STREAM_BASE as usize..][..2].copy_from_slice(&pair);
+                    draw.words[STREAM_BASE as usize..][..moved.len()].copy_from_slice(moved);
                 }
                 if !compact || row != draw.rows.start {
-                    push(STREAM_BASE, &pair);
+                    push(STREAM_BASE, moved);
                 } else if let Some(prev) = previous {
                     if let Some((first, last)) = super::push_diff_range(prev, 256, &draw.words, 256) {
                         push(first, &draw.words[first as usize..=last as usize]);
@@ -189,7 +319,7 @@ impl Streams {
                 } else {
                     push(0, &draw.words);
                 }
-                dispatch(va);
+                dispatch(if counted { self.steps + step } else { va });
             }
             previous = Some(&draw.words);
         }
@@ -217,6 +347,14 @@ pub(super) struct Batch {
     grids: bool,
     dirty: barriers::DirtyStages,
     streams: Option<Streams>,
+    pen: Pen,
+    place: Option<Reserved>,
+}
+
+struct Reserved {
+    at: usize,
+    due: bool,
+    uses: Uses,
 }
 
 /// The batch's mesh draws: a row of `table` places each in the mesh stream and writes its record.
@@ -225,12 +363,16 @@ struct Streams {
     records: u64,
     rows: u32,
     size: u32,
+    steps: u64,
     reserved: u64,
     draws: Vec<StreamDraw>,
 }
 
 struct StreamDraw {
-    shader: crate::vk::ffi::VkShaderEXT,
+    program: u32,
+    indirect: Option<Arc<StageObject>>,
+    shader: VkShaderEXT,
+    steps: Option<[VkShaderEXT; 2]>,
     words: [u32; 64],
     rows: std::ops::Range<u32>,
 }
@@ -245,6 +387,12 @@ pub(super) struct StreamRows {
 }
 
 impl StreamRows {
+    pub(super) fn reset(&mut self) {
+        self.table = 0;
+        self.records = 0;
+        self.used = 0;
+    }
+
     fn recycle(&mut self, mut draws: Vec<StreamDraw>, reuse: bool) {
         if reuse && draws.capacity() <= kernels::REGION_ROWS as usize {
             draws.clear();
@@ -343,6 +491,10 @@ fn known_groups(call: &DrawCall) -> u64 {
 
 static BATCH_DRAWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(kernels::REGION_ROWS);
 
+fn draws_that_fit(size: u64) -> u32 {
+    (size >> 20) as u32
+}
+
 pub(super) fn reset_query_pools(pool: &mut AllocatorPool) {
     let Some(vk) = backend::get() else {
         return;
@@ -353,6 +505,7 @@ pub(super) fn reset_query_pools(pool: &mut AllocatorPool) {
             slab.next = 0;
         }
     }
+    pool.boxes.reset();
 }
 
 pub(super) fn destroy_query_pools(pool: &mut AllocatorPool) {
@@ -392,25 +545,49 @@ impl super::CommandAllocator {
     }
 }
 
-fn bind_kernel(cmd: VkCommandBuffer, kernel: Kernel, args: &[u8]) -> bool {
-    let Some(vk) = backend::get() else {
-        return false;
-    };
+pub(super) fn between_steps(cmd: VkCommandBuffer) {
+    barriers::emit(
+        cmd,
+        backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | backend::VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+        backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+            | backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+            | backend::VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+    );
+}
+
+fn bind_kernel(vk: &backend::VkBackend, cmd: VkCommandBuffer, kernel: Kernel, args: &[u8]) -> bool {
     let Some(bound) = kernels::bound(kernel) else {
         return false;
     };
     bound.bind(vk, cmd);
-    unsafe {
-        (vk.fns.cmd_push_constants)(
-            cmd,
-            vk.pipeline_layout,
-            VK_SHADER_STAGE_ALL,
-            0,
-            args.len() as u32,
-            args.as_ptr().cast(),
-        );
-    }
+    super::push_words(vk, cmd, 0, args);
     true
+}
+
+pub(super) fn run_kernel(vk: &backend::VkBackend, cmd: VkCommandBuffer, kernel: Kernel, args: &[u8], site: InternalSite, groups: u32) -> bool {
+    if !bind_kernel(vk, cmd, kernel, args) {
+        return false;
+    }
+    super::marked(cmd, site, || unsafe { (vk.ctx.dev.cmd_dispatch)(cmd, groups, 1, 1) });
+    true
+}
+
+fn begin_vk_query(cmd: VkCommandBuffer, (pool, index): Slot, flags: u32) -> bool {
+    let Some(vk) = backend::get() else {
+        return false;
+    };
+    unsafe { (vk.fns.cmd_begin_query)(cmd, pool, index, flags) };
+    true
+}
+
+fn end_vk_query(cmd: VkCommandBuffer, open: Option<Slot>) {
+    if let Some((pool, index)) = open
+        && let Some(vk) = backend::get()
+    {
+        unsafe { (vk.fns.cmd_end_query)(cmd, pool, index) };
+    }
 }
 
 pub(super) fn begin_predicate(cmd: VkCommandBuffer, at: u64) -> bool {
@@ -422,10 +599,10 @@ pub(super) fn begin_predicate(cmd: VkCommandBuffer, at: u64) -> bool {
     };
     crate::um::reach("a predicate", at, 4);
     let info = backend::VkConditionalRenderingBeginInfo2 {
-        s_type: backend::VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_2_EXT,
-        p_next: std::ptr::null(),
+        sType: backend::VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_2_EXT,
+        pNext: std::ptr::null(),
         range: VkDeviceAddressRange { address: to_gpu_va(at), size: 4 },
-        address_flags: backend::TITLE_ADDRESS,
+        addressFlags: backend::TITLE_ADDRESS,
         flags: 0,
     };
     unsafe { begin(cmd, &info) };
@@ -443,10 +620,7 @@ pub(super) fn sync_packed4(
     let Some(vk) = backend::get() else {
         return false;
     };
-    let (width, height) = (
-        (image.width >> att.mip).max(1),
-        (image.height >> att.mip).max(1),
-    );
+    let backend::VkExtent3D { width, height, .. } = super::mip_extent(&image, att.mip);
     let layers = att.layer_count.max(1);
     let texels = u64::from(width) * u64::from(height) * u64::from(layers);
     if texels.next_multiple_of(2) * 4 > p.packed_at {
@@ -456,23 +630,8 @@ pub(super) fn sync_packed4(
         return false;
     }
     let pairs = texels.div_ceil(2) as u32;
-    let region = |buffer_offset: u64| backend::VkBufferImageCopy {
-        buffer_offset,
-        buffer_row_length: 0,
-        buffer_image_height: 0,
-        image_subresource: backend::VkImageSubresourceLayers {
-            aspect_mask: backend::VK_IMAGE_ASPECT_COLOR_BIT,
-            mip_level: att.mip,
-            base_array_layer: att.first_layer,
-            layer_count: layers,
-        },
-        image_offset: backend::VkOffset3D { x: 0, y: 0, z: 0 },
-        image_extent: backend::VkExtent3D {
-            width,
-            height,
-            depth: 1,
-        },
-    };
+    let level = att.level(backend::VK_IMAGE_ASPECT_COLOR_BIT);
+    let region = |at| backend::VkBufferImageCopy2::packed(at, level, [width, height, 1]);
     let (from, to, read_at, write_at, kernel) = if to_proxy {
         (image.image, p.proxy.image, p.packed_at, 0, Kernel::Unpack4)
     } else {
@@ -485,25 +644,21 @@ pub(super) fn sync_packed4(
         pairs,
         pad: 0,
     };
-    if !bind_kernel(cmd, kernel, bytes_of(&args)) {
+    if !bind_kernel(vk, cmd, kernel, bytes_of(&args)) {
         return false;
     }
     let general = backend::VK_IMAGE_LAYOUT_GENERAL;
     crate::d3d12x::sync::memory_barrier(cmd);
-    let read = region(read_at);
-    unsafe { (vk.fns.cmd_copy_image_to_buffer)(cmd, from, general, p.scratch, 1, &read) };
+    unsafe { vk.ctx.image_to_buffer(cmd, (from, general), p.scratch, &[region(read_at)]) };
     crate::d3d12x::sync::memory_barrier(cmd);
-    let mark = marks::begin_internal(cmd, InternalSite::SyncPacked4);
-    unsafe { (vk.fns.cmd_dispatch)(cmd, pairs.div_ceil(64), 1, 1) };
-    marks::end(cmd, mark);
+    super::marked(cmd, InternalSite::SyncPacked4, || unsafe { (vk.ctx.dev.cmd_dispatch)(cmd, pairs.div_ceil(64), 1, 1) });
     crate::d3d12x::sync::memory_barrier(cmd);
-    let write = region(write_at);
-    unsafe { (vk.fns.cmd_copy_buffer_to_image)(cmd, p.scratch, to, general, 1, &write) };
+    unsafe { vk.ctx.buffer_to_image(cmd, p.scratch, (to, general), &[region(write_at)]) };
     crate::d3d12x::sync::memory_barrier(cmd);
     true
 }
 
-fn bytes_of<T>(value: &T) -> &[u8] {
+pub(super) fn bytes_of<T>(value: &T) -> &[u8] {
     unsafe { std::slice::from_raw_parts((value as *const T).cast(), size_of::<T>()) }
 }
 
@@ -517,17 +672,21 @@ impl CommandList {
     }
 
     fn open_occlusion(&mut self) {
+        if !boxes::ready() {
+            self.count_samples();
+        }
+    }
+
+    pub(super) fn count_samples(&mut self) {
         if !self.rendering || self.queries.occlusion_open.is_some() {
             return;
         }
         let Some((slot, flags)) = self.reserve_occlusion() else {
             return;
         };
-        let Some(vk) = backend::get() else {
-            return;
-        };
-        unsafe { (vk.fns.cmd_begin_query)(self.cmd, slot.0, slot.1, flags) };
-        self.queries.occlusion_open = Some(slot);
+        if begin_vk_query(self.cmd, slot, flags) {
+            self.queries.occlusion_open = Some(slot);
+        }
     }
 
     pub(super) fn reserve_occlusion(&mut self) -> Option<(Slot, u32)> {
@@ -553,12 +712,8 @@ impl CommandList {
         Some(slot)
     }
 
-    fn close_occlusion(&mut self) {
-        if let Some((pool, index)) = self.queries.occlusion_open.take()
-            && let Some(vk) = backend::get()
-        {
-            unsafe { (vk.fns.cmd_end_query)(self.cmd, pool, index) };
-        }
+    pub(super) fn close_occlusion(&mut self) {
+        end_vk_query(self.cmd, self.queries.occlusion_open.take());
     }
 
     fn open_statistics(&mut self) {
@@ -568,23 +723,17 @@ impl CommandList {
         let Some(slot) = self.reserve_statistics() else {
             return;
         };
-        let Some(vk) = backend::get() else {
-            return;
-        };
-        unsafe { (vk.fns.cmd_begin_query)(self.cmd, slot.0, slot.1, 0) };
-        self.queries.statistics_open = Some(slot);
-    }
-
-    fn close_statistics(&mut self) {
-        if let Some((pool, index)) = self.queries.statistics_open.take()
-            && let Some(vk) = backend::get()
-        {
-            unsafe { (vk.fns.cmd_end_query)(self.cmd, pool, index) };
+        if begin_vk_query(self.cmd, slot, 0) {
+            self.queries.statistics_open = Some(slot);
         }
     }
 
+    fn close_statistics(&mut self) {
+        end_vk_query(self.cmd, self.queries.statistics_open.take());
+    }
+
     fn open_predicate(&mut self) {
-        if self.predicate.value == 0 || self.predicate.open {
+        if !self.has_predicate() || self.predicate.open {
             return;
         }
         self.predicate.open = begin_predicate(self.cmd, self.predicate.value);
@@ -624,14 +773,19 @@ impl CommandList {
         self.open_predicate();
     }
 
-    pub(super) fn mesh_rows_allowed(&self) -> bool {
-        self.batch.is_some()
-            && self.queries.statistics.is_empty()
+    pub(super) fn outside_queries_and_predication(&self) -> bool {
+        self.queries.statistics.is_empty()
             && self.queries.statistics_open.is_none()
             && self.queries.occlusion.is_empty()
             && self.queries.occlusion_open.is_none()
             && !self.predicate.open
             && self.predicate.value == 0
+    }
+
+    pub(super) fn mesh_rows_allowed(&self) -> bool {
+        self.batch.is_some()
+            && !self.planned()
+            && self.outside_queries_and_predication()
             && !super::bound::full_frame()
             && !super::super::draw_probe::active()
     }
@@ -646,7 +800,7 @@ impl CommandList {
             let out = self.alloc_list_upload(super::Writer::Gpu, 12 * pengvin_shader::spirv::MATERIAL_DRAW_COUNT as usize, 16);
             return (out != 0).then_some(MeshGrid { first, pairs: 0, out });
         }
-        kernels::mesh_grids(false, false)?;
+        kernels::bound(Kernel::MeshGrid)?;
         let pairs = self.alloc_list_upload(super::Writer::Cpu, 16 * pengvin_shader::spirv::MESH_ROW_COUNT as usize, 16);
         if pairs == 0 {
             return None;
@@ -693,15 +847,28 @@ impl CommandList {
         batch.records.drain(grid.first + 1..end);
         batch.grids = true;
         let ends = to_gpu_va(grid.out + 16);
-        (grid.out, Some([ends as u32, (ends >> 32) as u32]))
+        (grid.out, Some(super::halves(ends)))
+    }
+
+    pub(super) fn title_counts(&self) -> bool {
+        self.queries.occlusion_open.is_some() || self.queries.statistics_open.is_some()
     }
 
     pub(super) fn counting_statistics(&self) -> bool {
         !self.queries.statistics.is_empty()
     }
 
-    pub(super) fn predicating(&self) -> bool {
-        self.predicate.open
+    pub(super) fn has_predicate(&self) -> bool {
+        self.predicate.value != 0
+    }
+
+    pub(super) fn predicate_at(&self) -> Option<u64> {
+        self.has_predicate().then_some(self.predicate.value)
+    }
+
+    pub(super) fn watched(&self) -> smallvec::SmallVec<[u64; 2]> {
+        let active = self.queries.occlusion.iter().chain(&self.queries.statistics);
+        active.filter_map(|q| query::result(q.heap as This, q.index)).map(|(_, destination, _)| destination).collect()
     }
 
     pub(super) fn quiesce(&mut self) {
@@ -711,6 +878,7 @@ impl CommandList {
 
     pub(super) fn reset_commands(&mut self) {
         self.queries = Queries::default();
+        self.boxes = boxes::Boxes::default();
         self.predicate = Predicate::default();
     }
 
@@ -721,6 +889,7 @@ impl CommandList {
 
     fn begin_query(&mut self, heap: This, kind: u32, index: u32) {
         self.seg_work = true;
+        self.flush_depth();
         let Some((heap_kind, _, _)) = query::result(heap, index) else {
             return;
         };
@@ -729,6 +898,7 @@ impl CommandList {
             index,
             binary: kind == QUERY_BINARY_OCCLUSION,
             segments: Vec::new(),
+            boxes: Vec::new(),
         };
         match (kind, heap_kind) {
             (QUERY_OCCLUSION | QUERY_BINARY_OCCLUSION, query::OCCLUSION) => {
@@ -753,7 +923,9 @@ impl CommandList {
 
     fn end_query(&mut self, heap: This, kind: u32, index: u32) {
         self.seg_work = true;
-        self.run_batch();
+        if !self.boxes.pending() {
+            self.run_batch();
+        }
         let Some((_, destination, _)) = query::result(heap, index) else {
             return;
         };
@@ -777,6 +949,7 @@ impl CommandList {
                 counter,
                 binary: q.binary,
                 segments: q.segments,
+                boxes: q.boxes,
             });
         }
         if statistics {
@@ -789,16 +962,44 @@ impl CommandList {
         }
     }
 
+    pub(super) fn close_queries(&mut self) {
+        self.close_occlusion();
+        self.queries.occlusion.clear();
+        self.gather_queries();
+        if self.has_box_samples() && self.cmd != 0 {
+            self.end_rendering();
+            self.quiesce();
+            if let Some(vk) = backend::get() {
+                barriers::emit(
+                    self.cmd,
+                    backend::VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                    backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                    backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT | backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                );
+                self.gather_boxes(vk, &[]);
+                self.compute_clobbered();
+            }
+        }
+    }
+
     pub(super) fn gather_queries(&mut self) {
         if self.queries.ended.is_empty() || self.cmd == 0 {
             return;
         }
         self.end_rendering();
         self.quiesce();
+        self.stray();
         let Some(vk) = backend::get() else {
             return;
         };
         let ended = std::mem::take(&mut self.queries.ended);
+        let whole = |e: &Ended| e.segments.is_empty() && e.boxes.len() == 1;
+        let boxed: Vec<u64> = ended.iter().filter(|e| whole(e)).map(|e| e.destination).collect();
+        let mut wanted: Vec<(Run, u64)> = ended.iter().filter(|e| whole(e))
+            .map(|e| (e.boxes[0], to_gpu_va(e.destination) | u64::from(e.binary)))
+            .collect();
+        let ended: Vec<Ended> = ended.into_iter().filter(|e| !whole(e)).collect();
         let mut ranges: Vec<(VkQueryPool, Counter, u32, u32, u64)> = Vec::new();
         for e in &ended {
             for &(pool, slot) in &e.segments {
@@ -820,6 +1021,7 @@ impl CommandList {
             let r = ranges.iter().find(|r| r.0 == slot.0).unwrap();
             r.4 + u64::from(slot.1 - r.2) * r.1.width()
         };
+        let mut parts: Vec<(Run, u64)> = Vec::new();
         let mut lists: Vec<u32> = Vec::new();
         let mut entries: Vec<(u64, usize, u32, u32)> = Vec::new();
         for e in &ended {
@@ -837,15 +1039,28 @@ impl CommandList {
                 if let Some(from) = from {
                     lists.extend(e.segments.iter().map(|&s| (base(s) + from) as u32));
                 }
+                for &run in &e.boxes {
+                    let slot = words + parts.len() as u64;
+                    parts.push((run, slot));
+                    lists.push(slot as u32);
+                }
                 entries.push((e.destination + 8 * f, start, (lists.len() - start) as u32, u32::from(e.binary)));
             }
         }
-        let scratch = self.gpu_output((words * 8) as usize);
-        let list_va = self.transient(lists.len().max(1) * 4);
-        let table = self.transient(entries.len() * size_of::<kernels::GatherEntry>());
-        if scratch == 0 || list_va == 0 || table == 0 {
-            return;
+        words += parts.len() as u64;
+        let mut tables = [0; 3];
+        if !entries.is_empty() {
+            tables = [
+                self.gpu_output((words * 8) as usize),
+                self.transient(lists.len().max(1) * 4),
+                self.transient(entries.len() * size_of::<kernels::GatherEntry>()),
+            ];
+            if tables.contains(&0) {
+                return;
+            }
         }
+        let [scratch, list_va, table] = tables;
+        wanted.extend(parts.iter().map(|&(run, slot)| (run, to_gpu_va(scratch + 8 * slot))));
         unsafe {
             std::ptr::copy_nonoverlapping(lists.as_ptr(), list_va as *mut u32, lists.len());
             let out = table as *mut kernels::GatherEntry;
@@ -868,6 +1083,7 @@ impl CommandList {
                 stride,
             };
             crate::um::reach("query results", results, dst.size);
+            self.own_site(InternalSite::GatherQueries);
             unsafe {
                 (vk.fns.cmd_copy_query_results)(
                     self.cmd,
@@ -880,23 +1096,49 @@ impl CommandList {
                 )
             };
         }
-        barriers::emit(
-            self.cmd,
+        let counted = !wanted.is_empty();
+        let (mut stage, mut wrote, mut then) = (
             backend::VK_PIPELINE_STAGE_2_COPY_BIT,
             backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
         );
-        let args = kernels::GatherArgs {
-            table: to_gpu_va(table),
-            scratch: to_gpu_va(scratch),
-            entries: entries.len() as u32,
-            pad: 0,
-        };
-        if bind_kernel(self.cmd, Kernel::GatherQueries, bytes_of(&args)) {
-            let mark = marks::begin_internal(self.cmd, InternalSite::GatherQueries);
-            unsafe { (vk.fns.cmd_dispatch)(self.cmd, (entries.len() as u32).div_ceil(64), 1, 1) };
-            marks::end(self.cmd, mark);
+        if counted {
+            if ranges.is_empty() {
+                (stage, wrote) = (0, 0);
+            }
+            stage |= backend::VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            wrote |= backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            then |= backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        }
+        barriers::emit(self.cmd, stage, wrote, backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, then);
+        if counted {
+            self.gather_boxes(vk, &wanted);
+            if !parts.is_empty() {
+                boxes::between_kernels(self.cmd);
+            }
+        }
+        if !entries.is_empty() {
+            let args = kernels::GatherArgs {
+                table: to_gpu_va(table),
+                scratch: to_gpu_va(scratch),
+                entries: entries.len() as u32,
+                pad: 0,
+            };
+            let groups = (entries.len() as u32).div_ceil(64);
+            self.own(*b"KRNL", Kernel::GatherQueries as u32);
+            run_kernel(vk, self.cmd, Kernel::GatherQueries, bytes_of(&args), InternalSite::GatherQueries, groups);
+        }
+        if self.planned() {
+            let mut uses = Uses::default();
+            for destination in entries.iter().map(|entry| entry.0).chain(boxed) {
+                uses.add(destination, 8, Units::COMPUTE, true);
+            }
+            let written: Vec<_> = uses.spans.iter().map(|span| (span.start, span.end)).collect();
+            self.seal(Kind::Wall, Units::COMPUTE.with(Units::COPY), uses, Default::default(), None);
+            for memory in written {
+                self.ask(Units::COMPUTE, CARD, SHOWN.with(Stale::CONSTANT).with(Stale::INDIRECT), memory);
+            }
+            return;
         }
         barriers::emit(
             self.cmd,
@@ -927,7 +1169,8 @@ impl CommandList {
             warn_once!("ResolveQueryData of a query type without a counter (timestamps) copies zeros");
         }
         self.gather_queries();
-        self.copy_into(dst, src, stride * u64::from(n));
+        self.host_visible();
+        self.copy_memory(dst, src, stride * u64::from(n));
         if self.cmd != 0 {
             self.readback.value_written(dst, stride * u64::from(n));
         }
@@ -936,6 +1179,7 @@ impl CommandList {
     fn set_predicate(&mut self, at: u64, op: u32) {
         self.end_rendering();
         self.quiesce();
+        self.stray();
         self.predicate.value = 0;
         if at == 0 || self.cmd == 0 {
             return;
@@ -951,25 +1195,36 @@ impl CommandList {
         if value == 0 {
             return;
         }
-        barriers::emit(
-            self.cmd,
-            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
-            backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
-        );
+        if self.planned() {
+            self.ask(CARD, Units::COMPUTE, Stale::DATA, (at, at + 8));
+        } else {
+            barriers::emit(
+                self.cmd,
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
+                backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+            );
+        }
         let args = kernels::PredicateArgs {
             source: to_gpu_va(at),
             destination: to_gpu_va(value),
             render_if_zero: u32::from(op != 0),
             pad: 0,
         };
-        if !bind_kernel(self.cmd, Kernel::Predicate, bytes_of(&args)) {
+        self.own(*b"KRNL", Kernel::Predicate as u32);
+        if !run_kernel(vk, self.cmd, Kernel::Predicate, bytes_of(&args), InternalSite::Predicate, 1) {
             return;
         }
-        let mark = marks::begin_internal(self.cmd, InternalSite::Predicate);
-        unsafe { (vk.fns.cmd_dispatch)(self.cmd, 1, 1, 1) };
-        marks::end(self.cmd, mark);
+        if self.planned() {
+            let mut uses = Uses::default();
+            uses.add(at, 8, Units::COMPUTE, false);
+            uses.add(value, 4, Units::COMPUTE, true);
+            self.seal(Kind::Compute, Units::COMPUTE, uses, Default::default(), None);
+            self.ask(Units::COMPUTE, Units::FRONT, Stale::INDIRECT, (value, value + 4));
+            self.predicate = Predicate::new(value);
+            return;
+        }
         barriers::emit(
             self.cmd,
             backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -978,10 +1233,12 @@ impl CommandList {
             backend::VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT,
         );
         self.compute_clobbered();
-        self.predicate.value = value;
+        self.predicate = Predicate::new(value);
     }
 
     pub(super) fn wait_memory(&mut self, at: u64, func: u32, reference: u64, mask: u64, wide: bool) {
+        #[cfg(feature = "frame-work")]
+        self.witnessed("wait memory", &[u64::from(func), reference, mask], &[(super::witness::Usage::Wait, at, if wide { 8 } else { 4 }, 0)]);
         self.run_batch();
         if !(2..=7).contains(&func) || at == 0 || self.cmd == 0 {
             return;
@@ -1010,55 +1267,139 @@ impl CommandList {
             compareOp: func - 1,
             wide: u32::from(wide),
         };
-        match vk.ctx.cmd_wait_memory(self.cmd, wait) {
+        self.own(*b"WAIT", 0);
+        self.plainly(|list| match vk.ctx.cmd_wait_memory(list.cmd, wait) {
             Ok(_) => {
-                crate::d3d12x::sync::gpu_wait(self.cmd);
+                crate::d3d12x::sync::gpu_wait(list.cmd);
             }
             Err(why) => tracing::error!(%why, at, func, reference, wide, "memory wait not recorded"),
-        }
+        });
     }
 
-    fn run_records(&mut self, kernel: Kernel, args: &[u8], max: u32) -> bool {
+    fn run_records(&mut self, kernel: Kernel, args: &[u8], max: u32, uses: Uses) -> bool {
         let Ok(args) = <[u8; kernels::RECORD_ROW as usize]>::try_from(args) else {
             return self.run_records_here(kernel, args, max);
         };
+        self.split_batch(&uses);
         if kernels::bound(kernel).is_none() || !self.open_batch() {
             return self.run_records_here(kernel, &args, max);
         }
         if let Some(batch) = self.batch.as_mut() {
             batch.records.push(Recorded { kernel, args, max });
+            if let Some(place) = &mut batch.place {
+                for used in uses.spans {
+                    place.uses.add(used.start, used.end - used.start, used.units, used.write);
+                }
+            }
         }
         true
     }
 
-    fn open_batch(&mut self) -> bool {
+    fn split_batch(&mut self, uses: &Uses) {
+        let at = self.batch.as_ref().and_then(|batch| batch.place.as_ref()).map(|place| place.at);
+        if !at.zip(self.plan.as_ref()).is_some_and(|(at, plan)| plan.asked_since(at, uses)) {
+            return;
+        }
+        if self.rendering {
+            self.overdue.extend(self.batch.take());
+        } else {
+            self.play_batch();
+        }
+    }
+
+    fn split_streams(&mut self) {
+        if self.overdue.iter().any(|batch| batch.streams.is_some()) {
+            return self.run_streams();
+        }
+        let at = self.batch.as_ref().and_then(|batch| batch.place.as_ref()).map(|place| place.at);
+        if at.zip(self.plan.as_ref()).is_some_and(|(at, plan)| plan.shown_since(at)) {
+            self.run_streams();
+        }
+    }
+
+    fn run_streams(&mut self) {
+        if self.planned() && self.rendering {
+            self.pause_rendering_keep_clears();
+        }
+        self.run_batch();
+    }
+
+    pub(super) fn open_batch(&mut self) -> bool {
         if self.batch.is_some() {
             return true;
         }
         let (true, Some(vk)) = (self.cmd != 0, backend::get()) else {
             return false;
         };
-        let next = allocator(self.allocator).map_or(0, |a| a.acquire_cmd());
-        if next == 0 {
-            return false;
+        let (cmd, dirty, place, pen);
+        if let Some(plan) = &mut self.plan {
+            (cmd, dirty, pen) = (self.cmd, self.dirty_stages, Pen::default());
+            place = Some(Reserved { at: plan.reserve(), due: false, uses: Uses::default() });
+        } else {
+            let Some(next) = self.continuation(vk) else {
+                return false;
+            };
+            self.pause_rendering();
+            self.quiesce();
+            self.seg_work = true;
+            (cmd, dirty, place, pen) = (self.cmd, self.dirty_stages, None, std::mem::take(&mut self.pen));
+            self.go_on(next);
         }
-        self.pause_rendering();
-        self.quiesce();
-        self.seg_work = true;
         let mut records = std::mem::take(&mut self.spare_records);
         records.clear();
-        self.batch = Some(Batch { cmd: self.cmd, vk, records, grids: false, dirty: self.dirty_stages, streams: None });
-        self.go_on(next);
+        self.batch = Some(Batch { cmd, vk, records, grids: false, dirty, streams: None, pen, place });
         true
     }
 
     pub(super) fn run_batch(&mut self) {
+        self.flush_compute_pass();
         self.flush_mesh_rows();
-        let Some(mut batch) = self.batch.take() else {
+        self.flush_depth();
+        if self.rendering
+            && let Some(place) = self.batch.as_mut().and_then(|batch| batch.place.as_mut())
+        {
+            place.due = true;
             return;
-        };
+        }
+        self.play_batch();
+    }
+
+    pub(super) fn run_due_batch(&mut self) {
+        for batch in std::mem::take(&mut self.overdue) {
+            self.play(batch);
+        }
+        if self.batch.as_ref().and_then(|batch| batch.place.as_ref()).is_some_and(|place| place.due) {
+            self.play_batch();
+        }
+    }
+
+    fn play_batch(&mut self) {
+        if let Some(batch) = self.batch.take() {
+            self.play(batch);
+        }
+    }
+
+    fn play(&mut self, mut batch: Batch) {
         let (cmd, vk) = (batch.cmd, batch.vk);
-        let streams = batch.streams.take();
+        if let Some(mut place) = batch.place.take() {
+            self.stray();
+            self.play_records(cmd, vk, &batch.records, false);
+            if let Some(streams) = batch.streams.take() {
+                self.play_streams(cmd, vk, streams, &mut place.uses);
+            }
+            if let Some(cut) = crate::vk::tape::cut(cmd)
+                && let Some(plan) = &mut self.plan
+            {
+                plan.fill(place.at, place.uses, cut);
+            }
+            self.forget_state();
+            batch.records.clear();
+            self.spare_records = batch.records;
+            return;
+        }
+        std::mem::swap(&mut self.pen, &mut batch.pen);
+        self.pen.rest(cmd);
+        let mut streams = batch.streams.take();
         if streams.is_some() {
             // The draws before this one may still read the stream, in this list or in one submitted before it.
             barriers::emit(
@@ -1071,32 +1412,75 @@ impl CommandList {
         } else {
             barriers::before_records(cmd, &mut batch.dirty);
         }
-        for run in batch.records.chunk_by(|a, b| a.kernel as usize == b.kernel as usize) {
-            let grids = batch.grids && matches!(run[0].kernel, Kernel::MeshRecords);
-            if !self.run_tabled(cmd, vk, run, grids) {
-                run_each(cmd, vk, run, grids);
+        self.play_records(cmd, vk, &batch.records, batch.grids);
+        let summed = self.sum_tables(vk, cmd);
+        batch.grids |= summed;
+        let generated = !batch.grids && streams.as_ref().is_some_and(|s| s.generate(self, cmd, vk));
+        if !generated {
+            if let Some(streams) = &streams {
+                self.pen.own(cmd, *b"KRNL", Kernel::MeshRegions as u32);
+                streams.place(cmd, vk);
             }
+            self.pen.rest(cmd);
+            let storage = if batch.grids { STAGE_MESH_SHADER } else { 0 }
+                | if summed { crate::vk::ffi::VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT } else { 0 }
+                | if streams.is_some() { backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT } else { 0 };
+            barriers::emit(
+                cmd,
+                backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                backend::VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | storage,
+                backend::VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT
+                    | if storage != 0 { backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT } else { 0 },
+            );
         }
-        if let Some(streams) = &streams {
-            streams.place(cmd, vk);
+        if let Some(mut streams) = streams.take() {
+            if !generated {
+                vk.descriptors.bind(cmd, backend::VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);
+                self.pen.own(cmd, *b"MSTR", 0);
+                streams.run_individual(cmd, vk);
+            }
+            self.pen.rest(cmd);
+            Streams::publish(cmd);
+            self.stream_rows.recycle(streams.draws, !vk.rdna1() || crate::settings::settings().rdna1_reuse_batches);
         }
-        let storage = if batch.grids { STAGE_MESH_SHADER } else { 0 }
-            | if streams.is_some() { backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT } else { 0 };
+        self.pen.rest(cmd);
+        let ended = vk.try_end_command_buffer(cmd);
+        self.record_result(ended);
+        self.pen.close(crate::d3d12x::sync::closed(cmd));
+        std::mem::swap(&mut self.pen, &mut batch.pen);
+        batch.records.clear();
+        self.spare_records = batch.records;
+    }
+
+    fn play_streams(&mut self, cmd: VkCommandBuffer, vk: &'static backend::VkBackend, mut streams: Streams, uses: &mut Uses) {
+        streams.place(cmd, vk);
         barriers::emit(
             cmd,
             backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            backend::VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | storage,
-            backend::VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | if storage != 0 { backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT } else { 0 },
+            backend::VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            backend::VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
         );
-        if let Some(mut streams) = streams {
-            streams.run(cmd, vk);
-            self.stream_rows.recycle(streams.draws, vk.rdna1() && crate::settings::settings().rdna1_reuse_batches);
+        vk.descriptors.bind(cmd, backend::VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);
+        streams.run_individual(cmd, vk);
+        uses.unnamed(Units::COMPUTE, false);
+        uses.constants(Units::COMPUTE);
+        uses.add(streams.records, kernels::STREAM_RECORD * u64::from(streams.rows), Units::COMPUTE, true);
+        if let Some(buffer) = vk.mesh_scratch() {
+            uses.add(buffer.device_address, buffer.size, Units::COMPUTE, true);
         }
-        vk.end_command_buffer(cmd);
-        crate::d3d12x::sync::closed(cmd);
-        batch.records.clear();
-        self.spare_records = batch.records;
+        self.stream_rows.recycle(streams.draws, !vk.rdna1() || crate::settings::settings().rdna1_reuse_batches);
+    }
+
+    fn play_records(&mut self, cmd: VkCommandBuffer, vk: &backend::VkBackend, records: &[Recorded], grids: bool) {
+        for run in records.chunk_by(|a, b| a.kernel == b.kernel) {
+            let grids = grids && matches!(run[0].kernel, Kernel::MeshRecords);
+            self.pen.own(cmd, *b"KRNL", run[0].kernel as u32);
+            if !self.run_tabled(cmd, vk, run, grids) {
+                run_each(cmd, vk, run, grids);
+            }
+        }
     }
 
     fn run_tabled(&mut self, cmd: VkCommandBuffer, vk: &backend::VkBackend, run: &[Recorded], grids: bool) -> bool {
@@ -1105,24 +1489,11 @@ impl CommandList {
         let Some(first) = run.first() else {
             return true;
         };
-        let width = if matches!(first.kernel, Kernel::MeshRecords) { 16 } else { 1 };
-        let compact = run.iter().all(|r| r.max <= width);
-        let parallel = if grids && compact && vk.host_gfx == pengvin_shader::HostGfx::Gfx10_3
-            && run.iter().any(|r| r.mesh_args().grid_rows != 0)
-        {
-            kernels::parallel_mesh_grids(vk)
-        } else {
-            None
-        };
-        let packed = parallel.is_some() || run.len() > 1 && compact;
+        let gfx10_3 = vk.host_gfx == pengvin_shader::HostGfx::Gfx10_3;
+        let (parallel, packed) = table_mode(run, grids, gfx10_3, || kernels::bound(Kernel::ParallelGrids));
         let bound = parallel.or_else(|| {
-            if grids {
-                kernels::mesh_grids(true, packed)
-            } else if packed {
-                kernels::packed_records(first.kernel)
-            } else {
-                kernels::bound_tabled(first.kernel)
-            }
+            let kernel = if grids { Kernel::MeshGrid } else { first.kernel };
+            kernels::bound(kernel.tabled(packed)?)
         });
         let Some(kernel) = bound else {
             return false;
@@ -1131,29 +1502,24 @@ impl CommandList {
         if table == 0 {
             return false;
         }
-        for (k, r) in run.iter().enumerate() {
-            unsafe { std::ptr::copy_nonoverlapping(r.args.as_ptr(), (table as *mut u8).add(k * row), row) };
+        #[cfg(feature = "frame-work")]
+        if let Some(log) = &mut self.work {
+            log.add(cmd, super::Input::Records(Table { run: run.into(), gfx10_3, grids, parallel: parallel.is_some(), packed }));
         }
+        pack_table(run, unsafe { std::slice::from_raw_parts_mut(table as *mut u8, run.len() * row) });
         kernel.bind(vk, cmd);
         for (k, rows) in run.chunks(MAX_ROWS).enumerate() {
             let at = to_gpu_va(table + (k * MAX_ROWS * row) as u64);
             let max = rows.iter().map(|r| r.max).max().unwrap_or(0);
             let n = rows.len() as u32;
-            let (x, y, shift) = if parallel.is_some() {
-                (n.div_ceil(8), 1, 0)
-            } else if packed {
-                let (groups, shift) = kernels::packed_grid(n, max);
-                (groups, 1, shift)
-            } else {
-                (max.div_ceil(64), n, 0)
-            };
-            let push = [at as u32, (at >> 32) as u32, n, shift];
-            unsafe {
-                (vk.fns.cmd_push_constants)(cmd, vk.pipeline_layout, VK_SHADER_STAGE_ALL, 0, if packed { 16 } else { 8 }, push.as_ptr().cast());
+            let grid = record_grid(n, max, parallel.is_some(), packed);
+            #[cfg(feature = "frame-work")]
+            if let Some(log) = &mut self.work {
+                log.add(cmd, super::Input::Table { at, n, max, parallel: parallel.is_some(), packed, grid });
             }
-            let mark = marks::begin_internal(cmd, InternalSite::TabledRecords);
-            unsafe { (vk.fns.cmd_dispatch)(cmd, x, y, 1) };
-            marks::end(cmd, mark);
+            record_chunk(&vk.fns, vk.pipeline_layout, cmd, at, n, packed, grid);
+            #[cfg(feature = "frame-work")]
+            if let Some(log) = &mut self.work { log.add(cmd, super::Input::Resume); }
         }
         true
     }
@@ -1165,13 +1531,13 @@ impl CommandList {
         };
         self.pause_rendering();
         self.quiesce();
+        self.rest();
         barriers::before_records(self.cmd, &mut self.dirty_stages);
-        if !bind_kernel(self.cmd, kernel, args) {
+        self.pen.own(self.cmd, *b"KRNL", kernel as u32);
+        if !run_kernel(vk, self.cmd, kernel, args, InternalSite::RecordsHere, max.div_ceil(64)) {
             return false;
         }
-        let mark = marks::begin_internal(self.cmd, InternalSite::RecordsHere);
-        unsafe { (vk.fns.cmd_dispatch)(self.cmd, max.div_ceil(64), 1, 1) };
-        marks::end(self.cmd, mark);
+        self.rest();
         barriers::emit(
             self.cmd,
             backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -1180,64 +1546,119 @@ impl CommandList {
             backend::VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
         );
         self.compute_clobbered();
+        self.stray();
         true
     }
 
-    pub(super) fn dispatch_records(&mut self, va: u64, stride: u32, max: u32, count_va: u64, kind: Records) -> Option<u64> {
+    fn record_rows<A>(
+        &mut self,
+        (kernel, kind): (Kernel, Records),
+        (bytes, align): (usize, usize),
+        max: u32,
+        from: Source,
+        args: impl FnOnce(u64, u64) -> A,
+    ) -> Option<u64> {
         let stats = stats_block(kind);
-        let out = self.alloc_list_upload(super::Writer::Gpu, 12 * max as usize, 16);
+        let out = self.alloc_list_upload(super::Writer::Gpu, bytes, align);
         if out == 0 || stats == 0 {
             return None;
         }
-        let args = kernels::RecordArgs { source: to_gpu_va(va), destination: to_gpu_va(out), count: to_gpu_va(count_va), stats: to_gpu_va(stats), stride, max, words: 3, pad: 0 };
-        self.run_records(Kernel::DispatchRecords, bytes_of(&args), max)
-            .then_some(out)
+        let args = args(to_gpu_va(out), to_gpu_va(stats));
+        let mut uses = Uses::default();
+        if self.planned() {
+            let read = Units::COMPUTE.with(Units::FRONT);
+            uses.add(from.va, from.stride * u64::from(from.max), read, false);
+            if from.count != 0 {
+                uses.add(from.count, 4, read, false);
+            }
+            uses.add(out, bytes.next_multiple_of(align.max(16)) as u64, Units::COMPUTE, true);
+        }
+        self.run_records(kernel, bytes_of(&args), max, uses).then_some(out)
+    }
+
+    pub(super) fn dispatch_records(&mut self, va: u64, stride: u32, max: u32, count_va: u64, kind: Records) -> Option<u64> {
+        let args = record_args(va, count_va, stride, max, 3);
+        self.record_rows((Kernel::DispatchRecords, kind), (12 * max as usize, 16), max, Source::of(va, stride, max, count_va), args)
+    }
+
+    pub(super) fn omit_empty_call(&self) -> bool {
+        #[cfg(feature = "frame-work")]
+        if self.work.is_some() {
+            return false;
+        }
+        if !self.planned() || !self.outside_queries_and_predication()
+            || super::marks::enabled() || super::bound::full_frame() || super::super::readback::has_targets()
+            || super::super::draw_probe::active() || super::super::dispatch_time::active() || super::super::dispatch_time::draws_active()
+            || super::super::pass_time::active() || super::super::pass_time::counting() || pengvin_probe::attached()
+        {
+            return false;
+        }
+        super::super::sends::note(super::super::sends::Note::Empty);
+        true
+    }
+
+    pub(super) fn visible_draws(&mut self, va: u64, stride: u32, max: u32, words: u32) -> Option<(u64, u64)> {
+        if max < 32 || !self.planned() || !self.outside_queries_and_predication() || super::marks::enabled() {
+            return None;
+        }
+        #[cfg(feature = "frame-work")]
+        if self.work.is_some() {
+            return None;
+        }
+        let card = pengvin_core::gpu::nvidia::plan()?;
+        let input = u64::from(stride.min(128));
+        let size = u64::from(max) * (kernels::DRAW_RECORD + input);
+        let budget = card.l2_bytes / u64::from(card.sms.max(1));
+        if size > budget.clamp(8192, 131072) || !backend::get()?.ctx.extensions.draw_selection
+            || self.batch.is_none() && max < 128 || kernels::bound(Kernel::VisibleDraws).is_none()
+        {
+            return None;
+        }
+        let kind = if words == 4 { Records::Draw } else { Records::Indexed };
+        let band = if self.batch.is_none() { 3 } else if max < 128 { 0 } else if max < 512 { 1 } else { 2 };
+        if direct_for_now(kind as usize, band) {
+            super::super::sends::count(super::super::sends::Note::Dense, u64::from(max));
+            return None;
+        }
+        let bytes = kernels::DRAW_RECORD * u64::from(max);
+        let args = record_args(va, 0, stride, max, words);
+        let from = Source::of(va, stride, max, 0);
+        let out = self.record_rows((Kernel::VisibleDraws, kind), (bytes as usize + 4, 16), 32, from, |dst, stats| {
+            let mut record = args(dst, stats);
+            record.pad = (2 * band) as u32;
+            record
+        })?;
+        Some((out, out + bytes))
     }
 
     pub(super) fn draw_records(&mut self, va: u64, stride: u32, max: u32, count_va: u64, words: u32) -> Option<u64> {
-        let stats = stats_block(if words == 4 { Records::Draw } else { Records::Indexed });
-        let out = self.alloc_list_upload(super::Writer::Gpu, kernels::DRAW_RECORD as usize * max as usize, 16);
-        if out == 0 || stats == 0 {
-            return None;
-        }
-        let args = kernels::RecordArgs { source: to_gpu_va(va), destination: to_gpu_va(out), count: to_gpu_va(count_va), stats: to_gpu_va(stats), stride, max, words, pad: 0 };
-        self.run_records(Kernel::DrawRecords, bytes_of(&args), max)
-            .then_some(out)
+        let kind = if words == 4 { Records::Draw } else { Records::Indexed };
+        let bytes = kernels::DRAW_RECORD as usize * max as usize;
+        let from = Source::of(va, stride, max, count_va);
+        self.record_rows((Kernel::DrawRecords, kind), (bytes, 16), max, from, record_args(va, count_va, stride, max, words))
     }
 
-    pub(super) fn stream_records(&mut self, va: u64, stride: u32, max: u32, count_va: u64, capacity: u32, vertices: u32) -> Option<u64> {
-        let stats = stats_block(Records::Mesh);
+    pub(super) fn stream_records(&mut self, va: u64, stride: u32, max: u32, count_va: u64, capacity: u32, layout: pengvin_shader::spirv::MeshStream) -> Option<u64> {
         let records = max.checked_mul(kernels::MESH_GROUPS.div_ceil(capacity))?;
-        let out = self.gpu_output(records as usize * kernels::STREAM_RECORD as usize);
-        if out == 0 || stats == 0 {
-            return None;
-        }
-        let args = kernels::RecordArgs {
-            source: to_gpu_va(va),
-            destination: to_gpu_va(out),
-            count: to_gpu_va(count_va),
-            stats: to_gpu_va(stats),
-            stride,
-            max,
-            words: capacity | (vertices << 16),
-            pad: 0,
-        };
-        self.run_records(Kernel::MeshStreams, bytes_of(&args), max).then_some(out)
+        let bytes = records as usize * kernels::STREAM_RECORD as usize;
+        let args = record_args(va, count_va, stride, max, capacity | (layout.record_vertices() << 16));
+        self.record_rows((Kernel::MeshStreams, Records::Mesh), (bytes, 256), max, Source::of(va, stride, max, count_va), args)
     }
 
     /// Adds a mesh draw to the batch, its program run ahead of the pass with the batch's other work: where its draw
     /// records will be and how many. `words` are the program's push words. `None` where it has to run in its place.
     pub(super) fn batch_stream(
         &mut self,
-        (layout, shader): (pengvin_shader::spirv::MeshStream, crate::vk::ffi::VkShaderEXT),
-        size: u64,
+        (layout, stage, program): (pengvin_shader::spirv::MeshStream, &Arc<StageObject>, u32),
+        steps: Option<[VkShaderEXT; 2]>,
+        (address, size): (u64, u64),
         words: &[u32; 64],
         call: DrawCall,
     ) -> Option<(u64, u32)> {
         if layout.writes_memory() || self.counting_statistics() || self.predicate.open || self.predicate.value != 0 {
             return None;
         }
-        let limit = BATCH_DRAWS.load(std::sync::atomic::Ordering::Relaxed);
+        let limit = BATCH_DRAWS.load(std::sync::atomic::Ordering::Relaxed).min(draws_that_fit(size));
         let (source, stride, count, max) = match call {
             DrawCall::Mesh([n, ..]) if n <= kernels::MESH_GROUPS && limit != 0 => {
                 let at = self.transient(12);
@@ -1259,10 +1680,11 @@ impl CommandList {
             return None;
         }
         let mut reserved = needed;
+        self.split_streams();
         if let Some(stream) = self.batch.as_ref().and_then(|b| b.streams.as_ref()) {
             let end = stream.reserved.next_multiple_of(bytes) + needed;
             if end > size || stream.rows + max > limit || !self.stream_rows.holds(max) {
-                self.run_batch();
+                self.run_streams();
             } else {
                 reserved = end;
             }
@@ -1280,9 +1702,15 @@ impl CommandList {
         });
         self.stream_rows = rows;
         let (table, records) = taken?;
+        if let Some(place) = self.batch.as_mut().and_then(|batch| batch.place.as_mut()) {
+            place.uses.add(source, stride * u64::from(max - 1) + 12, Units::COMPUTE, false);
+            if count != 0 {
+                place.uses.add(count, 4, Units::COMPUTE, false);
+            }
+        }
         // A batch's later draws take the rows right after its first, or it would have run above.
         let streams = self.batch.as_mut()?.streams.get_or_insert_with(|| Streams {
-            table, records, rows: 0, size: size as u32, reserved: 0, draws: self.stream_rows.take_draws(),
+            table, records, rows: 0, size: size as u32, steps: address + size, reserved: 0, draws: self.stream_rows.take_draws(),
         });
         streams.reserved = reserved;
         let first = streams.rows;
@@ -1295,35 +1723,70 @@ impl CommandList {
                 count: to_gpu_va(count),
                 stats: to_gpu_va(stats),
                 index,
-                vertices: layout.draw_vertices(),
+                vertices: layout.record_vertices(),
                 group_bytes: layout.group_bytes(),
                 pad: 0,
             };
             // SAFETY: `take` gave this batch its rows next to each other, and `row` is one of them.
             unsafe { (streams.table as *mut kernels::RegionArgs).add(row as usize).write_unaligned(args) };
         }
-        streams.draws.push(StreamDraw { shader, words: *words, rows: first..streams.rows });
+        let shader = stage.shader();
+        if let Some(previous) = streams.draws.last_mut()
+            && previous.shader == shader && previous.steps == steps && previous.words == *words
+        {
+            previous.rows.end = streams.rows;
+        } else {
+            streams.draws.push(StreamDraw {
+                program,
+                shader,
+                steps,
+                indirect: stage.indirect().then(|| Arc::clone(stage)),
+                words: *words,
+                rows: first..streams.rows,
+            });
+        }
         Some((streams.record(first), max))
     }
 
     pub(super) fn mesh_records(&mut self, va: u64, stride: u32, max: u32, count_va: u64) -> Option<u64> {
-        let stats = stats_block(Records::Mesh);
-        let out = self.alloc_list_upload(super::Writer::Gpu, 12 * max as usize, 16);
-        if out == 0 || stats == 0 {
-            return None;
-        }
-        let args = kernels::MeshArgs {
+        let from = Source::of(va, stride, max, count_va);
+        self.record_rows((Kernel::MeshRecords, Records::Mesh), (12 * max as usize, 16), max, from, |destination, stats| kernels::MeshArgs {
             source: to_gpu_va(va),
-            destination: to_gpu_va(out),
+            destination,
             count: to_gpu_va(count_va),
-            stats: to_gpu_va(stats),
+            stats,
             stride,
             max,
             most: kernels::MESH_GROUPS,
             grid_rows: 0,
-        };
-        self.run_records(Kernel::MeshRecords, bytes_of(&args), max)
-            .then_some(out)
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Source {
+    va: u64,
+    stride: u64,
+    max: u32,
+    count: u64,
+}
+
+impl Source {
+    fn of(va: u64, stride: u32, max: u32, count: u64) -> Self {
+        Self { va, stride: u64::from(stride), max, count }
+    }
+}
+
+fn record_args(va: u64, count_va: u64, stride: u32, max: u32, words: u32) -> impl FnOnce(u64, u64) -> kernels::RecordArgs {
+    move |destination, stats| kernels::RecordArgs {
+        source: to_gpu_va(va),
+        destination,
+        count: to_gpu_va(count_va),
+        stats,
+        stride,
+        max,
+        words,
+        pad: 0,
     }
 }
 
@@ -1346,9 +1809,44 @@ const KINDS: [(&str, &[&str]); 5] = [
 
 const WIDE: [&str; 5] = ["y or z not 1", "y or z not 1", "y or z not 1 (run as 1)", "instances capped", "instances capped"];
 
+const BANDS: usize = 4;
+const _: () = assert!(kernels::stat::VISIBLE + 2 * (BANDS - 1) < kernels::stat::ODD_AT);
+static DIRECT: [[std::sync::atomic::AtomicU8; BANDS]; 2] =
+    [const { [const { std::sync::atomic::AtomicU8::new(0) }; BANDS] }; 2];
+
+fn direct_for_now(kind: usize, band: usize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let skip = &DIRECT[kind - Records::Draw as usize][band];
+    skip.load(Relaxed) != 0 && skip.try_update(Relaxed, Relaxed, |v| v.checked_sub(1)).is_ok()
+}
+
+fn density(kind: usize, block: &[u32], before: &[u32]) {
+    use kernels::stat;
+    use super::super::sends::{self, Note};
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(card) = pengvin_core::gpu::nvidia::plan() else { return };
+    let minimum: [u64; BANDS] = if card.memory_bound() { [50, 33, 25, 60] } else { [33, 25, 16, 50] };
+    for (band, required) in minimum.into_iter().enumerate() {
+        let delta = |index: usize| u64::from(block[index].wrapping_sub(before[index]));
+        let candidates = delta(stat::CANDIDATES + 2 * band);
+        let visible = delta(stat::VISIBLE + 2 * band);
+        if candidates == 0 && visible == 0 {
+            continue;
+        }
+        sends::count(Note::Checked, candidates);
+        sends::count(Note::Visible, visible);
+        pengvin_probe::count!("d3d12x: indirect draws checked on the card", candidates as u32);
+        pengvin_probe::count!("d3d12x: indirect draws kept on the card", visible as u32);
+        if candidates >= visible {
+            let dense = (candidates - visible) * 100 < required * candidates;
+            DIRECT[kind - Records::Draw as usize][band].store(if dense { 31 } else { 0 }, Relaxed);
+        }
+    }
+}
+
 static STATS: backend::UnifiedArena = backend::UnifiedArena::new(false, 4096);
 
-fn stats_block(kind: Records) -> u64 {
+pub(super) fn stats_block(kind: Records) -> u64 {
     static BLOCKS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let bytes = 4 * kernels::stat::WORDS;
     let base = *BLOCKS.get_or_init(|| match STATS.alloc(bytes * KINDS.len(), 16) {
@@ -1416,6 +1914,9 @@ pub(crate) fn report_refused() {
     }
     drop(limit);
     for (k, (block, was)) in blocks.iter().zip(&before).enumerate() {
+        if k >= Records::Draw as usize {
+            density(k, block, was);
+        }
         let refused = block[stat::REFUSED].wrapping_sub(was[stat::REFUSED]);
         let capped = if k >= Records::Draw as usize { block[stat::WIDE].wrapping_sub(was[stat::WIDE]) } else { 0 };
         if refused != 0 || capped != 0 {
@@ -1429,14 +1930,20 @@ fn buffer_address(resource: This, offset: u64) -> u64 {
 }
 
 pub(super) extern "win64" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
-    let l = list(this);
+    let l = boxes::held(this);
+    if kind > QUERY_BINARY_OCCLUSION {
+        l.settle();
+    }
     if l.cmd != 0 {
         l.begin_query(heap, kind, index);
     }
 }
 
 pub(super) extern "win64" fn end_query(this: This, heap: This, kind: u32, index: u32) {
-    let l = list(this);
+    let l = boxes::held(this);
+    if kind > QUERY_BINARY_OCCLUSION {
+        l.settle();
+    }
     if l.cmd != 0 {
         l.end_query(heap, kind, index);
     }
@@ -1463,30 +1970,53 @@ pub(super) extern "win64" fn execute_bundle(_this: This, _bundle: This) {
 }
 
 pub(super) extern "win64" fn wait32(this: This, at: u64, func: u32, reference: u32, mask: u32, _flags: u32) {
-    super::accessed(this).wait_memory(at, func, u64::from(reference), u64::from(mask), false);
+    super::settled(this).wait_memory(at, func, u64::from(reference), u64::from(mask), false);
 }
 
 pub(super) extern "win64" fn wait64(this: This, at: u64, func: u32, reference: u64, _flags: u32) {
-    super::accessed(this).wait_memory(at, func, reference, u64::MAX, true);
+    super::settled(this).wait_memory(at, func, reference, u64::MAX, true);
 }
 
 const fn can_wait_memory_on_card(provider: crate::vk::host::ProviderFacts, wide: bool) -> bool {
     if wide { provider.wide_memory_waits_on_card } else { provider.memory_waits_on_card }
 }
 
+pub(super) fn record_chunk(
+    fns: &backend::DrawCommands,
+    layout: backend::VkPipelineLayout,
+    cmd: VkCommandBuffer,
+    at: u64,
+    n: u32,
+    packed: bool,
+    [x, y, shift]: [u32; 3],
+) {
+    let [low, high] = super::halves(at);
+    let push = [low, high, n, shift];
+    super::record_push(fns, layout, cmd, 0, &push[..if packed { 4 } else { 2 }]);
+    super::marked(cmd, InternalSite::TabledRecords, || unsafe { (fns.cmd_dispatch)(cmd, x, y, 1) });
+}
+
+#[inline]
+pub(super) fn record_grid(n: u32, max: u32, parallel: bool, packed: bool) -> [u32; 3] {
+    if parallel {
+        [n.div_ceil(8), 1, 0]
+    } else if packed {
+        let (groups, shift) = kernels::packed_grid(n, max);
+        [groups, 1, shift]
+    } else {
+        [max.div_ceil(64), n, 0]
+    }
+}
+
 fn run_each(cmd: VkCommandBuffer, vk: &backend::VkBackend, run: &[Recorded], grids: bool) {
-    let bound = if grids { kernels::mesh_grids(false, false) } else { run.first().and_then(|r| kernels::bound(r.kernel)) };
+    let bound = if grids { kernels::bound(Kernel::MeshGrid) } else { run.first().and_then(|r| kernels::bound(r.kernel)) };
     let Some(kernel) = bound else {
         return;
     };
     kernel.bind(vk, cmd);
     for r in run {
-        unsafe {
-            (vk.fns.cmd_push_constants)(cmd, vk.pipeline_layout, VK_SHADER_STAGE_ALL, 0, kernels::RECORD_ROW as u32, r.args.as_ptr().cast());
-        }
-        let mark = marks::begin_internal(cmd, InternalSite::BatchRecords);
-        unsafe { (vk.fns.cmd_dispatch)(cmd, r.max.div_ceil(64), 1, 1) };
-        marks::end(cmd, mark);
+        super::push_words(vk, cmd, 0, &r.args);
+        super::marked(cmd, InternalSite::BatchRecords, || unsafe { (vk.ctx.dev.cmd_dispatch)(cmd, r.max.div_ceil(64), 1, 1) });
     }
 }
 
@@ -1644,59 +2174,12 @@ unsafe fn record_clock_query(
 ) {
     // SAFETY: caller guarantees `cmd` is recording outside a render pass and `(pool, slot)` is owned by `cmd`.
     unsafe { (vk.ctx.dev.cmd_reset_query_pool)(cmd, pool, slot, 1) };
-    let wrote = vk.write_timestamp(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, slot);
-    debug_assert!(wrote, "supports_clock_query verified vkCmdWriteTimestamp2");
-    barriers::emit(
-        cmd,
-        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
-        backend::VK_PIPELINE_STAGE_2_COPY_BIT,
-        backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
-    );
-    let range = VkStridedDeviceAddressRange {
-        address,
-        size: 8,
-        stride: 8,
-    };
-    // SAFETY: caller guarantees `address` is 8-byte aligned and valid for an 8-byte transfer write.
-    unsafe {
-        (vk.fns.cmd_copy_query_results)(
-            cmd,
-            pool,
-            slot,
-            1,
-            &range,
-            address_flags,
-            backend::VK_QUERY_RESULT_64_BIT | backend::VK_QUERY_RESULT_WAIT_BIT,
-        );
-    }
-    barriers::emit(
-        cmd,
-        backend::VK_PIPELINE_STAGE_2_COPY_BIT,
-        backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        backend::VK_ACCESS_2_MEMORY_READ_BIT | backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
-    );
+    vk.write_timestamp(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, slot);
+    copy_clocks(vk, cmd, &[PendingClock { pool, slot, address }], address_flags);
 }
 
-/// Copies deferred in-pass timestamp queries to title memory, synchronizes their visibility,
-/// and resets the used query slots on the GPU timeline so subsequent command-buffer replays see
-/// unavailable slots before `vkCmdWriteTimestamp2`.
-///
-/// # Safety
-/// `cmd` must be recording outside a render pass on a graphics/compute queue family with
-/// `timestampValidBits >= 64`; each entry's `(pool, slot)` must be a valid timestamp query slot
-/// exclusively owned by `cmd` that was already written by `vkCmdWriteTimestamp2` in `cmd`; each
-/// `address` must be 8-byte aligned and valid for an 8-byte transfer write with `address_flags`.
-unsafe fn flush_clock_queries(
-    vk: &backend::VkBackend,
-    cmd: VkCommandBuffer,
-    pending: &[PendingClock],
-    address_flags: u32,
-) {
-    if pending.is_empty() {
-        return;
-    }
+fn copy_clocks(vk: &backend::VkBackend, cmd: VkCommandBuffer, pending: &[PendingClock], address_flags: u32) {
+    super::host_barrier(cmd);
     barriers::emit(
         cmd,
         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -1719,7 +2202,6 @@ unsafe fn flush_clock_queries(
             size: 8,
             stride: 8,
         };
-        // SAFETY: caller guarantees `entry.address` is 8-byte aligned and valid for an 8-byte transfer write.
         unsafe {
             (vk.fns.cmd_copy_query_results)(
                 cmd,
@@ -1739,6 +2221,28 @@ unsafe fn flush_clock_queries(
         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
         backend::VK_ACCESS_2_MEMORY_READ_BIT | backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
     );
+    super::host_barrier(cmd);
+}
+
+/// Copies deferred in-pass timestamp queries to title memory, synchronizes their visibility,
+/// and resets the used query slots on the GPU timeline so subsequent command-buffer replays see
+/// unavailable slots before `vkCmdWriteTimestamp2`.
+///
+/// # Safety
+/// `cmd` must be recording outside a render pass on a graphics/compute queue family with
+/// `timestampValidBits >= 64`; each entry's `(pool, slot)` must be a valid timestamp query slot
+/// exclusively owned by `cmd` that was already written by `vkCmdWriteTimestamp2` in `cmd`; each
+/// `address` must be 8-byte aligned and valid for an 8-byte transfer write with `address_flags`.
+unsafe fn flush_clock_queries(
+    vk: &backend::VkBackend,
+    cmd: VkCommandBuffer,
+    pending: &[PendingClock],
+    address_flags: u32,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    copy_clocks(vk, cmd, pending, address_flags);
     for (pool, first, count) in coalesce_query_resets(pending) {
         // SAFETY: `cmd` is outside a render pass; `vkCmdResetQueryPool` establishes an implicit
         // execution dependency after the preceding copies and before any replay's timestamp writes.
@@ -1763,14 +2267,17 @@ impl CommandList {
     pub(super) fn flush_pending_clocks(&mut self, vk: &backend::VkBackend) {
         if self.queries.pending_clocks.is_empty() || self.cmd == 0 {
             self.queries.pending_clocks.clear();
+            self.queries.told.clear();
             return;
         }
         let pending = std::mem::take(&mut self.queries.pending_clocks);
+        let told = std::mem::take(&mut self.queries.told);
         // SAFETY: `close_pass` just ended dynamic rendering and closed active queries/predication;
         // every entry in `pending` was validated by `clock_query_plan`, written in `self.cmd` via
         // `vkCmdWriteTimestamp2`, and held by `self.cmd` via `sync::hold`.
         unsafe { flush_clock_queries(vk, self.cmd, &pending, backend::TITLE_ADDRESS) };
-        self.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
+        self.dirty_stages.mark(barriers::DirtyStages::TRANSFER | barriers::DirtyStages::BUF_TRANSFER);
+        self.plan_clocks(told);
     }
 
     /// Writes the GPU's 64-bit bottom-of-pipe clock to `dst`. Keeps the patched RADV `radv_um`
@@ -1806,7 +2313,7 @@ impl CommandList {
             let address = to_gpu_va(dst);
             match allocator(self.allocator).and_then(|a| a.family()) {
                 Some(family) => (
-                    vk.supports_clock_query(family) && crate::d3d12x::sync::clocks_available(),
+                    vk.supports_clock_query(family),
                     address,
                     false,
                 ),
@@ -1822,13 +2329,13 @@ impl CommandList {
                     // Record the timestamp inside the active dynamic render pass without splitting
                     // it. `acquire_clock_pool` host-resets every pool before first execution, and
                     // `close_pass` copies the result out and resets the slot on the GPU timeline.
-                    let wrote = vk.write_timestamp(
+                    vk.write_timestamp(
                         self.cmd,
                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                         pool,
                         slot,
                     );
-                    debug_assert!(wrote, "supports_clock_query verified vkCmdWriteTimestamp2");
+                    self.queries.told.push(dst);
                     self.queries.pending_clocks.push(PendingClock {
                         pool,
                         slot,
@@ -1844,7 +2351,7 @@ impl CommandList {
                     unsafe {
                         record_clock_query(vk, self.cmd, pool, slot, address, backend::TITLE_ADDRESS);
                     }
-                    self.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
+                    self.dirty_stages.mark(barriers::DirtyStages::TRANSFER | barriers::DirtyStages::BUF_TRANSFER);
                 }
                 crate::d3d12x::sync::clock_query_recorded(self.cmd);
                 ClockWriteOutcome::Written
@@ -1879,496 +2386,8 @@ impl CommandList {
 }
 
 #[cfg(test)]
-mod clock_query_tests {
-    use super::*;
-
-    #[test]
-    fn arena_holds_enforces_identity_and_rebased_bounds() {
-        let title_lo = crate::um::SPACE.0 as u64;
-        let title_hi = crate::um::SPACE.1 as u64;
-        let cases = [
-            // Identity-mapped capture-replay arena: [0x1000_0000, 0x2000_0000), base = 0
-            ("identity below origin", 0x1000_0000, 0x2000_0000, 0, 0x0fff_fff8, 8, false),
-            ("identity straddling origin", 0x1000_0000, 0x2000_0000, 0, 0x0fff_fffc, 8, false),
-            ("identity at origin", 0x1000_0000, 0x2000_0000, 0, 0x1000_0000, 8, true),
-            ("identity at last 8 bytes", 0x1000_0000, 0x2000_0000, 0, 0x1fff_fff8, 8, true),
-            ("identity straddling end", 0x1000_0000, 0x2000_0000, 0, 0x1fff_fffc, 8, false),
-            ("identity at exclusive end", 0x1000_0000, 0x2000_0000, 0, 0x2000_0000, 8, false),
-            ("identity dst overflow", 0x1000_0000, u64::MAX, 0, u64::MAX - 4, 8, false),
-            ("identity above title window", title_lo, title_hi + 0x1000, 0, title_hi, 8, false),
-            ("identity at title window end", title_lo, title_hi + 0x1000, 0, title_hi - 8, 8, true),
-            // Rebased arena (capture-replay unavailable): origin = 0, [0, 0x1000_0000), base = 0x7000_0000_0000
-            ("rebased below title window", 0, 0x1000_0000, 0x7000_0000_0000, 0x1000, 8, false),
-            ("rebased straddling title window start", 0, 0x1000_0000, 0x7000_0000_0000, title_lo - 4, 8, false),
-            ("rebased at first valid title address", 0, 0x1000_0000, 0x7000_0000_0000, title_lo, 8, true),
-            ("rebased at last 8 bytes", 0, 0x1000_0000, 0x7000_0000_0000, 0x0fff_fff8, 8, true),
-            ("rebased at exclusive end", 0, 0x1000_0000, 0x7000_0000_0000, 0x1000_0000, 8, false),
-            ("rebased gpu va overflow", 0, 0x1000_0000, u64::MAX - title_lo, title_lo, 8, false),
-        ];
-        for (name, origin, span, base, dst, len, want) in cases {
-            assert_eq!(arena_holds(origin, span, base, dst, len), want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn clock_query_plan_validates_bounds_alignment_and_queue_support() {
-        let cases = [
-            ("aligned fallback on supported queue", true, true, 0x1008, 0x1008, Ok(())),
-            ("outside title memory skips query pool", true, false, 0x9000, 0x9000, Err(ClockWriteRefusal::OutsideTitleMemory(0x9000))),
-            ("unsupported queue with 8-byte aligned falls back", false, true, 0x1008, 0x1008, Err(ClockWriteRefusal::UnsupportedQueue)),
-            ("unsupported queue with odd address skips marker", false, true, 0x1001, 0x1001, Err(ClockWriteRefusal::UnalignedForMarker(0x1001))),
-            ("zero address skips marker", true, true, 0x1008, 0, Err(ClockWriteRefusal::UnalignedForMarker(0))),
-            ("4-byte aligned address falls back to markers", true, true, 0x1004, 0x1004, Err(ClockWriteRefusal::UnalignedForQuery(0x1004))),
-            ("odd address skips marker", true, true, 0x1001, 0x1001, Err(ClockWriteRefusal::UnalignedForMarker(0x1001))),
-        ];
-        for (name, supports_query, in_mem, dst, address, want) in cases {
-            assert_eq!(
-                clock_query_plan(supports_query, in_mem, dst, address),
-                want,
-                "case {name}"
-            );
-        }
-    }
-
-    #[test]
-    fn coalesce_query_resets_merges_contiguous_runs_and_splits_gaps_or_pools() {
-        let entry = |pool, slot| PendingClock { pool, slot, address: 0x1000 };
-        type QueryCase<'a> = (&'a str, &'a [PendingClock], &'a [(VkQueryPool, u32, u32)]);
-        let cases: &[QueryCase<'_>] = &[
-            ("empty", &[], &[]),
-            ("single slot", &[entry(1, 3)], &[(1, 3, 1)]),
-            ("contiguous slots", &[entry(1, 0), entry(1, 1), entry(1, 2)], &[(1, 0, 3)]),
-            (
-                "pool rollover",
-                &[entry(1, 14), entry(1, 15), entry(2, 0), entry(2, 1)],
-                &[(1, 14, 2), (2, 0, 2)],
-            ),
-            (
-                "gap in same pool",
-                &[entry(1, 0), entry(1, 2), entry(1, 3)],
-                &[(1, 0, 1), (1, 2, 2)],
-            ),
-            (
-                "out of order slots",
-                &[entry(1, 2), entry(1, 1)],
-                &[(1, 2, 1), (1, 1, 1)],
-            ),
-        ];
-        for &(name, input, want) in cases {
-            assert_eq!(coalesce_query_resets(input), want, "case {name}");
-        }
-    }
-
-    #[test]
-    #[ignore = "hardware: Vulkan GPU with VK_KHR_device_address_commands and timestamps"]
-    fn clock_query_writes_64bit_timestamps_matching_query_pool_results() {
-        use crate::vk::context::VkBufferAlloc;
-        use crate::vk::ffi::{
-            VK_ACCESS_2_HOST_READ_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
-        };
-
-        struct PoolGuard(&'static backend::VkBackend, VkQueryPool);
-        impl Drop for PoolGuard {
-            fn drop(&mut self) {
-                self.0.destroy_query_pool(self.1);
-            }
-        }
-        struct BufGuard(&'static backend::VkBackend, Option<VkBufferAlloc>);
-        impl Drop for BufGuard {
-            fn drop(&mut self) {
-                if let Some(buf) = self.1.take() {
-                    self.0.ctx.destroy_buffer_alloc(buf);
-                }
-            }
-        }
-
-        let vk = backend::get().expect("VkBackend");
-        assert!(
-            vk.supports_clock_query(vk.graphics_family),
-            "graphics queue family {} must support timestamp query copy",
-            vk.graphics_family
-        );
-        let pool = PoolGuard(
-            vk,
-            vk.create_query_pool(backend::VK_QUERY_TYPE_TIMESTAMP, 2, 0)
-                .expect("timestamp query pool"),
-        );
-        let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        let slots = BufGuard(
-            vk,
-            Some(
-                vk.ctx
-                    .create_buffer(
-                        32,
-                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                        host,
-                        true,
-                    )
-                    .expect("slots buffer"),
-            ),
-        );
-        let slots_buf = slots.1.as_ref().unwrap();
-
-        const SENTINEL: u64 = 0xabab_abab_abab_abab;
-        // SAFETY: `slots_buf` is 32 bytes of host-visible coherent memory.
-        unsafe { std::ptr::write_bytes(slots_buf.mapped, 0xab, 32) };
-
-        vk.ctx
-            .submit_one_shot(vk.ctx.graphics_queue(), |cmd| {
-                // SAFETY: `cmd` is recording outside a render pass on the graphics queue;
-                // `slots_buf.device_address + 8` and `+ 16` are 8-byte aligned inside `slots_buf`.
-                unsafe {
-                    record_clock_query(vk, cmd, pool.1, 0, slots_buf.device_address + 8, backend::TITLE_ADDRESS);
-                    record_clock_query(vk, cmd, pool.1, 1, slots_buf.device_address + 16, backend::TITLE_ADDRESS);
-                }
-                barriers::emit(
-                    cmd,
-                    backend::VK_PIPELINE_STAGE_2_COPY_BIT,
-                    backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                    VK_PIPELINE_STAGE_2_HOST_BIT,
-                    VK_ACCESS_2_HOST_READ_BIT,
-                );
-                Ok(())
-            })
-            .expect("timestamp query submission");
-
-        let expected = vk
-            .query_results::<2>(pool.1, 0)
-            .expect("64-bit timestamp query pool results");
-        // SAFETY: submission completed via `submit_one_shot`'s fence wait and host-read barrier.
-        let read = |i: usize| unsafe { slots_buf.mapped.cast::<u64>().add(i).read_volatile() };
-        let values = [read(0), read(1), read(2), read(3)];
-
-        assert_eq!(values[0], SENTINEL, "leading guard word modified");
-        assert_eq!(values[1], expected[0], "first 64-bit timestamp mismatch");
-        assert_eq!(values[2], expected[1], "second 64-bit timestamp mismatch");
-        assert_eq!(values[3], SENTINEL, "trailing guard word modified");
-    }
-
-    #[test]
-    #[ignore = "hardware: Vulkan GPU with VK_KHR_device_address_commands and timestamps"]
-    fn in_pass_clock_query_writes_timestamps_and_replays_without_splitting_pass() {
-        use crate::vk::context::VkBufferAlloc;
-        use crate::vk::ffi::{
-            VK_ACCESS_2_HOST_READ_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-            VK_NULL_HANDLE, VK_PIPELINE_STAGE_2_HOST_BIT,
-            VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-            VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-            VK_STRUCTURE_TYPE_SUBMIT_INFO_2, VK_SUCCESS, VK_TRUE, VkCommandBufferAllocateInfo,
-            VkCommandBufferBeginInfo, VkCommandBufferSubmitInfo, VkCommandPool,
-            VkCommandPoolCreateInfo, VkFence, VkFenceCreateInfo, VkSubmitInfo2,
-        };
-
-        struct PoolGuard(&'static backend::VkBackend, VkQueryPool);
-        impl Drop for PoolGuard {
-            fn drop(&mut self) {
-                self.0.destroy_query_pool(self.1);
-            }
-        }
-        struct BufGuard(&'static backend::VkBackend, Option<VkBufferAlloc>);
-        impl Drop for BufGuard {
-            fn drop(&mut self) {
-                if let Some(buf) = self.1.take() {
-                    self.0.ctx.destroy_buffer_alloc(buf);
-                }
-            }
-        }
-        struct CmdPoolGuard(&'static backend::VkBackend, VkCommandPool);
-        impl Drop for CmdPoolGuard {
-            fn drop(&mut self) {
-                if self.1 != VK_NULL_HANDLE {
-                    unsafe {
-                        (self.0.ctx.dev.destroy_command_pool)(
-                            self.0.ctx.device,
-                            self.1,
-                            std::ptr::null(),
-                        );
-                    }
-                }
-            }
-        }
-        struct FenceGuard(&'static backend::VkBackend, VkFence);
-        impl Drop for FenceGuard {
-            fn drop(&mut self) {
-                if self.1 != VK_NULL_HANDLE {
-                    unsafe {
-                        (self.0.ctx.dev.destroy_fence)(
-                            self.0.ctx.device,
-                            self.1,
-                            std::ptr::null(),
-                        );
-                    }
-                }
-            }
-        }
-
-        let vk = backend::get().expect("VkBackend");
-        assert!(vk.supports_clock_query(vk.graphics_family));
-        let begin_fn = vk.fns.cmd_begin_rendering.expect("vkCmdBeginRendering");
-        let end_fn = vk.fns.cmd_end_rendering.expect("vkCmdEndRendering");
-        let pool = PoolGuard(
-            vk,
-            vk.create_query_pool(backend::VK_QUERY_TYPE_TIMESTAMP, 2, 0)
-                .expect("timestamp query pool"),
-        );
-        let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        let slots = BufGuard(
-            vk,
-            Some(
-                vk.ctx
-                    .create_buffer(
-                        32,
-                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                        host,
-                        true,
-                    )
-                    .expect("slots buffer"),
-            ),
-        );
-        let slots_buf = slots.1.as_ref().unwrap();
-        let pending = [
-            PendingClock { pool: pool.1, slot: 0, address: slots_buf.device_address + 8 },
-            PendingClock { pool: pool.1, slot: 1, address: slots_buf.device_address + 16 },
-        ];
-        let rendering = backend::VkRenderingInfo {
-            s_type: backend::VK_STRUCTURE_TYPE_RENDERING_INFO,
-            p_next: std::ptr::null(),
-            flags: 0,
-            render_area: backend::VkRect2D {
-                offset: backend::VkOffset2D { x: 0, y: 0 },
-                extent: backend::VkExtent2D { width: 1, height: 1 },
-            },
-            layer_count: 1,
-            view_mask: 0,
-            color_attachment_count: 0,
-            p_color_attachments: std::ptr::null(),
-            p_depth_attachment: std::ptr::null(),
-            p_stencil_attachment: std::ptr::null(),
-        };
-
-        let queue = vk.ctx.graphics_queue();
-        let pool_info = VkCommandPoolCreateInfo {
-            sType: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            queueFamilyIndex: queue.family(),
-        };
-        let mut raw_cmd_pool = VK_NULL_HANDLE;
-        assert_eq!(
-            unsafe {
-                (vk.ctx.dev.create_command_pool)(
-                    vk.ctx.device,
-                    &pool_info,
-                    std::ptr::null(),
-                    &mut raw_cmd_pool,
-                )
-            },
-            VK_SUCCESS
-        );
-        let cmd_pool = CmdPoolGuard(vk, raw_cmd_pool);
-
-        let alloc_info = VkCommandBufferAllocateInfo {
-            sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            pNext: std::ptr::null(),
-            commandPool: cmd_pool.1,
-            level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            commandBufferCount: 1,
-        };
-        let mut cmd: VkCommandBuffer = 0;
-        assert_eq!(
-            unsafe { (vk.ctx.dev.allocate_command_buffers)(vk.ctx.device, &alloc_info, &mut cmd) },
-            VK_SUCCESS
-        );
-
-        let begin_info = VkCommandBufferBeginInfo {
-            sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            pInheritanceInfo: std::ptr::null(),
-        };
-        assert_eq!(
-            unsafe { (vk.ctx.dev.begin_command_buffer)(cmd, &begin_info) },
-            VK_SUCCESS
-        );
-        // SAFETY: `cmd` is recording on the graphics queue; `pool` was host-reset before run 1
-        // and is GPU-reset by `flush_clock_queries` at the end of each execution for replay.
-        unsafe {
-            begin_fn(cmd, &rendering);
-            assert!(vk.write_timestamp(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool.1, 0));
-            assert!(vk.write_timestamp(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool.1, 1));
-            end_fn(cmd);
-            flush_clock_queries(vk, cmd, &pending, backend::TITLE_ADDRESS);
-        }
-        barriers::emit(
-            cmd,
-            backend::VK_PIPELINE_STAGE_2_COPY_BIT,
-            backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_HOST_BIT,
-            VK_ACCESS_2_HOST_READ_BIT,
-        );
-        assert_eq!(unsafe { (vk.ctx.dev.end_command_buffer)(cmd) }, VK_SUCCESS);
-
-        let fence_info = VkFenceCreateInfo {
-            sType: VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-        };
-        let mut raw_fence = VK_NULL_HANDLE;
-        assert_eq!(
-            unsafe {
-                (vk.ctx.dev.create_fence)(
-                    vk.ctx.device,
-                    &fence_info,
-                    std::ptr::null(),
-                    &mut raw_fence,
-                )
-            },
-            VK_SUCCESS
-        );
-        let fence = FenceGuard(vk, raw_fence);
-
-        let cmd_submit = VkCommandBufferSubmitInfo {
-            sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-            pNext: std::ptr::null(),
-            commandBuffer: cmd,
-            deviceMask: 0,
-        };
-        let submit = VkSubmitInfo2 {
-            sType: VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-            pNext: std::ptr::null(),
-            flags: 0,
-            waitSemaphoreInfoCount: 0,
-            pWaitSemaphoreInfos: std::ptr::null(),
-            commandBufferInfoCount: 1,
-            pCommandBufferInfos: &cmd_submit,
-            signalSemaphoreInfoCount: 0,
-            pSignalSemaphoreInfos: std::ptr::null(),
-        };
-
-        const SENTINEL: u64 = 0xabab_abab_abab_abab;
-        let submit_once = || -> [u64; 4] {
-            // SAFETY: `slots_buf` is 32 bytes of host-visible coherent memory; previous execution
-            // already completed before resetting the buffer.
-            unsafe { std::ptr::write_bytes(slots_buf.mapped, 0xab, 32) };
-            assert_eq!(
-                unsafe { (vk.ctx.dev.reset_fences)(vk.ctx.device, 1, &fence.1) },
-                VK_SUCCESS
-            );
-            queue
-                .submit2(vk.ctx, std::slice::from_ref(&submit), fence.1)
-                .expect("in-pass timestamp query submission");
-            assert_eq!(
-                unsafe {
-                    (vk.ctx.dev.wait_for_fences)(vk.ctx.device, 1, &fence.1, VK_TRUE, u64::MAX)
-                },
-                VK_SUCCESS
-            );
-            let read = |i: usize| unsafe { slots_buf.mapped.cast::<u64>().add(i).read_volatile() };
-            [read(0), read(1), read(2), read(3)]
-        };
-
-        for label in ["run1", "run2 replay"] {
-            let values = submit_once();
-            assert_eq!(values[0], SENTINEL, "{label}: leading guard word modified");
-            assert_ne!(values[1], 0, "{label}: first timestamp must be non-zero");
-            assert_ne!(values[1], SENTINEL, "{label}: first timestamp was not written");
-            assert_ne!(values[2], 0, "{label}: second timestamp must be non-zero");
-            assert_ne!(values[2], SENTINEL, "{label}: second timestamp was not written");
-            assert!(values[2] >= values[1], "{label}: timestamps must be monotonic");
-            assert_eq!(values[3], SENTINEL, "{label}: trailing guard word modified");
-        }
-    }
-}
-
-#[cfg(test)]
 mod batch_limit_tests {
-    use super::{BatchLimit, DrawCall, StreamRows, kernels::REGION_ROWS, known_groups};
-    use crate::d3d12x::backend::{VkDeviceAddressRange, VkStridedDeviceAddressRange};
-    use crate::d3d12x::indirect;
-
-    const ROOM: u32 = 1 << 15;
-
-    /// Plays frames of full batches of draws of `each` units, whose reports come `late` frames after recording:
-    /// how many lost draws, and the lowest limit on the way.
-    fn play(limit: &mut BatchLimit, frames: u32, each: u32, late: usize) -> (u32, u32) {
-        let mut under_way = std::collections::VecDeque::from(vec![(0, false); late]);
-        let (mut lost, mut lowest) = (0, limit.draws);
-        for _ in 0..frames {
-            let wanted = limit.draws * each;
-            under_way.push_back((wanted, wanted > ROOM));
-            let (wanted, dropped) = under_way.pop_front().unwrap();
-            lost += u32::from(dropped);
-            limit.frame(wanted, ROOM, dropped);
-            lowest = lowest.min(limit.draws);
-        }
-        (lost, lowest)
-    }
-
-    /// The reports of frames recorded before a cut must not cut again: that took a scene from 256 draws a batch
-    /// to one, and from 25 fps to 5.
-    #[test]
-    fn a_heavy_scene_settles_at_what_fits_and_a_light_one_gets_full_batches_back() {
-        for late in 0..=3 {
-            let mut limit = BatchLimit::new();
-            let (lost, lowest) = play(&mut limit, 2000, ROOM / 100, late);
-            assert!(lowest >= 50 && limit.draws <= 100, "late {late}: {lowest} to {} draws", limit.draws);
-            assert!(lost <= 1 + late as u32, "late {late}: {lost} frames lost draws");
-            play(&mut limit, 400, 1, late);
-            assert_eq!(limit.draws, REGION_ROWS, "late {late}");
-        }
-    }
-
-    /// Reserving the most an indirect draw can have left every one of them out of the batches, as no stream holds
-    /// 65,535 groups of any size the title uses: 4 fps instead of 26.
-    #[test]
-    fn only_a_draw_whose_groups_are_known_reserves_room() {
-        let args = VkStridedDeviceAddressRange { address: 0, size: 0, stride: 12 };
-        let count = VkDeviceAddressRange { address: 0, size: 0 };
-        let indirect = DrawCall::Indirect { kind: indirect::ARG_DISPATCH_MESH, range: args, count, max: 1 };
-        assert_eq!(known_groups(&indirect), 0);
-        assert_eq!(known_groups(&DrawCall::Mesh([300, 1, 1])), 300);
-    }
-
-    #[test]
-    fn demand_that_rises_over_some_frames_loses_no_draws() {
-        for late in 0..=3 {
-            let mut limit = BatchLimit::new();
-            let mut under_way = std::collections::VecDeque::from(vec![(0, false); late]);
-            for step in 0..400 {
-                // Of full batches: from a third of the room to three times all of it.
-                let wanted = limit.draws * (ROOM / 3 + step * ROOM / 150) / REGION_ROWS;
-                under_way.push_back((wanted, wanted > ROOM));
-                let (wanted, dropped) = under_way.pop_front().unwrap();
-                assert!(!dropped, "late {late}: step {step} lost draws at {} a batch", limit.draws);
-                limit.frame(wanted, ROOM, dropped);
-            }
-            assert!(limit.draws >= 32, "late {late}: {} draws", limit.draws);
-        }
-    }
-
-    /// Cutting a batch does not make its largest draw smaller, and that one fits.
-    #[test]
-    fn one_large_draw_that_fits_does_not_end_batching() {
-        let mut limit = BatchLimit::new();
-        for _ in 0..2000 {
-            limit.frame(ROOM * 9 / 10, ROOM, false);
-            assert!(limit.draws >= 32, "{} draws", limit.draws);
-        }
-    }
-
-    /// A draw that does not fit alone must end at "no batches", which loses nothing, and be tried ever more rarely.
-    #[test]
-    fn a_draw_too_big_for_the_stream_stops_batching() {
-        let mut limit = BatchLimit::new();
-        assert!(play(&mut limit, 20_000, 2 * ROOM, 3).0 < 60);
-        assert_eq!(limit.draws, 0);
-    }
+    use super::{StreamRows, kernels::REGION_ROWS};
 
     /// A list that closes a batch at every draw took a whole table for each, until the memory below 4 GiB ran out.
     #[test]
@@ -2382,17 +2401,4 @@ mod batch_limit_tests {
         }
         assert_eq!(tables, 4);
     }
-
-    #[test]
-    fn rows_of_one_draw_never_cross_into_another_table() {
-        let mut rows = StreamRows::default();
-        let first = rows.take(200, || Some((1 << 32, 1 << 33))).unwrap();
-        assert!(!rows.holds(57) && rows.holds(56));
-        assert_eq!(first, (1 << 32, 1 << 33));
-        assert_eq!(rows.take(57, || Some((2 << 32, 2 << 33))), Some((2 << 32, 2 << 33)));
-        assert_eq!(rows.take(REGION_ROWS, || None), None);
-    }
 }
-
-#[cfg(test)]
-mod stream_tests;

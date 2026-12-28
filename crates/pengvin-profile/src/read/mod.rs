@@ -14,6 +14,7 @@ pub mod gpu;
 pub mod mem;
 pub mod holds;
 pub mod entries;
+pub mod lap;
 pub mod limits;
 pub mod locks;
 pub mod memory;
@@ -24,6 +25,7 @@ pub mod query;
 mod show;
 mod spans;
 pub mod stretch;
+pub mod tasks;
 mod text;
 pub mod whose;
 
@@ -251,11 +253,32 @@ impl std::hash::Hasher for QuickHasher {
 
 pub type Quick<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<QuickHasher>>;
 
+fn workers(items: usize) -> usize {
+    std::thread::available_parallelism().map_or(4, |cpus| cpus.get()).min(16).min(items.max(1))
+}
+
 pub(crate) fn parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&[T]) -> R + Sync) -> Vec<R> {
-    let workers = std::thread::available_parallelism().map_or(4, |cpus| cpus.get()).min(16).min(items.len().max(1));
-    let each = items.len().div_ceil(workers).max(1);
+    let each = items.len().div_ceil(workers(items.len())).max(1);
     std::thread::scope(|scope| {
         let handles: Vec<_> = items.chunks(each).map(|chunk| scope.spawn(|| work(chunk))).collect();
+        handles.into_iter().filter_map(|handle| handle.join().ok()).collect()
+    })
+}
+
+pub(crate) fn pulled<T: Sync, A: Send>(items: &[T], make: impl Fn() -> A + Sync, work: impl Fn(&mut A, &T) + Sync) -> Vec<A> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers(items.len()))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut all = make();
+                    while let Some(item) = items.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        work(&mut all, item);
+                    }
+                    all
+                })
+            })
+            .collect();
         handles.into_iter().filter_map(|handle| handle.join().ok()).collect()
     })
 }
@@ -276,6 +299,7 @@ pub struct Recording {
     pub facts: HashMap<String, facts::FactDef>,
     gpu_stamps: bool,
     card: OnceLock<card::Card>,
+    asked: OnceLock<(u64, u64)>,
     pub ended: u64,
     symbols: OnceLock<Symbols>,
     sampled: OnceLock<Sampled>,
@@ -387,7 +411,7 @@ impl Recording {
         let gpu_stamps = facts.get("stamps").is_some_and(|def| {
             reader.blocks(schema::FACT_KINDS + def.code).any(|entry| entry.count > 0)
         });
-        Ok(Self {
+        let mut recording = Self {
             path: path.to_path_buf(),
             reader,
             meta,
@@ -403,13 +427,54 @@ impl Recording {
             facts,
             gpu_stamps,
             card: OnceLock::new(),
+            asked: OnceLock::new(),
             ended,
             symbols: OnceLock::new(),
             sampled: OnceLock::new(),
             labels: OnceLock::new(),
             deep: OnceLock::new(),
             bare: OnceLock::new(),
-        })
+        };
+        if recording.in_turns() {
+            let recorded = recording.recorded();
+            recording.frames.retain(|frame| {
+                let after = recorded.partition_point(|&(from, _)| from <= frame.at);
+                after.checked_sub(1).is_some_and(|at| frame.at + frame.took <= recorded[at].1)
+            });
+        }
+        Ok(recording)
+    }
+
+    pub fn in_turns(&self) -> bool {
+        self.meta.get("sampled").is_some_and(|sampled| sampled == schema::IN_TURNS)
+    }
+
+    pub fn instruments(&self) -> Vec<(bool, u64, u64)> {
+        let Some(rows) = self.table("instruments", 0, u64::MAX) else {
+            return Vec::new();
+        };
+        let (on, took) = (self.column("instruments", &rows, "on"), self.column("instruments", &rows, "took"));
+        (0..rows.len()).map(|i| (on[i] != 0, rows.t[i], rows.t[i] + took[i])).collect()
+    }
+
+    fn recorded(&self) -> Vec<(u64, u64)> {
+        let instruments = self.instruments();
+        let on = instruments.iter().enumerate().filter(|(_, (on, ..))| *on);
+        on.map(|(i, &(.., turned))| (turned, instruments[i + 1..].iter().find(|(on, ..)| !on).map_or(self.ended, |&(_, began, _)| began))).collect()
+    }
+
+    pub fn losses(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(lost) = self.sample_loss_ceiling() {
+            out.push(format!("up to {:.1}% of cpu samples lost across the run; the same ring also carries faults and tagged ops", lost * 100.0));
+        }
+        if self.fact("lost_events") > 0 {
+            out.push(format!("{} events were lost over the run: spans and waits are short", text::grouped(self.fact("lost_events"))));
+        }
+        if self.fact("lost_switches") > 0 {
+            out.push(format!("{} scheduling records were lost over the run: the times on cpu and blocked are off around them", text::grouped(self.fact("lost_switches"))));
+        }
+        out
     }
 
     pub fn bare(&self) -> &[(u64, bool)] {
@@ -535,6 +600,14 @@ impl Recording {
         self.names.get(&(NAME_PROGRAM, hash)).map(String::as_str)
     }
 
+    pub fn only(&self, from: u64, to: u64) {
+        let _ = self.asked.set((from, to));
+    }
+
+    pub(crate) fn asked(&self) -> (u64, u64) {
+        self.asked.get().copied().unwrap_or((0, u64::MAX))
+    }
+
     pub fn card(&self) -> &card::Card {
         self.card.get_or_init(|| card::Card::read(self))
     }
@@ -543,7 +616,8 @@ impl Recording {
         let Some(sites) = self.sites.iter().position(|site| site.name == name) else {
             return 0;
         };
-        let Some(rows) = self.table("counters", 0, u64::MAX) else {
+        let (from, to) = self.asked();
+        let Some(rows) = self.table("counters", from, to) else {
             return 0;
         };
         let def = &self.facts["counters"];
@@ -744,8 +818,7 @@ impl Recording {
             let Some(rows) = self.table_unsorted("deep frames") else {
                 return out;
             };
-            let def = self.facts.get("deep frames");
-            let get = |name: &str| def.and_then(|def| def.field(name)).and_then(|at| rows.columns.get(at)).map_or(&[][..], Vec::as_slice);
+            let get = |name: &str| self.column("deep frames", &rows, name);
             let (frames, whys) = (get("frame"), get("why"));
             for i in 0..rows.len() {
                 let why = pengvin_probe::facts::DeepWhy::from_value(whys.get(i).copied().unwrap_or(0)).map_or("?", |why| why.name());
@@ -764,11 +837,7 @@ impl Recording {
     }
 
     pub fn no_deep_frame(&self) -> String {
-        if self.query_stamps() {
-            "timestamp queries cover single-use lists only; deep frames require the RADV of deps/mesa".to_owned()
-        } else {
-            "no deep frame was recorded: --set profiling.deep_every=N, profiling.deep_slow_ms=MS, or F12 while recording".to_owned()
-        }
+        "no deep frame was recorded: --set profiling.deep_every=N, profiling.deep_slow_ms=MS, or F12 while recording".to_owned()
     }
 
     pub fn space(&self) -> &'static str {
@@ -1039,100 +1108,18 @@ impl Recording {
         self.sampled.get_or_init(|| self.sampled_in(0, u64::MAX))
     }
 
-    pub fn sampled_in(&self, from: u64, to: u64) -> Sampled {
+    fn tally<K: Eq + std::hash::Hash + Send, V: Default + Send>(
+        &self,
+        from: u64,
+        to: u64,
+        key: impl Fn(u64, u32, u32) -> Option<K> + Sync,
+        add: impl Fn(&mut V, &[&[u64]; 4], usize) + Sync,
+        merge: impl Fn(&mut V, V),
+    ) -> HashMap<K, V> {
         let blocks: Vec<&crate::format::Entry> =
             self.reader.blocks(schema::SAMPLES.kind).filter(|entry| entry.t1 >= from && entry.t0 < to).collect();
-        let symbols = self.symbols();
         let parts = parallel(&blocks, |blocks| {
-            let mut counted: HashMap<(u32, u32), u64> = HashMap::new();
-            for entry in blocks {
-                let Some(rows) = self.reader.decode(entry) else {
-                    continue;
-                };
-                let (times, streams, stacks) = (rows.numbers("t"), rows.numbers("stream"), rows.numbers("stack"));
-                for i in (0..rows.count).filter(|&i| times[i] >= from && times[i] < to) {
-                    *counted.entry((streams[i] as u32, symbols.path(stacks[i] as u32))).or_default() += 1;
-                }
-            }
-            counted
-        });
-        let mut all: HashMap<(u32, u32), u64> = HashMap::new();
-        for part in parts {
-            if all.is_empty() {
-                all = part;
-                continue;
-            }
-            for (key, samples) in part {
-                *all.entry(key).or_default() += samples;
-            }
-        }
-        let mut out: Sampled = all.into_iter().collect();
-        out.sort_unstable();
-        out
-    }
-
-    pub(crate) fn sampled_by<K: Eq + std::hash::Hash + Send>(&self, from: u64, to: u64, key: impl Fn(u64, u32, u32) -> Option<K> + Sync) -> HashMap<K, u64> {
-        let blocks: Vec<&crate::format::Entry> =
-            self.reader.blocks(schema::SAMPLES.kind).filter(|entry| entry.t1 >= from && entry.t0 < to).collect();
-        let symbols = self.symbols();
-        let parts = parallel(&blocks, |blocks| {
-            let mut counted: HashMap<K, u64> = HashMap::new();
-            for entry in blocks {
-                let Some(rows) = self.reader.decode(entry) else {
-                    continue;
-                };
-                let (times, streams, stacks) = (rows.numbers("t"), rows.numbers("stream"), rows.numbers("stack"));
-                for i in (0..rows.count).filter(|&i| times[i] >= from && times[i] < to) {
-                    if let Some(key) = key(times[i], streams[i] as u32, symbols.path(stacks[i] as u32)) {
-                        *counted.entry(key).or_default() += 1;
-                    }
-                }
-            }
-            counted
-        });
-        let mut all: HashMap<K, u64> = HashMap::new();
-        for part in parts {
-            for (key, samples) in part {
-                *all.entry(key).or_default() += samples;
-            }
-        }
-        all
-    }
-
-    pub(crate) fn sampled_at(&self, from: u64, to: u64) -> HashMap<u32, u64> {
-        let blocks: Vec<&crate::format::Entry> =
-            self.reader.blocks(schema::SAMPLES.kind).filter(|entry| entry.t1 >= from && entry.t0 < to).collect();
-        let symbols = self.symbols();
-        let parts = parallel(&blocks, |blocks| {
-            let mut counted: HashMap<u32, u64> = HashMap::new();
-            for entry in blocks {
-                let Some(rows) = self.reader.decode(entry) else {
-                    continue;
-                };
-                let (times, stacks) = (rows.numbers("t"), rows.numbers("stack"));
-                for i in (0..rows.count).filter(|&i| times[i] >= from && times[i] < to) {
-                    if let Some(&frame) = symbols.stack_frame.get(stacks[i] as usize) {
-                        *counted.entry(frame).or_default() += 1;
-                    }
-                }
-            }
-            counted
-        });
-        let mut all: HashMap<u32, u64> = HashMap::new();
-        for part in parts {
-            for (frame, samples) in part {
-                *all.entry(frame).or_default() += samples;
-            }
-        }
-        all
-    }
-
-    pub(crate) fn counted_by<K: Eq + std::hash::Hash + Send>(&self, from: u64, to: u64, key: impl Fn(u32, u32) -> Option<K> + Sync) -> HashMap<K, [u64; 5]> {
-        let blocks: Vec<&crate::format::Entry> =
-            self.reader.blocks(schema::SAMPLES.kind).filter(|entry| entry.t1 >= from && entry.t0 < to).collect();
-        let symbols = self.symbols();
-        let parts = parallel(&blocks, |blocks| {
-            let mut counted: HashMap<K, [u64; 5]> = HashMap::new();
+            let mut counted: HashMap<K, V> = HashMap::new();
             for entry in blocks {
                 let Some(rows) = self.reader.decode(entry) else {
                     continue;
@@ -1140,27 +1127,65 @@ impl Recording {
                 let (times, streams, stacks) = (rows.numbers("t"), rows.numbers("stream"), rows.numbers("stack"));
                 let counters = ["instructions", "cycles", "misses", "tlb"].map(|name| rows.numbers(name));
                 for i in (0..rows.count).filter(|&i| times[i] >= from && times[i] < to) {
-                    if let Some(key) = key(streams[i] as u32, symbols.path(stacks[i] as u32)) {
-                        let into = counted.entry(key).or_default();
-                        into[0] += 1;
-                        for (at, counter) in counters.iter().enumerate() {
-                            into[at + 1] += counter.get(i).copied().unwrap_or(0);
-                        }
+                    if let Some(key) = key(times[i], streams[i] as u32, stacks[i] as u32) {
+                        add(counted.entry(key).or_default(), &counters, i);
                     }
                 }
             }
             counted
         });
-        let mut all: HashMap<K, [u64; 5]> = HashMap::new();
+        let mut all: HashMap<K, V> = HashMap::new();
         for part in parts {
-            for (key, counted) in part {
-                let into = all.entry(key).or_default();
-                for at in 0..5 {
-                    into[at] += counted[at];
-                }
+            if all.is_empty() {
+                all = part;
+                continue;
+            }
+            for (key, value) in part {
+                merge(all.entry(key).or_default(), value);
             }
         }
         all
+    }
+
+    fn count_samples<K: Eq + std::hash::Hash + Send>(&self, from: u64, to: u64, key: impl Fn(u64, u32, u32) -> Option<K> + Sync) -> HashMap<K, u64> {
+        self.tally(from, to, key, |count: &mut u64, _, _| *count += 1, |count: &mut u64, more: u64| *count += more)
+    }
+
+    pub fn sampled_in(&self, from: u64, to: u64) -> Sampled {
+        let symbols = self.symbols();
+        let mut out: Sampled = self.count_samples(from, to, |_, stream, stack| Some((stream, symbols.path(stack)))).into_iter().collect();
+        out.sort_unstable();
+        out
+    }
+
+    pub(crate) fn sampled_by<K: Eq + std::hash::Hash + Send>(&self, from: u64, to: u64, key: impl Fn(u64, u32, u32) -> Option<K> + Sync) -> HashMap<K, u64> {
+        let symbols = self.symbols();
+        self.count_samples(from, to, |at, stream, stack| key(at, stream, symbols.path(stack)))
+    }
+
+    pub(crate) fn sampled_at(&self, from: u64, to: u64) -> HashMap<u32, u64> {
+        let symbols = self.symbols();
+        self.count_samples(from, to, |_, _, stack| symbols.stack_frame.get(stack as usize).copied())
+    }
+
+    pub(crate) fn counted_by<K: Eq + std::hash::Hash + Send>(&self, from: u64, to: u64, key: impl Fn(u32, u32) -> Option<K> + Sync) -> HashMap<K, [u64; 5]> {
+        let symbols = self.symbols();
+        self.tally(
+            from,
+            to,
+            |_, stream, stack| key(stream, symbols.path(stack)),
+            |into: &mut [u64; 5], counters, i| {
+                into[0] += 1;
+                for (at, counter) in counters.iter().enumerate() {
+                    into[at + 1] += counter.get(i).copied().unwrap_or(0);
+                }
+            },
+            |into: &mut [u64; 5], more: [u64; 5]| {
+                for (into, more) in into.iter_mut().zip(more) {
+                    *into += more;
+                }
+            },
+        )
     }
 
     pub fn sample_loss_ceiling(&self) -> Option<f64> {
@@ -1179,33 +1204,18 @@ impl Recording {
         }
         let mut streams: Vec<(u32, Vec<&crate::format::Entry>)> = by_stream.into_iter().collect();
         streams.sort_by_key(|(_, blocks)| std::cmp::Reverse(blocks.iter().map(|entry| u64::from(entry.count)).sum::<u64>()));
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let workers = std::thread::available_parallelism().map_or(4, |cpus| cpus.get()).min(16).min(streams.len().max(1));
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut all = A::default();
-                        let mut events = Vec::new();
-                        loop {
-                            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some((stream, blocks)) = streams.get(at) else {
-                                break;
-                            };
-                            let mut ordered = blocks.clone();
-                            ordered.sort_by_key(|entry| entry.offset);
-                            for entry in ordered {
-                                events.clear();
-                                self.decoded(entry, &mut events);
-                                visit(&mut all, *stream, &events);
-                            }
-                        }
-                        all
-                    })
-                })
-                .collect();
-            handles.into_iter().filter_map(|handle| handle.join().ok()).collect()
+        pulled(&streams, || (A::default(), Vec::new()), |(all, events): &mut (A, Vec<Event>), (stream, blocks): &(u32, Vec<&crate::format::Entry>)| {
+            let mut ordered = blocks.clone();
+            ordered.sort_by_key(|entry| entry.offset);
+            for entry in ordered {
+                events.clear();
+                self.decoded(entry, events);
+                visit(all, *stream, events);
+            }
         })
+        .into_iter()
+        .map(|(all, _)| all)
+        .collect()
     }
 
     pub fn tallied(&self, first: u64, last: u64, mask: Option<&[bool]>) -> Vec<[u64; 5]> {

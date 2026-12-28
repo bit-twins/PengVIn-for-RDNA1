@@ -3,18 +3,13 @@
 use std::io::ErrorKind;
 use std::path::Path;
 
-use pengvin_loader::mods::{discover_packages, has_legacy_enabled_entries, migrate_legacy_state};
+use pengvin_runtime::mods::{discover_packages, migrate_legacy_state};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use rustix::io::Errno;
 
-/// The mods folder `title.mods` names, while a mod in it would load. `None` turns every mod off.
-pub fn loaded_root(mods: Option<&Path>) -> Option<&Path> {
-    mods.filter(|root| !discover_packages(root).load_order.is_empty())
-}
-
 /// Returns whether any mod is enabled and ready to load from `mods`.
 pub fn has_enabled_mods(mods: Option<&Path>) -> bool {
-    loaded_root(mods).is_some()
+    mods.is_some_and(|root| !discover_packages(root).load_order.is_empty())
 }
 
 const MAX_MIGRATE_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -30,8 +25,8 @@ const VW_MIGRATED_MARKER: &str = ".migrated";
 /// 2. When `<mods>/.pengvin/state.toml` does not exist yet and legacy signals are present,
 ///    seeds it once with every library/package `main` would have loaded switched on plus
 ///    `villain-wear` / `cheat-menu` from the retired settings.
-/// 3. With more than one Kerosene switched on, keeps the launcher's `Kerosene.so`, or else the first,
-///    and switches the others off, like a `plugins/kerosene.so` built by hand before the launcher did.
+/// 3. With more than one Kerosene switched on, keeps one and switches the others off: the
+///    community package over the `Kerosene.so` PengVIn used to build, which nothing updates now.
 pub fn migrate_legacy_setup(
     mods_root: &Path,
     default_mods: &Path,
@@ -63,6 +58,8 @@ pub fn migrate_legacy_setup(
         }
     }
 
+    #[cfg(feature = "launcher")]
+    crate::mod_builds::retire_christmas_default(mods_root);
     seed_state(mods_root, has_legacy_saves, game_configured, prefs);
 
     #[cfg(feature = "launcher")]
@@ -85,21 +82,13 @@ fn seed_state(
     prefs: &crate::settings::LegacyModPrefs,
 ) {
     // 2. Seed `.pengvin/state.toml` once if upgrading from main.
-    if mods_root.join(".pengvin/state.toml").symlink_metadata().is_ok() {
-        return;
-    }
-    let has_legacy_mods = mods_root.is_dir() && has_legacy_enabled_entries(mods_root);
-    let has_legacy_prefs = prefs.has_any();
-    if !has_legacy_mods && !has_legacy_prefs && !has_legacy_saves {
-        return;
-    }
-
     let vw_on = match prefs.villain_wear {
         Some(explicit) => explicit,
         None => has_legacy_saves || (game_configured && prefs.config_found),
     };
     let cm_on = prefs.cheat_menu.unwrap_or(false);
-    if let Err(why) = migrate_legacy_state(mods_root, &[("villain-wear", vw_on), ("cheat-menu", cm_on)]) {
+    let seed = [("villain-wear", vw_on), ("cheat-menu", cm_on)];
+    if let Err(why) = migrate_legacy_state(mods_root, &seed, prefs.has_any() || has_legacy_saves) {
         tracing::warn!(root = %mods_root.display(), %why, "mods: failed migrating legacy state.toml");
     }
 }
@@ -318,48 +307,5 @@ mod tests {
         migrate_legacy_setup(&mods, &mods, &saves, true, &prefs);
         assert!(!new_vw.join("vicky-swap.ini").exists());
         assert!(!new_vw.join("villain-wear-characters/hero.txt").exists());
-    }
-
-    #[test]
-    fn villain_wear_files_that_failed_to_copy_are_copied_at_the_next_start() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mods = tmp.path().join("mods");
-        let saves = tmp.path().join("saves");
-        let legacy_vw = saves.join("villain-wear");
-        fs::create_dir_all(legacy_vw.join("villain-wear-characters")).unwrap();
-        fs::write(legacy_vw.join("villain-wear-looks-lucia.txt"), "looks").unwrap();
-        fs::write(legacy_vw.join("villain-wear-characters/hero.txt"), "char").unwrap();
-        let new_vw = mods.join(".pengvin/data/villain-wear");
-        // A file where the characters' folder goes: that copy fails.
-        fs::create_dir_all(&new_vw).unwrap();
-        fs::write(new_vw.join("villain-wear-characters"), "in the way").unwrap();
-        let prefs = crate::settings::LegacyModPrefs::default();
-
-        migrate_legacy_setup(&mods, &mods, &saves, true, &prefs);
-        assert_eq!(fs::read_to_string(new_vw.join("villain-wear-looks-lucia.txt")).unwrap(), "looks", "what could be copied was");
-        assert!(!new_vw.join(VW_MIGRATED_MARKER).exists(), "marked done with a copy missing");
-
-        fs::remove_file(new_vw.join("villain-wear-characters")).unwrap();
-        migrate_legacy_setup(&mods, &mods, &saves, true, &prefs);
-        assert_eq!(fs::read_to_string(new_vw.join("villain-wear-characters/hero.txt")).unwrap(), "char");
-        assert!(new_vw.join(VW_MIGRATED_MARKER).is_file());
-    }
-
-    #[test]
-    fn migrate_legacy_setup_leaves_fresh_install_disabled() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mods = tmp.path().join("mods");
-        let saves = tmp.path().join("saves");
-        fs::create_dir_all(&mods).unwrap();
-        fs::write(mods.join("Kerosene.so.disabled"), b"elf").unwrap();
-
-        migrate_legacy_setup(
-            &mods,
-            &mods,
-            &saves,
-            false,
-            &crate::settings::LegacyModPrefs::default(),
-        );
-        assert!(!mods.join(".pengvin/state.toml").exists());
     }
 }

@@ -5,12 +5,12 @@ use super::swapchain::{Surface, surface_formats};
 use super::{VkContext, VkError, ffi::*};
 
 pub(crate) fn hdr10_format(formats: &[VkSurfaceFormatKHR]) -> Option<VkSurfaceFormatKHR> {
-    formats.iter().copied().find(|f| {
-        matches!(
-            f.format,
-            VK_FORMAT_A2R10G10B10_UNORM_PACK32 | VK_FORMAT_A2B10G10R10_UNORM_PACK32
-        ) && f.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT
-    })
+    // Match the title's R10G10B10A2 plane so a lone native PQ image can bypass the linear grid.
+    // AMD's frame generation swapchain also requires this channel order.
+    [VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2R10G10B10_UNORM_PACK32]
+        .into_iter()
+        .map(|format| VkSurfaceFormatKHR { format, colorSpace: VK_COLOR_SPACE_HDR10_ST2084_EXT })
+        .find(|f| formats.contains(f))
 }
 
 pub fn hdr10_offer(

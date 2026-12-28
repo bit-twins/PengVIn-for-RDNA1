@@ -8,7 +8,8 @@
 //! names its caller by where it returns, as the other developer's caller table does
 //! (`game_events.cpp` `kPlacedCallers`): the same twelve bytes before each return.
 
-use super::{CallSite, Check, Checks};
+use super::{Entries, checks, rel32};
+use super::{CallSite, Check};
 
 /// What a caller's placed physical chunks are, after the other developer's measurements
 /// (Gate 1: bytes changed after placement, by caller).
@@ -72,6 +73,16 @@ pub struct PlaceCount {
     pub external_maps: ExternalMaps,
     /// The texture dictionary store, whose placed chunks the card never reads at window B.
     pub txd_store: TxdStore,
+    /// The ray-tracing structure store, `fwBvhStore` (`0x1484208c0`), the same shape as the
+    /// texture dictionary store. Its place slot (`0x1404b2140`) jumps to `fwBvhStore_PlaceRoot`
+    /// (`0x1404b2160`), whose call of the place function is the `host_only` caller at
+    /// `0x1404b2194`. RDNA 1 uses the title's BVH, so the card reads these chunks at window B.
+    /// The title also rewrites them after placement without telling the pager.
+    pub bvh_store: TxdStore,
+    /// A second store placed through `fwBvhStore_PlaceRoot` (`0x148420980`, vtable
+    /// `0x1461cfb10`). Its place slot (`0x141f6dc90`) reads the callback table at `0x147528d48`
+    /// and jumps to `fwBvhStore_PlaceRoot` too. Its chunks are the BVH store's kind.
+    pub bvh_store2: TxdStore,
 }
 
 /// The texture dictionary store, `fwTxdStore` (`0x14ab42e88`): a static streaming module, its
@@ -100,8 +111,7 @@ pub const MODULE_PLACE_SLOT: usize = 0x18;
 
 impl TxdStore {
     fn disp(&self, at: usize, next: usize) -> usize {
-        let disp = i32::from_le_bytes(self.init_code[at..at + 4].try_into().unwrap());
-        (self.init + next).wrapping_add_signed(disp as isize)
+        rel32(self.init + next, self.init_code, at)
     }
 
     /// The store, as the initializer's `mov` names it.
@@ -191,9 +201,7 @@ impl ExternalMaps {
     /// (`strStreamingModuleMgr_ClassifyIndex(index) == 0x10`, `0x144efc793`): an index from the
     /// store's `first_global_index` (`+8`) for its `slot_count` (`+0x10`).
     pub fn store(&self) -> usize {
-        let d = EXTERNAL_STORE_DISP;
-        let disp = i32::from_le_bytes(self.code[d..d + 4].try_into().unwrap());
-        (self.branch + EXTERNAL_STORE_NEXT).wrapping_add_signed(disp as isize)
+        rel32(self.branch + EXTERNAL_STORE_NEXT, self.code, EXTERNAL_STORE_DISP)
     }
 
     /// The allocator's first call, made once for every request it allocates, with the request's
@@ -212,39 +220,35 @@ impl ExternalMaps {
     }
 }
 
-impl Checks for PlaceCount {
-    fn checks(&self, group: &'static str, out: &mut Vec<Check>) {
-        let Self {
-            callers,
-            nv05_caller: _,
-            post_fixup_calls,
-            external_maps,
-            txd_store,
-        } = self;
-        for (i, c) in callers.iter().enumerate() {
-            c.call.push(group, &format!("callers[{i}]"), out);
-        }
-        for (i, c) in post_fixup_calls.iter().enumerate() {
-            c.push(group, &format!("post_fixup_calls[{i}]"), out);
-        }
+impl Entries for PlaceCaller {
+    fn entries(&self, group: &'static str, name: &str, out: &mut Vec<Check>) {
+        let Self { call, family: _ } = self;
+        call.entries(group, name, out);
+    }
+}
+
+impl Entries for ExternalMaps {
+    fn entries(&self, group: &'static str, name: &str, out: &mut Vec<Check>) {
         for (entry, rva, expect) in [
-            ("external_maps.branch", external_maps.branch, external_maps.code),
-            ("external_maps.allocator_head", external_maps.allocator, external_maps.allocator_head),
-            (
-                "external_maps.allocator_tail",
-                external_maps.allocator_tail_rva(),
-                external_maps.allocator_tail,
-            ),
-            (
-                "external_maps.request_call",
-                external_maps.request_call,
-                external_maps.request_call_code,
-            ),
-            ("external_maps.chunk_alloc", external_maps.chunk_alloc, external_maps.chunk_alloc_code),
-            ("txd_store.init", txd_store.init, txd_store.init_code),
-            ("txd_store.place_slot", txd_store.vtable() + MODULE_PLACE_SLOT, txd_store.place_slot),
+            ("branch", self.branch, self.code),
+            ("allocator_head", self.allocator, self.allocator_head),
+            ("allocator_tail", self.allocator_tail_rva(), self.allocator_tail),
+            ("request_call", self.request_call, self.request_call_code),
+            ("chunk_alloc", self.chunk_alloc, self.chunk_alloc_code),
         ] {
-            out.push(Check { group, entry: entry.into(), rva, expect });
+            (rva, expect).entries(group, &format!("{name}.{entry}"), out);
         }
     }
 }
+
+impl Entries for TxdStore {
+    fn entries(&self, group: &'static str, name: &str, out: &mut Vec<Check>) {
+        let place_slot = self.vtable() + MODULE_PLACE_SLOT;
+        (self.init, self.init_code).entries(group, &format!("{name}.init"), out);
+        (place_slot, self.place_slot as &[u8]).entries(group, &format!("{name}.place_slot"), out);
+    }
+}
+
+checks! { PlaceCount {
+    callers, post_fixup_calls, external_maps, txd_store, bvh_store, bvh_store2,
+} ignoring { nv05_caller } }

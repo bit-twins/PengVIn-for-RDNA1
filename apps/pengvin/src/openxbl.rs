@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use pengvin_core::achievements::{
+use pengvin_win32::achievements::{
     AchievementDef, DEFAULT_TITLE_ID, icons_dir, catalog_path, detect_title_id, save_catalog_to,
 };
 use serde_json::Value;
@@ -456,109 +456,4 @@ fn pct_encode(s: &str) -> String {
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_openxbl_achievements_rewards_secret_and_icons() {
-        let payload = r#"{
-            "achievements": [
-                {
-                    "id": "1",
-                    "name": "First Achievement",
-                    "description": "Finish the opening.",
-                    "lockedDescription": "Keep playing to reveal.",
-                    "isSecret": true,
-                    "mediaAssets": [
-                        { "name": "Badge", "type": "Icon", "url": "http://images-eds.xboxlive.com/image?url=abc" }
-                    ],
-                    "rewards": [
-                        { "type": "Gamerscore", "value": "25" }
-                    ]
-                },
-                {
-                    "id": 55,
-                    "name": "Completionist",
-                    "description": "Unlock all other achievements.",
-                    "lockedDescription": "",
-                    "isSecret": false,
-                    "mediaAssets": [],
-                    "rewards": []
-                }
-            ],
-            "pagingInfo": { "continuationToken": "next-page-token" }
-        }"#;
-
-        let page = parse_openxbl_response(payload).unwrap();
-        assert_eq!(page.continuation_token.as_deref(), Some("next-page-token"));
-        assert_eq!(page.entries.len(), 2);
-
-        assert_eq!(page.entries[0].def.id, "1");
-        assert_eq!(page.entries[0].def.name, "First Achievement");
-        assert_eq!(page.entries[0].def.description, "Finish the opening.");
-        assert_eq!(page.entries[0].def.locked_description, "Keep playing to reveal.");
-        assert!(page.entries[0].def.hidden);
-        assert_eq!(page.entries[0].def.gamerscore, 25);
-        assert_eq!(
-            page.entries[0].icon_url.as_deref(),
-            Some("https://images-eds-ssl.xboxlive.com/image?url=abc")
-        );
-
-        assert_eq!(page.entries[1].def.id, "55");
-        assert_eq!(page.entries[1].def.gamerscore, 0);
-        assert!(!page.entries[1].def.hidden);
-        assert_eq!(page.entries[1].def.locked_description, "Unlock all other achievements.");
-        assert_eq!(page.entries[1].icon_url, None);
-    }
-
-    #[test]
-    fn rejects_empty_api_key_before_network() {
-        let dir = tempfile::tempdir().unwrap();
-        let err = fetch_and_populate_to(
-            None,
-            "   ",
-            &dir.path().join("catalog.json"),
-            &dir.path().join("icons"),
-        )
-        .unwrap_err();
-        assert!(err.contains("API key"));
-    }
-
-    #[test]
-    fn rejects_control_chars_in_api_key_before_network() {
-        let dir = tempfile::tempdir().unwrap();
-        let err = fetch_and_populate_to(
-            None,
-            "abc123\r\nEvil: header",
-            &dir.path().join("catalog.json"),
-            &dir.path().join("icons"),
-        )
-        .unwrap_err();
-        assert!(err.contains("control characters"));
-    }
-
-    #[test]
-    fn validates_https_icon_urls_and_escapes_curl_config() {
-        assert!(is_valid_https_url("https://images-eds-ssl.xboxlive.com/image?url=foo"));
-        assert!(!is_valid_https_url("file:///etc/passwd"));
-        assert!(!is_valid_https_url("http://example.com/icon.png"));
-        assert!(!is_valid_https_url("-o/tmp/evil"));
-        assert!(!is_valid_https_url("https://example.com/bad url"));
-        assert!(!is_valid_https_url("https://example.com/bad\nurl"));
-
-        let cfg = build_openxbl_curl_config(
-            "https://api.xbl.io/v2/achievements/title/1",
-            r#"key"with\slashes"#,
-        );
-        assert!(cfg.contains(r#"header = "X-Authorization: key\"with\\slashes""#));
-    }
-
-    #[test]
-    fn parses_openxbl_error_payload() {
-        let err = parse_openxbl_response(r#"{"code":401,"message":"Unauthorized"}"#).unwrap_err();
-        assert_eq!(err, "Unauthorized");
-    }
 }

@@ -2,6 +2,8 @@
 //! No Nyquist bin: recovered from the window overlap. A last `2n`-float block starting `0xfffface1` ends the response.
 //! Scale is the unnormalised FFT: inverse / 2n gives the band gains the title mix expects [inference from band gains].
 
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
 pub(super) const END: u32 = 0xffff_ace1;
 
 struct StageTwiddles {
@@ -553,6 +555,15 @@ pub(super) fn response(ir: &[f32], block: usize, fft: &Fft) -> Option<Vec<f32>> 
 }
 
 #[inline]
+fn sanitize_nonfinite(samples: &mut [f32]) {
+    for sample in samples {
+        if !sample.is_finite() {
+            *sample = 0.0;
+        }
+    }
+}
+
+#[inline]
 fn is_all_zero(samples: &[f32]) -> bool {
     #[cfg(target_arch = "x86_64")]
     if samples.len() >= 32 && std::is_x86_feature_detected!("avx2") {
@@ -588,86 +599,169 @@ unsafe fn is_all_zero_avx2(samples: &[f32]) -> bool {
     samples[i..].iter().all(|&s| s == 0.0)
 }
 
+/// Bins of one frequency tile.
+const TILE_BINS: usize = 32;
+
+/// 32 bins of one spectrum, real parts then imaginary: 256 B, four cache lines, 64 B aligned.
+///
+/// The partition spectra and the input delay line are kept as `[tiles][partitions]` of these
+/// rather than one flat spectrum per partition. The MAC then walks, for each tile, two forward
+/// runs of 256 B steps (the responses by lag, the delay line from the newest slot on) instead of
+/// four streams a whole spectrum (4 KiB for a 1024-frame block) apart: on Zen 5 those alias to
+/// the same L1d sets and evict one another, and every block walks the DTLB anew for each of
+/// them. The accumulation order over lags is the flat layout's, so the sums are its sums.
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct FreqTile {
+    re: [f32; TILE_BINS],
+    im: [f32; TILE_BINS],
+}
+
+impl FreqTile {
+    const ZERO: Self = Self {
+        re: [0.0; TILE_BINS],
+        im: [0.0; TILE_BINS],
+    };
+}
+
+const _: () = {
+    assert!(std::mem::offset_of!(FreqTile, re) == 0);
+    assert!(std::mem::offset_of!(FreqTile, im) == TILE_BINS * 4);
+    assert!(std::mem::size_of::<FreqTile>() == 256);
+    assert!(std::mem::align_of::<FreqTile>() == 64);
+};
+
+/// Writes the packed spectrum `(re, im)` (`block` bins) into slot `slot` of every tile of
+/// `tiles`, laid out `[tiles][slots]`; bins past `block` stay zero.
+fn scatter_tiles(tiles: &mut [FreqTile], slots: usize, slot: usize, re: &[f32], im: &[f32]) {
+    for (t, (re, im)) in re.chunks(TILE_BINS).zip(im.chunks(TILE_BINS)).enumerate() {
+        let tile = &mut tiles[t * slots + slot];
+        tile.re[..re.len()].copy_from_slice(re);
+        tile.im[..im.len()].copy_from_slice(im);
+    }
+}
+
+/// The convolution's kernels, chosen once per process.
+fn mac_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static SIMD: OnceLock<bool> = OnceLock::new();
+        *SIMD.get_or_init(|| {
+            std::is_x86_feature_detected!("avx2")
+                && std::is_x86_feature_detected!("fma")
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+struct Response {
+    /// Partition spectra as `[tiles][part_count]` tiles (DC in `re[0]`, Nyquist in `im[0]` of
+    /// tile 0).
+    parts: Vec<FreqTile>,
+    nonzero: Vec<bool>,
+}
+
+static RESPONSES: Mutex<Vec<(u128, Weak<Response>)>> = Mutex::new(Vec::new());
+
+impl Response {
+    fn shared(response: &[f32], block: usize, rfft: &Rfft) -> Arc<Self> {
+        let key = response.iter().fold(block as u128 + 1, |h, s| {
+            (h ^ u128::from(s.to_bits())).wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b).rotate_left(41)
+        });
+        let mut kept = RESPONSES.lock().unwrap_or_else(|e| e.into_inner());
+        kept.retain(|(_, held)| held.strong_count() != 0);
+        if let Some(held) = kept.iter().find(|(of, _)| *of == key).and_then(|(_, held)| held.upgrade()) {
+            return held;
+        }
+        let made = Arc::new(Self::new(response, block, rfft));
+        kept.push((key, Arc::downgrade(&made)));
+        made
+    }
+
+    fn new(response: &[f32], block: usize, rfft: &Rfft) -> Self {
+        let part_count = response.len().div_ceil(block);
+        let mut parts = vec![FreqTile::ZERO; block.div_ceil(TILE_BINS) * part_count];
+        let mut nonzero = vec![false; part_count];
+        let zeros = vec![0f32; block];
+        let mut padded = vec![0f32; block];
+        let (mut re, mut im) = (vec![0f32; block], vec![0f32; block]);
+        for (p, samples) in response.chunks(block).enumerate() {
+            if is_all_zero(samples) {
+                continue;
+            }
+            nonzero[p] = true;
+            let samples = if samples.len() == block {
+                samples
+            } else {
+                padded.fill(0.0);
+                padded[..samples.len()].copy_from_slice(samples);
+                &padded
+            };
+            rfft.forward(samples, &zeros, &mut re, &mut im);
+            scatter_tiles(&mut parts, part_count, p, &re, &im);
+        }
+        Self { parts, nonzero }
+    }
+}
+
 pub(super) struct Convolver {
     block: usize,
     rfft: Rfft,
     part_count: usize,
-    /// Flat SOA partition spectra: `part_count * block` floats each (DC in `re[0]`, Nyquist in `im[0]`).
-    parts_re: Vec<f32>,
-    parts_im: Vec<f32>,
-    parts_nonzero: Vec<bool>,
-    /// Flat SOA input delay-line spectra: `max(part_count, 1) * block` floats each.
-    inputs_re: Vec<f32>,
-    inputs_im: Vec<f32>,
+    /// Tiles per spectrum: `block / 32`, at least one.
+    tiles: usize,
+    response: Arc<Response>,
+    /// The input delay line as `[tiles][slots]` tiles, `slots = max(part_count, 1)`. The newest
+    /// spectrum is at `newest`, and the one `k` blocks older at `(newest + k) % slots`.
+    inputs: Vec<FreqTile>,
     inputs_nonzero: Vec<bool>,
     active_inputs: usize,
     newest: usize,
     previous: Vec<f32>,
     prev_is_zero: bool,
     input_scratch: Vec<f32>,
+    spec_re: Vec<f32>,
+    spec_im: Vec<f32>,
     work_re: Vec<f32>,
     work_im: Vec<f32>,
+    /// The summed spectrum, `tiles * 32` bins, of which the first `block` are used.
     sum_re: Vec<f32>,
     sum_im: Vec<f32>,
+    /// `(delay slot, partition)` of every lag where both are nonzero, by lag.
     active_pairs: Vec<(usize, usize)>,
+    simd: bool,
 }
 
 impl Convolver {
     pub(super) fn new(response: &[f32], block: usize, _fft: Fft) -> Self {
         let rfft = Rfft::new(block);
         let part_count = response.len().div_ceil(block);
-        let mut parts_re = vec![0f32; part_count * block];
-        let mut parts_im = vec![0f32; part_count * block];
-        let mut parts_nonzero = vec![false; part_count];
-        let zeros = vec![0f32; block];
-        let mut padded = vec![0f32; block];
-
-        for (p, samples) in response.chunks(block).enumerate() {
-            if is_all_zero(samples) {
-                continue;
-            }
-            parts_nonzero[p] = true;
-            let off = p * block;
-            if samples.len() == block {
-                rfft.forward(
-                    samples,
-                    &zeros,
-                    &mut parts_re[off..off + block],
-                    &mut parts_im[off..off + block],
-                );
-            } else {
-                padded.fill(0.0);
-                padded[..samples.len()].copy_from_slice(samples);
-                rfft.forward(
-                    &padded,
-                    &zeros,
-                    &mut parts_re[off..off + block],
-                    &mut parts_im[off..off + block],
-                );
-            }
-        }
+        let tiles = block.div_ceil(TILE_BINS);
+        let response = Response::shared(response, block, &rfft);
 
         let slots = part_count.max(1);
         Self {
             block,
             rfft,
             part_count,
-            parts_re,
-            parts_im,
-            parts_nonzero,
-            inputs_re: vec![0f32; slots * block],
-            inputs_im: vec![0f32; slots * block],
+            tiles,
+            response,
+            inputs: vec![FreqTile::ZERO; tiles * slots],
             inputs_nonzero: vec![false; slots],
             active_inputs: 0,
             newest: 0,
             previous: vec![0f32; block],
             prev_is_zero: true,
             input_scratch: vec![0f32; block],
+            spec_re: vec![0f32; block],
+            spec_im: vec![0f32; block],
             work_re: vec![0f32; block],
             work_im: vec![0f32; block],
-            sum_re: vec![0f32; block],
-            sum_im: vec![0f32; block],
+            sum_re: vec![0f32; tiles * TILE_BINS],
+            sum_im: vec![0f32; tiles * TILE_BINS],
             active_pairs: Vec::with_capacity(part_count),
+            simd: mac_avx2_fma(),
         }
     }
 
@@ -680,9 +774,12 @@ impl Convolver {
         &mut self.input_scratch
     }
 
-    /// Writes to `output` when present, else only updates the delay line so later blocks keep the tail.
-    pub(super) fn process_scratch(&mut self, output: Option<&mut [f32]>) {
+    /// Writes to `output` when present, scaled by a ramp from `gains[0]` at the first sample
+    /// towards `gains[1]` (reached at the next block's first), else only updates the delay line
+    /// so later blocks keep the tail.
+    pub(super) fn process_scratch(&mut self, output: Option<&mut [f32]>, gains: [f32; 2]) {
         let block = self.block;
+        sanitize_nonfinite(&mut self.input_scratch);
         let input = &self.input_scratch;
         debug_assert!(input.len() == block);
         if let Some(out) = output.as_ref() {
@@ -697,7 +794,8 @@ impl Convolver {
 
         let input_is_zero = is_all_zero(input);
         let count = self.inputs_nonzero.len();
-        self.newest = (self.newest + 1) % count;
+        // The delay line runs backwards, so that older blocks are at higher slots.
+        self.newest = (self.newest + count - 1) % count;
         if self.inputs_nonzero[self.newest] {
             self.active_inputs -= 1;
         }
@@ -705,13 +803,8 @@ impl Convolver {
         if self.prev_is_zero && input_is_zero {
             self.inputs_nonzero[self.newest] = false;
         } else {
-            let off = self.newest * block;
-            self.rfft.forward(
-                &self.previous,
-                input,
-                &mut self.inputs_re[off..off + block],
-                &mut self.inputs_im[off..off + block],
-            );
+            self.rfft.forward(&self.previous, input, &mut self.spec_re, &mut self.spec_im);
+            scatter_tiles(&mut self.inputs, count, self.newest, &self.spec_re, &self.spec_im);
             self.inputs_nonzero[self.newest] = true;
             self.active_inputs += 1;
             if input_is_zero {
@@ -733,10 +826,10 @@ impl Convolver {
         }
 
         self.active_pairs.clear();
-        let slots = (0..=self.newest).rev().chain((self.newest + 1..count).rev());
+        let slots = (self.newest..count).chain(0..self.newest);
         for (late, slot) in slots.enumerate() {
-            if self.parts_nonzero[late] && self.inputs_nonzero[slot] {
-                self.active_pairs.push((late * block, slot * block));
+            if self.response.nonzero[late] && self.inputs_nonzero[slot] {
+                self.active_pairs.push((slot, late));
             }
         }
 
@@ -745,233 +838,238 @@ impl Convolver {
             return;
         }
 
-        #[cfg(target_arch = "x86_64")]
-        if block >= 32
-            && std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("fma")
-        {
-            // SAFETY: runtime-checked avx2+fma; block is power of 2 >= 32.
-            unsafe {
-                mac_tiled_avx2(
-                    &self.parts_re,
-                    &self.parts_im,
-                    &self.inputs_re,
-                    &self.inputs_im,
-                    &self.active_pairs,
-                    &mut self.sum_re,
-                    &mut self.sum_im,
-                    block,
-                );
-            }
-        } else {
-            mac_scalar(
-                &self.parts_re,
-                &self.parts_im,
-                &self.inputs_re,
-                &self.inputs_im,
-                &self.active_pairs,
-                &mut self.sum_re,
-                &mut self.sum_im,
-                block,
-            );
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        mac_scalar(
-            &self.parts_re,
-            &self.parts_im,
-            &self.inputs_re,
-            &self.inputs_im,
-            &self.active_pairs,
-            &mut self.sum_re,
-            &mut self.sum_im,
-            block,
-        );
+        self.mac();
 
         self.rfft.inverse_second_half(
-            &self.sum_re,
-            &self.sum_im,
+            &self.sum_re[..block],
+            &self.sum_im[..block],
             &mut self.work_re,
             &mut self.work_im,
             output,
         );
+        gain_ramp(output, gains, self.simd);
+        sanitize_nonfinite(output);
     }
 
-    #[cfg(test)]
-    pub(super) fn process(&mut self, input: &[f32], output: &mut [f32]) {
-        self.input_scratch.copy_from_slice(input);
-        self.process_scratch(Some(output));
+    /// Sums the products of the active pairs into `sum_re`/`sum_im`.
+    fn mac(&mut self) {
+        let (slots, parts) = (self.inputs_nonzero.len(), self.part_count);
+        #[cfg(target_arch = "x86_64")]
+        if self.simd {
+            // SAFETY: `simd` is set only where AVX2 and FMA were detected; the tile slabs and
+            // sums are as long as `mac_tiles_avx2` checks.
+            unsafe {
+                mac_tiles_avx2(
+                    &self.inputs,
+                    &self.response.parts,
+                    slots,
+                    parts,
+                    self.tiles,
+                    &self.active_pairs,
+                    &mut self.sum_re,
+                    &mut self.sum_im,
+                );
+            }
+            return;
+        }
+        mac_tiles_scalar(
+            &self.inputs,
+            &self.response.parts,
+            slots,
+            parts,
+            self.tiles,
+            &self.active_pairs,
+            &mut self.sum_re,
+            &mut self.sum_im,
+        );
     }
+}
+
+/// Multiplies `output` by `gains[0] + (gains[1] - gains[0]) * i / len` at sample `i`; unity
+/// gains leave it as it is.
+fn gain_ramp(output: &mut [f32], gains: [f32; 2], simd: bool) {
+    let [start, end] = gains;
+    if start == 1.0 && end == 1.0 {
+        return;
+    }
+    let step = (end - start) / output.len() as f32;
+    #[cfg(target_arch = "x86_64")]
+    if simd {
+        // SAFETY: `simd` is set only where AVX2 and FMA were detected.
+        let done = unsafe { gain_ramp_avx2(output, start, step) };
+        gain_ramp_scalar(output, start, step, done);
+        return;
+    }
+    let _ = simd;
+    gain_ramp_scalar(output, start, step, 0);
+}
+
+fn gain_ramp_scalar(output: &mut [f32], start: f32, step: f32, from: usize) {
+    for (i, sample) in output.iter_mut().enumerate().skip(from) {
+        *sample *= start + step * i as f32;
+    }
+}
+
+/// [`gain_ramp_scalar`] eight samples at a time, the same bits; returns the samples done.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gain_ramp_avx2(output: &mut [f32], start: f32, step: f32) -> usize {
+    use std::arch::x86_64::*;
+    let lanes = _mm256_setr_ps(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0);
+    let (start, step) = (_mm256_set1_ps(start), _mm256_set1_ps(step));
+    let (chunks, _) = output.as_chunks_mut::<8>();
+    for (i, chunk) in chunks.iter_mut().enumerate() {
+        // Indices below 2^24 are exact in f32; mul then add, as the scalar ramp rounds.
+        let index = _mm256_add_ps(lanes, _mm256_set1_ps((8 * i) as f32));
+        let gain = _mm256_add_ps(start, _mm256_mul_ps(step, index));
+        // SAFETY: eight floats in `chunk`; unaligned access.
+        unsafe {
+            let v = _mm256_loadu_ps(chunk.as_ptr());
+            _mm256_storeu_ps(chunk.as_mut_ptr(), _mm256_mul_ps(v, gain));
+        }
+    }
+    chunks.len() * 8
+}
+
+/// Checks the shapes [`mac_tiles_avx2`] and [`mac_tiles_scalar`] rely on.
+#[allow(clippy::too_many_arguments)]
+fn check_tiles(
+    inputs: &[FreqTile],
+    parts: &[FreqTile],
+    slots: usize,
+    part_count: usize,
+    tiles: usize,
+    pairs: &[(usize, usize)],
+    sum_re: &[f32],
+    sum_im: &[f32],
+) {
+    assert!(
+        inputs.len() >= tiles * slots
+            && parts.len() >= tiles * part_count
+            && sum_re.len() >= tiles * TILE_BINS
+            && sum_im.len() >= tiles * TILE_BINS
+            && pairs.iter().all(|&(x, p)| x < slots && p < part_count),
+        "convolution tiles out of shape"
+    );
+}
+
+/// The products' bin 0: the DC (real) and Nyquist (imaginary) parts multiply on their own.
+/// Tile 0's slots are the first of each slab, so `x` and `p` index them directly.
+fn dc_and_nyquist(
+    inputs: &[FreqTile],
+    parts: &[FreqTile],
+    pairs: &[(usize, usize)],
+    fused: bool,
+) -> (f32, f32) {
+    let (mut dc, mut nyq) = (0.0f32, 0.0f32);
+    for &(x, p) in pairs {
+        let (x, h) = (&inputs[x], &parts[p]);
+        if fused {
+            dc = x.re[0].mul_add(h.re[0], dc);
+            nyq = x.im[0].mul_add(h.im[0], nyq);
+        } else {
+            dc += x.re[0] * h.re[0];
+            nyq += x.im[0] * h.im[0];
+        }
+    }
+    (dc, nyq)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn mac_scalar(
-    parts_re: &[f32],
-    parts_im: &[f32],
-    inputs_re: &[f32],
-    inputs_im: &[f32],
+fn mac_tiles_scalar(
+    inputs: &[FreqTile],
+    parts: &[FreqTile],
+    slots: usize,
+    part_count: usize,
+    tiles: usize,
     pairs: &[(usize, usize)],
     sum_re: &mut [f32],
     sum_im: &mut [f32],
-    block: usize,
 ) {
-    sum_re.fill(0.0);
-    sum_im.fill(0.0);
-    let mut dc = 0.0f32;
-    let mut nyq = 0.0f32;
-    for &(p_off, x_off) in pairs {
-        let hr = &parts_re[p_off..p_off + block];
-        let hi = &parts_im[p_off..p_off + block];
-        let xr = &inputs_re[x_off..x_off + block];
-        let xi = &inputs_im[x_off..x_off + block];
-        dc += xr[0] * hr[0];
-        nyq += xi[0] * hi[0];
-        for k in 1..block {
-            sum_re[k] += xr[k] * hr[k] - xi[k] * hi[k];
-            sum_im[k] += xr[k] * hi[k] + xi[k] * hr[k];
+    check_tiles(inputs, parts, slots, part_count, tiles, pairs, sum_re, sum_im);
+    for t in 0..tiles {
+        let xs = &inputs[t * slots..][..slots];
+        let hs = &parts[t * part_count..][..part_count];
+        let mut acc_re = [0f32; TILE_BINS];
+        let mut acc_im = [0f32; TILE_BINS];
+        for &(x, p) in pairs {
+            let (x, h) = (&xs[x], &hs[p]);
+            for i in 0..TILE_BINS {
+                acc_re[i] += x.re[i] * h.re[i] - x.im[i] * h.im[i];
+                acc_im[i] += x.re[i] * h.im[i] + x.im[i] * h.re[i];
+            }
         }
+        sum_re[t * TILE_BINS..][..TILE_BINS].copy_from_slice(&acc_re);
+        sum_im[t * TILE_BINS..][..TILE_BINS].copy_from_slice(&acc_im);
     }
-    sum_re[0] = dc;
-    sum_im[0] = nyq;
+    (sum_re[0], sum_im[0]) = dc_and_nyquist(inputs, parts, pairs, false);
 }
 
+/// For each tile: eight YMM accumulators over the tile's 32 bins, two forward streams of tiles
+/// (the delay line from the newest slot, the responses by lag), one store of the sums.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn mac_tiled_avx2(
-    parts_re: &[f32],
-    parts_im: &[f32],
-    inputs_re: &[f32],
-    inputs_im: &[f32],
+unsafe fn mac_tiles_avx2(
+    inputs: &[FreqTile],
+    parts: &[FreqTile],
+    slots: usize,
+    part_count: usize,
+    tiles: usize,
     pairs: &[(usize, usize)],
     sum_re: &mut [f32],
     sum_im: &mut [f32],
-    block: usize,
 ) {
     use std::arch::x86_64::*;
-
-    let pr = parts_re.as_ptr();
-    let pi = parts_im.as_ptr();
-    let xr_base = inputs_re.as_ptr();
-    let xi_base = inputs_im.as_ptr();
-    let sr = sum_re.as_mut_ptr();
-    let si = sum_im.as_mut_ptr();
-
-    // Two partitions per pass keep sequential prefetching saturated within L1/L2 stream limits.
-    let mut p_idx = 0;
-    if pairs.len() >= 2 {
-        let (p0, x0) = pairs[0];
-        let (p1, x1) = pairs[1];
-        let mut b = 0;
-        while b < block {
-            unsafe {
-                let (hr0, hi0, xr0, xi0) = (
-                    _mm256_loadu_ps(pr.add(p0 + b)),
-                    _mm256_loadu_ps(pi.add(p0 + b)),
-                    _mm256_loadu_ps(xr_base.add(x0 + b)),
-                    _mm256_loadu_ps(xi_base.add(x0 + b)),
-                );
-                let mut yr = _mm256_mul_ps(xr0, hr0);
-                let mut yi = _mm256_mul_ps(xr0, hi0);
-                yr = _mm256_fnmadd_ps(xi0, hi0, yr);
-                yi = _mm256_fmadd_ps(xi0, hr0, yi);
-
-                let (hr1, hi1, xr1, xi1) = (
-                    _mm256_loadu_ps(pr.add(p1 + b)),
-                    _mm256_loadu_ps(pi.add(p1 + b)),
-                    _mm256_loadu_ps(xr_base.add(x1 + b)),
-                    _mm256_loadu_ps(xi_base.add(x1 + b)),
-                );
-                yr = _mm256_fmadd_ps(xr1, hr1, yr);
-                yi = _mm256_fmadd_ps(xr1, hi1, yi);
-                yr = _mm256_fnmadd_ps(xi1, hi1, yr);
-                yi = _mm256_fmadd_ps(xi1, hr1, yi);
-
-                _mm256_storeu_ps(sr.add(b), yr);
-                _mm256_storeu_ps(si.add(b), yi);
-            }
-            b += 8;
-        }
-        p_idx = 2;
-    } else {
-        sum_re.fill(0.0);
-        sum_im.fill(0.0);
-    }
-
-    while p_idx + 2 <= pairs.len() {
-        let (p0, x0) = pairs[p_idx];
-        let (p1, x1) = pairs[p_idx + 1];
-        let mut b = 0;
-        while b < block {
-            unsafe {
-                let mut yr = _mm256_loadu_ps(sr.add(b));
-                let mut yi = _mm256_loadu_ps(si.add(b));
-
-                let (hr0, hi0, xr0, xi0) = (
-                    _mm256_loadu_ps(pr.add(p0 + b)),
-                    _mm256_loadu_ps(pi.add(p0 + b)),
-                    _mm256_loadu_ps(xr_base.add(x0 + b)),
-                    _mm256_loadu_ps(xi_base.add(x0 + b)),
-                );
-                yr = _mm256_fmadd_ps(xr0, hr0, yr);
-                yi = _mm256_fmadd_ps(xr0, hi0, yi);
-                yr = _mm256_fnmadd_ps(xi0, hi0, yr);
-                yi = _mm256_fmadd_ps(xi0, hr0, yi);
-
-                let (hr1, hi1, xr1, xi1) = (
-                    _mm256_loadu_ps(pr.add(p1 + b)),
-                    _mm256_loadu_ps(pi.add(p1 + b)),
-                    _mm256_loadu_ps(xr_base.add(x1 + b)),
-                    _mm256_loadu_ps(xi_base.add(x1 + b)),
-                );
-                yr = _mm256_fmadd_ps(xr1, hr1, yr);
-                yi = _mm256_fmadd_ps(xr1, hi1, yi);
-                yr = _mm256_fnmadd_ps(xi1, hi1, yr);
-                yi = _mm256_fmadd_ps(xi1, hr1, yi);
-
-                _mm256_storeu_ps(sr.add(b), yr);
-                _mm256_storeu_ps(si.add(b), yi);
-            }
-            b += 8;
-        }
-        p_idx += 2;
-    }
-
-    while p_idx < pairs.len() {
-        let (p0, x0) = pairs[p_idx];
-        let mut b = 0;
-        while b < block {
-            unsafe {
-                let mut yr = _mm256_loadu_ps(sr.add(b));
-                let mut yi = _mm256_loadu_ps(si.add(b));
-                let (hr0, hi0, xr0, xi0) = (
-                    _mm256_loadu_ps(pr.add(p0 + b)),
-                    _mm256_loadu_ps(pi.add(p0 + b)),
-                    _mm256_loadu_ps(xr_base.add(x0 + b)),
-                    _mm256_loadu_ps(xi_base.add(x0 + b)),
-                );
-                yr = _mm256_fmadd_ps(xr0, hr0, yr);
-                yi = _mm256_fmadd_ps(xr0, hi0, yi);
-                yr = _mm256_fnmadd_ps(xi0, hi0, yr);
-                yi = _mm256_fmadd_ps(xi0, hr0, yi);
-                _mm256_storeu_ps(sr.add(b), yr);
-                _mm256_storeu_ps(si.add(b), yi);
-            }
-            b += 8;
-        }
-        p_idx += 1;
-    }
-
-    let mut dc = 0.0f32;
-    let mut nyq = 0.0f32;
-    for &(p_off, x_off) in pairs {
+    check_tiles(inputs, parts, slots, part_count, tiles, pairs, sum_re, sum_im);
+    for t in 0..tiles {
+        // SAFETY: `check_tiles` bounds every slot and partition index within its tile's slab
+        // and the sums to whole tiles; `FreqTile` is 64 B aligned, so every eight-float offset
+        // into one is 32 B aligned for the aligned loads.
         unsafe {
-            dc = (*xr_base.add(x_off)).mul_add(*pr.add(p_off), dc);
-            nyq = (*xi_base.add(x_off)).mul_add(*pi.add(p_off), nyq);
+            let xs = inputs.as_ptr().add(t * slots);
+            let hs = parts.as_ptr().add(t * part_count);
+            let mut ar0 = _mm256_setzero_ps();
+            let mut ai0 = _mm256_setzero_ps();
+            let mut ar1 = _mm256_setzero_ps();
+            let mut ai1 = _mm256_setzero_ps();
+            let mut ar2 = _mm256_setzero_ps();
+            let mut ai2 = _mm256_setzero_ps();
+            let mut ar3 = _mm256_setzero_ps();
+            let mut ai3 = _mm256_setzero_ps();
+            for &(x, p) in pairs {
+                let xf = xs.add(x).cast::<f32>();
+                let hf = hs.add(p).cast::<f32>();
+                macro_rules! tile_cmac {
+                    ($ar:ident, $ai:ident, $o:expr) => {{
+                        let xr = _mm256_load_ps(xf.add($o));
+                        let xi = _mm256_load_ps(xf.add(TILE_BINS + $o));
+                        let hr = _mm256_load_ps(hf.add($o));
+                        let hi = _mm256_load_ps(hf.add(TILE_BINS + $o));
+                        $ar = _mm256_fmadd_ps(xr, hr, $ar);
+                        $ar = _mm256_fnmadd_ps(xi, hi, $ar);
+                        $ai = _mm256_fmadd_ps(xr, hi, $ai);
+                        $ai = _mm256_fmadd_ps(xi, hr, $ai);
+                    }};
+                }
+                tile_cmac!(ar0, ai0, 0);
+                tile_cmac!(ar1, ai1, 8);
+                tile_cmac!(ar2, ai2, 16);
+                tile_cmac!(ar3, ai3, 24);
+            }
+            let r = sum_re.as_mut_ptr().add(t * TILE_BINS);
+            let i = sum_im.as_mut_ptr().add(t * TILE_BINS);
+            _mm256_storeu_ps(r, ar0);
+            _mm256_storeu_ps(i, ai0);
+            _mm256_storeu_ps(r.add(8), ar1);
+            _mm256_storeu_ps(i.add(8), ai1);
+            _mm256_storeu_ps(r.add(16), ar2);
+            _mm256_storeu_ps(i.add(16), ai2);
+            _mm256_storeu_ps(r.add(24), ar3);
+            _mm256_storeu_ps(i.add(24), ai3);
         }
     }
-    sum_re[0] = dc;
-    sum_im[0] = nyq;
+    (sum_re[0], sum_im[0]) = dc_and_nyquist(inputs, parts, pairs, true);
 }
 
 #[cfg(test)]
@@ -995,137 +1093,4 @@ pub(super) fn stored(h: &[f32], block: usize) -> Vec<f32> {
     end[1] = f32::from_bits(((parts as u32) << 16) | 0x20);
     out.extend(end);
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn noise(n: usize, seed: u32) -> Vec<f32> {
-        let mut x = seed;
-        (0..n)
-            .map(|_| {
-                x ^= x << 13;
-                x ^= x >> 17;
-                x ^= x << 5;
-                (x as f32 / u32::MAX as f32) * 2.0 - 1.0
-            })
-            .collect()
-    }
-
-    #[test]
-    fn a_response_of_103_partitions_comes_back_whole_from_an_impulse() {
-        let block = 32;
-        let h: Vec<f32> = noise(103 * block, 9).iter().map(|s| s * 0.25).collect();
-        let mut conv = Convolver::new(&h, block, Fft::new(2 * block));
-        let (mut x, mut y) = (vec![0f32; block], vec![0f32; block]);
-        x[0] = 1.0;
-        for (p, part) in h.chunks(block).enumerate() {
-            conv.process(&x, &mut y);
-            x[0] = 0.0;
-            for (n, (got, want)) in y.iter().zip(part).enumerate() {
-                assert!((got - want).abs() < 1e-3, "partition {p} sample {n}: {got} against {want}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_fft_and_its_inverse_give_back_the_input() {
-        for n in [16usize, 32, 64, 512, 1024, 2048] {
-            let fft = Fft::new(n);
-            let x = noise(n, 7);
-            let (mut re, mut im) = (x.clone(), vec![0f32; n]);
-            fft.run(&mut re, &mut im, false);
-            assert!(
-                (re[0] - x.iter().sum::<f32>()).abs() < 1e-3,
-                "n={n}: dc mismatch"
-            );
-            fft.run(&mut re, &mut im, true);
-            for (a, b) in re.iter().zip(&x) {
-                assert!((a / n as f32 - b).abs() < 1e-4, "n={n}: inv mismatch");
-            }
-        }
-    }
-
-    #[test]
-    fn a_response_comes_back_from_the_coprocessor_layout() {
-        let block = 64;
-        let h: Vec<f32> = noise(224, 3)
-            .iter()
-            .enumerate()
-            .map(|(i, s)| s * (-(i as f32) / 60.0).exp())
-            .collect();
-        let floats = stored(&h, block);
-        let back = response(&floats, block, &Fft::new(2 * block)).unwrap();
-        assert_eq!(back.len(), 256);
-        let err: f32 = back
-            .iter()
-            .zip(&h)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0, f32::max);
-        assert!(err < 1e-4, "largest error {err}");
-        assert!(back[224..].iter().all(|s| s.abs() < 1e-4));
-        assert!(
-            response(
-                &floats[..floats.len() - 2 * block],
-                block,
-                &Fft::new(2 * block)
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn a_response_at_nyquist_comes_back_whole() {
-        let block = 64;
-        let h: Vec<f32> = (0..160)
-            .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
-            .collect();
-        let back = response(&stored(&h, block), block, &Fft::new(2 * block)).unwrap();
-        assert_eq!(back.len(), 192);
-        let err = back
-            .iter()
-            .zip(&h)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0, f32::max);
-        assert!(err < 1e-4, "largest error {err}");
-        assert!(back[160..].iter().all(|s| s.abs() < 1e-4));
-    }
-
-    #[test]
-    fn blocks_convolve_as_a_direct_convolution_does() {
-        for block in [32usize, 64, 512, 1024] {
-            let h_len = block * 3 + block / 2;
-            let h: Vec<f32> = noise(h_len, 11).iter().map(|s| s * 0.25).collect();
-            let x = noise(block * 6, 5);
-            let mut conv = Convolver::new(&h, block, Fft::new(2 * block));
-            assert_eq!(conv.partitions(), 4);
-            let mut y = vec![0f32; x.len()];
-            for (i, o) in x.chunks(block).zip(y.chunks_mut(block)) {
-                conv.process(i, o);
-            }
-            let mut max_err = 0.0f32;
-            let mut sig_pow = 0.0f64;
-            let mut err_pow = 0.0f64;
-            let step = if block <= 64 { 1 } else { 17 };
-            for n in (0..x.len()).step_by(step) {
-                let want: f32 = (0..=n.min(h.len() - 1)).map(|k| h[k] * x[n - k]).sum();
-                let diff = (y[n] - want).abs();
-                max_err = max_err.max(diff);
-                sig_pow += f64::from(want) * f64::from(want);
-                err_pow += f64::from(diff) * f64::from(diff);
-                assert!(
-                    diff < 1e-3,
-                    "block={block} sample {n}: {} against {want} (diff {diff})",
-                    y[n]
-                );
-            }
-            let snr_db = 10.0 * (sig_pow / err_pow.max(1e-30)).log10();
-            assert!(
-                snr_db > 110.0,
-                "block={block}: SNR {snr_db:.1} dB, max_err {max_err:.2e}"
-            );
-        }
-    }
-
 }

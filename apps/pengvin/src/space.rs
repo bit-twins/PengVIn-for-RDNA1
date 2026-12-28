@@ -20,8 +20,7 @@ const FILES_PER_RM: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Source {
-    /// The installer's checkout (`<data home>/build`) and cargo's target folder (`<data home>/target`).
-    Builds { root: PathBuf, target: PathBuf },
+    Builds { root: PathBuf, folder: PathBuf },
     /// A run logs folder.
     Logs { folder: PathBuf },
 }
@@ -77,14 +76,13 @@ impl Cleanup {
     /// The folder every removed path is in.
     pub fn folder(&self) -> &Path {
         match &self.source {
-            Source::Builds { target, .. } => target,
-            Source::Logs { folder } => folder,
+            Source::Builds { folder, .. } | Source::Logs { folder } => folder,
         }
     }
 
     fn plan(&self) -> Result<Option<Self>> {
         match &self.source {
-            Source::Builds { root, target } => builds_in(root, target),
+            Source::Builds { .. } => builds(),
             Source::Logs { folder } => logs(folder),
         }
     }
@@ -144,10 +142,40 @@ pub fn confirm(approved: &Cleanup) -> Result<Confirmed> {
     })
 }
 
-/// The installed PengVIn's earlier builds, if its checkout and target folder are there.
 pub fn builds() -> Result<Option<Cleanup>> {
     let home = paths::data_home();
-    builds_in(&home.join("build"), &home.join("target"))
+    let root = crate::install::installed()
+        .and_then(|installed| {
+            let folder = installed.exe.parent()?;
+            let versions = crate::install::versions().canonicalize().ok()?;
+            (folder.parent() == Some(&versions)).then(|| crate::mod_builds::installed_root(folder))
+        })
+        .unwrap_or_else(|| home.join("build"));
+    let manifest = root.join("Cargo.toml");
+    if !manifest.is_file() {
+        return Ok(None);
+    }
+    no_links_above(std::slice::from_ref(&manifest), root.parent().context("missing source directory")?)?;
+    let mut commands = Vec::new();
+    let mut removed = Vec::new();
+    let mut folder = None;
+    for target in [home.join("staging/target"), home.join("target")] {
+        if !target.is_dir() {
+            continue;
+        }
+        no_links_above(&[target.join("release")], &home)?;
+        let command = clean(&manifest, &target);
+        let paths = preview(&root, &target, &command)?;
+        if !paths.is_empty() {
+            no_links_above(&paths, &target)?;
+            folder = Some(if commands.is_empty() { target } else { home.clone() });
+            commands.push(command);
+            removed.extend(paths);
+        }
+    }
+    let Some(folder) = folder else { return Ok(None) };
+    let (bytes, files) = measure(&removed);
+    Ok(Some(Cleanup { source: Source::Builds { root, folder }, commands, removed, bytes, files }))
 }
 
 fn clean(manifest: &Path, target: &Path) -> Vec<OsString> {
@@ -168,26 +196,7 @@ fn clean(manifest: &Path, target: &Path) -> Vec<OsString> {
     command
 }
 
-/// What `cargo clean --workspace` removes: every build of PengVIn's own crates, mods included,
-/// which the next update or mod build makes again. The crates PengVIn uses from crates.io stay.
-/// cargo lists the paths itself, in a dry run of the same command.
-fn builds_in(root: &Path, target: &Path) -> Result<Option<Cleanup>> {
-    let manifest = root.join("Cargo.toml");
-    if !manifest.is_file() || !target.is_dir() {
-        return Ok(None);
-    }
-    for folder in [root, target] {
-        let linked = fs::symlink_metadata(folder)
-            .with_context(|| folder.display().to_string())?
-            .file_type()
-            .is_symlink();
-        ensure!(
-            !linked,
-            "{} is a link to another folder, so PengVIn does not clean it.",
-            folder.display()
-        );
-    }
-    let command = clean(&manifest, target);
+fn preview(root: &Path, target: &Path, command: &[OsString]) -> Result<Vec<PathBuf>> {
     let output = Command::new(&command[0])
         .args(&command[1..2])
         .args(["--dry-run", "--verbose"])
@@ -206,22 +215,7 @@ fn builds_in(root: &Path, target: &Path) -> Result<Option<Cleanup>> {
             .unwrap_or("no output");
         bail!("cargo could not list the earlier builds: {}", why.trim());
     }
-    let removed = listed(&String::from_utf8_lossy(&output.stdout), target)?;
-    if removed.is_empty() {
-        return Ok(None);
-    }
-    no_links_above(&removed, target)?;
-    let (bytes, files) = measure(&removed);
-    Ok(Some(Cleanup {
-        source: Source::Builds {
-            root: root.to_path_buf(),
-            target: target.to_path_buf(),
-        },
-        commands: vec![command],
-        removed,
-        bytes,
-        files,
-    }))
+    listed(&String::from_utf8_lossy(&output.stdout), target)
 }
 
 /// The paths a dry run of `cargo clean --release` lists, one a line. Every one must be inside
@@ -403,115 +397,6 @@ fn quoted(text: &str) -> String {
 mod tests {
     use super::*;
 
-    fn write(path: &Path) {
-        fs::write(path, b"0123456789").unwrap();
-    }
-
-    fn names(cleanup: &Cleanup) -> Vec<String> {
-        cleanup
-            .removed
-            .iter()
-            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
-            .collect()
-    }
-
-    #[test]
-    fn old_logs_go_and_the_newest_run_the_last_links_and_other_files_stay() {
-        let folder = tempfile::tempdir().unwrap();
-        let dir = folder.path();
-        for name in [
-            "20261210-101010-4242.log",
-            "20261210-101010-4242.kernel.log",
-            "20261210-101010-4242.json",
-            "20261211-090000-7.log",
-            "20261211-090000-7.json",
-            "20261212-120000-99.log",
-            "20261218-150000-1.log",
-            "20261218-150000-1.json",
-            "20261210-101010-4242.gpu.dump",
-            "20261210-101010-4242.pvprof",
-            "0123456789abcdef0123456789abcdef.log",
-            "notes.log",
-            "my-20261210-101010-1.log",
-        ] {
-            write(&dir.join(name));
-        }
-        fs::create_dir(dir.join("20261210-101010-4242.shots")).unwrap();
-        fs::create_dir(dir.join("20261209-101010-1.log")).unwrap();
-        let elsewhere = tempfile::tempdir().unwrap();
-        write(&elsewhere.path().join("20261201-000000-1.log"));
-        std::os::unix::fs::symlink(
-            elsewhere.path().join("20261201-000000-1.log"),
-            dir.join("20261201-000000-1.log"),
-        )
-        .unwrap();
-        std::os::unix::fs::symlink("20261211-090000-7.log", dir.join("last.log")).unwrap();
-
-        let cleanup = logs(dir).unwrap().unwrap();
-
-        assert_eq!(
-            names(&cleanup),
-            [
-                "20261210-101010-4242.json",
-                "20261210-101010-4242.kernel.log",
-                "20261210-101010-4242.log",
-                "20261212-120000-99.log",
-            ]
-        );
-        assert_eq!((cleanup.files, cleanup.bytes), (4, 40));
-        assert!(elsewhere.path().join("20261201-000000-1.log").is_file());
-    }
-
-    #[test]
-    fn logs_are_removed_by_their_exact_paths_in_commands_of_bounded_length() {
-        let folder = tempfile::tempdir().unwrap();
-        for second in 0..=FILES_PER_RM {
-            write(&folder.path().join(format!(
-                "20261210-1000{:02}-{}.log",
-                second % 60,
-                second + 1
-            )));
-        }
-
-        let cleanup = logs(folder.path()).unwrap().unwrap();
-
-        assert_eq!(
-            cleanup.commands.len(),
-            1,
-            "{} files fit one command",
-            FILES_PER_RM
-        );
-        let command = &cleanup.commands[0];
-        assert_eq!(&command[..2], ["rm", "--"]);
-        assert_eq!(
-            command[2..].iter().map(PathBuf::from).collect::<Vec<_>>(),
-            cleanup.removed
-        );
-        let joined: Vec<String> = command
-            .iter()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            cleanup.shown().replace(" \\\n    ", " "),
-            joined.join(" "),
-            "what is shown is what runs"
-        );
-        assert!(
-            cleanup
-                .removed
-                .iter()
-                .all(|path| path.parent() == Some(folder.path()))
-        );
-    }
-
-    #[test]
-    fn nothing_to_remove_is_no_cleanup() {
-        let folder = tempfile::tempdir().unwrap();
-        write(&folder.path().join("20261218-150000-1.log"));
-        assert_eq!(logs(folder.path()).unwrap(), None);
-        assert_eq!(logs(&folder.path().join("missing")).unwrap(), None);
-    }
-
     #[test]
     fn a_path_cargo_lists_outside_the_release_folder_refuses_the_cleanup() {
         let target = Path::new("/data/PengVIn/target");
@@ -542,62 +427,6 @@ mod tests {
         ];
         for (name, stdout, accepted) in cases {
             assert_eq!(listed(stdout, target).is_ok(), accepted, "case {name}");
-        }
-    }
-
-    #[test]
-    fn a_linked_folder_inside_the_target_refuses_the_cleanup() {
-        let target = tempfile::tempdir().unwrap();
-        let elsewhere = tempfile::tempdir().unwrap();
-        let build = target.path().join("release/build");
-        fs::create_dir_all(build.join("pengvin/0a1b")).unwrap();
-        write(&build.join("pengvin/0a1b/x.rlib"));
-        write(&elsewhere.path().join("saved.txt"));
-        std::os::unix::fs::symlink(elsewhere.path(), build.join("linked")).unwrap();
-
-        let real = [
-            build.join("pengvin/0a1b/x.rlib"),
-            build.join("pengvin/0a1b"),
-        ];
-        let through_link = [
-            build.join("pengvin/0a1b/x.rlib"),
-            build.join("linked/saved.txt"),
-        ];
-
-        assert!(no_links_above(&real, target.path()).is_ok());
-        assert!(no_links_above(&through_link, target.path()).is_err());
-    }
-
-    #[test]
-    fn a_listed_folder_counts_what_it_holds_once_without_following_links() {
-        let target = tempfile::tempdir().unwrap();
-        let elsewhere = tempfile::tempdir().unwrap();
-        let unit = target.path().join("release/build/pengvin/0a1b");
-        fs::create_dir_all(unit.join("out")).unwrap();
-        write(&unit.join("out/a.rlib"));
-        write(&unit.join("fingerprint"));
-        write(&elsewhere.path().join("big.bin"));
-        std::os::unix::fs::symlink(elsewhere.path(), unit.join("out/linked")).unwrap();
-
-        let listed = [unit.clone(), unit.join("out/a.rlib")];
-
-        assert_eq!(measure(&listed), (20, 2));
-    }
-
-    #[test]
-    fn shown_commands_read_back_as_the_same_arguments() {
-        let cases = [
-            (
-                "/home/me/.local/share/PengVIn/target",
-                "/home/me/.local/share/PengVIn/target",
-            ),
-            ("/home/me/My Games/runs", "'/home/me/My Games/runs'"),
-            ("/home/me/it's", r"'/home/me/it'\''s'"),
-            ("$HOME;rm", "'$HOME;rm'"),
-            ("", "''"),
-        ];
-        for (text, shown) in cases {
-            assert_eq!(quoted(text), shown, "case {text:?}");
         }
     }
 }

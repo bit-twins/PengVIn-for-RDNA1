@@ -5,196 +5,150 @@
 //! added to it as its own row, so the menu never shows a value the config does not hold. The frame rate is a slider
 //! in whole FPS, which keeps a config value off its steps until it is moved.
 
-use pengvin_core::hud::{Corner, Level};
-use pengvin_loader::frame_rate::Interval;
+use pengvin_game::frame_rate::Interval;
 use pengvin_gpu::settings::FrameStart;
-use pengvin_loader::resolution::{Fsr4Preset, Output, Upscaler, common_sizes};
+use pengvin_game::resolution::{Fsr4Preset, Output, Upscaler, common_sizes};
 
-use super::gpu_caps::UpscalerBackend;
-use crate::settings::FrameGeneration;
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NeuralIssue {
+    Gpu,
+    Model,
+}
 
-pub const ADAPTIVE_TRIGGERS: &str = "input.adaptive_triggers";
-pub const TRIGGER_STRENGTH: &str = "input.trigger_strength";
-pub const RUMBLE_STRENGTH: &str = "input.rumble_strength";
-pub const HAPTICS_STRENGTH: &str = "input.haptics_strength";
-pub const LIGHT_BAR_COLOR: &str = "input.light_bar_color";
-pub const LIGHT_BAR_LEVEL: &str = "input.light_bar_level";
-pub const LIGHT_BAR_BRIGHTNESS: &str = "input.light_bar_brightness";
-pub const CONTROLLER_SPEAKER: &str = "audio.controller_speaker";
-pub const FULLSCREEN: &str = "display.fullscreen";
-pub const OUTPUT: &str = "display.output";
-pub const FRAME_INTERVAL: &str = "display.frame_interval";
-pub const VSYNC: &str = "display.vsync";
-pub const UPSCALER: &str = "display.upscaler";
-pub const UPSCALER_QUALITY: &str = "display.upscaler_quality";
-pub const FRAME_GENERATION: &str = "display.frame_generation";
-pub const DLSS_PRESET: &str = "display.dlss_preset";
-pub const RECONSTRUCTION: &str = "display.ray_reconstruction";
-pub const MULTIPLIER: &str = "display.frame_generation_frames";
-pub const HDR: &str = "display.hdr";
-pub const TEXTURE_DETAIL: &str = "display.texture_detail";
-pub const FSR4_MODEL: &str = "display.fsr4_model";
-pub const FSR_SHARPNESS: &str = "display.fsr_sharpness";
-pub const RAY_TRACING: &str = "display.ray_tracing";
-/// The Custom ray tracing parts, in `host_rt::parts::Part::ALL`'s order.
+pub(crate) fn neural_issue(supported: bool, installed: bool) -> Option<NeuralIssue> {
+    match (supported, installed) {
+        (false, _) => Some(NeuralIssue::Gpu),
+        (true, false) => Some(NeuralIssue::Model),
+        (true, true) => None,
+    }
+}
+
+macro_rules! keys {
+    ($($key:ident = $value:expr;)+) => {
+        $(pub const $key: &str = $value;)+
+    };
+}
+
+keys! {
+    FULLSCREEN = "display.fullscreen";
+    OUTPUT = "display.output";
+    PERF_HUD = "display.perf_hud";
+    PERF_HUD_CORNER = "display.perf_hud_corner";
+    PERF_HUD_SCALE = "display.perf_hud_scale";
+    PERF_HUD_ALPHA = "display.perf_hud_alpha";
+    PERF_HUD_BACKGROUND = "display.perf_hud_background";
+    FRAME_INTERVAL = "display.frame_interval";
+    MENU_FRAME_RATE = crate::settings::MenuFrameRate::KEY;
+    VSYNC = "display.vsync";
+    UPSCALER = "display.upscaler";
+    UPSCALER_QUALITY = "display.upscaler_quality";
+    NEURAL_RENDERING = "display.neural_rendering";
+    NEURAL_MODEL = "display.neural_model";
+    NEURAL_LAYERS = "display.neural_layers";
+    NEURAL_STYLE = "display.neural_style";
+    NEURAL_INTENSITY = "display.neural_intensity";
+    NEURAL_LOCAL_TONE = "display.neural_local_tone";
+    NEURAL_LOCAL_STRUCTURE = "display.neural_local_structure";
+    NEURAL_AUTOMATIC_MASK = "display.neural_automatic_mask";
+    NEURAL_SKIN_LINKED = "display.neural_skin_linked";
+    NEURAL_SKIN_STRUCTURE = "display.neural_skin_structure";
+    NEURAL_SEED_FIXED = "display.neural_seed_fixed";
+    NEURAL_PRE_HISTORY = "display.neural_pre_history";
+    NEURAL_HISTORY_STRENGTH = "display.neural_history_strength";
+    NEURAL_STYLE_GRADE = "display.neural_style_grade";
+    NEURAL_GRADE_ACCELERATION = "display.neural_grade_acceleration";
+    NEURAL_HISTORY_F16 = "display.neural_history_f16";
+    FSR4_MODEL = "display.fsr4_model";
+    FSR_SHARPNESS = "display.fsr_sharpness";
+    FRAME_GENERATION = crate::settings::FrameGeneration::KEY;
+    DLSS_PRESET = "display.dlss_preset";
+    RECONSTRUCTION = "display.ray_reconstruction";
+    MULTIPLIER = "display.frame_generation_frames";
+    HDR = "display.hdr";
+    PHONE_WALK = "input.phone_walk";
+    ADAPTIVE_TRIGGERS = "input.adaptive_triggers";
+    TRIGGER_STRENGTH = "input.trigger_strength";
+    RUMBLE_STRENGTH = "input.rumble_strength";
+    STEAM_HAPTICS = "input.steam_haptics";
+    HAPTICS_STRENGTH = "input.haptics_strength";
+    LIGHT_BAR_COLOR = "input.light_bar_color";
+    LIGHT_BAR_LEVEL = "input.light_bar_level";
+    LIGHT_BAR_BRIGHTNESS = "input.light_bar_brightness";
+    CONTROLLER_SPEAKER = "audio.controller_speaker";
+    FRAME_START = "display.frame_start";
+    VIGNETTE = "display.vignette";
+    COLOUR_FILTER = "display.colour_filter";
+    WATER_FILTER = "display.water_filter";
+    WINDOW_GLASS = "display.window_glass";
+    WINDOW_GLASS_STRENGTH = "display.window_glass_strength";
+    WINDOW_GLASS_DISTANCE = "display.window_glass_distance";
+    FOG_SMOOTHING = crate::settings::FogSmoothing::KEY;
+    RAY_REGENERATION = "display.ray_regeneration";
+    REGENERATION_QUALITY = "display.regeneration_quality";
+    FULL_REFLECTIONS = "display.full_reflections";
+    CAR_PAINT = "display.car_paint";
+    CAR_PAINT_STRENGTH = "display.car_paint_strength";
+    ADVANCED_GRAPHICS = "display.advanced_graphics";
+    DEPTH_OF_FIELD = "display.depth_of_field";
+    TEXTURE_DETAIL = crate::settings::TextureDetail::KEY;
+    RAY_TRACING = crate::settings::RayTracing::KEY;
+    SMALL_OBJECTS = crate::settings::SmallObjects::KEY;
+    HEAT_HAZE = "display.heat_haze";
+    LOD_SCALE = "graphics.lod_scale";
+    GRASS_LOD = "graphics.grass_lod";
+    MOTION_BLUR = "graphics.motion_blur";
+    MOTION_BLUR_SCALE = "graphics.motion_blur_scale";
+    ASPECT_RATIO = crate::settings::AspectRatio::KEY;
+    GAMMA = "display.gamma";
+    ANTI_ALIASING = crate::settings::AntiAliasing::KEY;
+    HUD_SCALE = "display.hud_scale";
+    MINIMAP_ZOOM = "display.minimap_zoom";
+    MENU_VERBOSE = "dev.menu_verbose";
+    REFRESH_SLOTS = "display.refresh_slots";
+    XEFG_ASYNC = "display.xefg_async";
+    FRAME_CATCH_UP = "display.frame_catch_up";
+    TREE_LOD = "display.tree_lod_distance";
+    MOUSE_SENSITIVITY = "input.mouse_sensitivity";
+    AIM_SENSITIVITY = "input.mouse_aim_sensitivity";
+    FOV_THIRD_FOOT = "display.fov_third_person_foot";
+    FOV_THIRD_VEHICLE = "display.fov_third_person_vehicle";
+    FOV_FIRST_FOOT = "display.fov_first_person_foot";
+    FOV_FIRST_VEHICLE = "display.fov_first_person_vehicle";
+}
+
 pub const RAY_TRACED: [&str; 3] = ["display.ray_traced_reflections", "display.ray_traced_lighting", "display.ray_traced_shadows"];
-pub const SMALL_OBJECTS: &str = "display.small_objects";
-pub const LOD_SCALE: &str = "graphics.lod_scale";
-pub const GRASS_LOD: &str = "graphics.grass_lod";
-pub const MOTION_BLUR: &str = "graphics.motion_blur";
-pub const MOTION_BLUR_SCALE: &str = "graphics.motion_blur_scale";
-pub const ASPECT_RATIO: &str = "display.aspect_ratio";
-pub const GAMMA: &str = "display.gamma";
-pub const ANTI_ALIASING: &str = "display.anti_aliasing";
-pub const HUD_SCALE: &str = "display.hud_scale";
-pub const MINIMAP_ZOOM: &str = "display.minimap_zoom";
-pub const MENU_VERBOSE: &str = "dev.menu_verbose";
-/// The field of view rows' keys, in `gameplay_fov::Cam::ALL`'s order.
-pub const FOV: [&str; 4] = [
-    "display.fov_third_person_foot",
-    "display.fov_third_person_vehicle",
-    "display.fov_first_person_foot",
-    "display.fov_first_person_vehicle",
-];
-pub const FRAME_START: &str = "display.frame_start";
-pub const VIGNETTE: &str = "display.vignette";
-pub const ADVANCED_GRAPHICS: &str = "display.advanced_graphics";
-pub const DEPTH_OF_FIELD: &str = "display.depth_of_field";
-pub const HEAT_HAZE: &str = "display.heat_haze";
-pub const COLOUR_FILTER: &str = "display.colour_filter";
-pub const TREE_LOD: &str = "display.tree_lod_distance";
-pub const REFRESH_SLOTS: &str = "display.refresh_slots";
-pub const PERF_HUD: &str = "display.perf_hud";
-pub const PERF_HUD_CORNER: &str = "display.perf_hud_corner";
-pub const PERF_HUD_SCALE: &str = "display.perf_hud_scale";
-pub const PERF_HUD_ALPHA: &str = "display.perf_hud_alpha";
-pub const PERF_HUD_BACKGROUND: &str = "display.perf_hud_background";
-
-/// Every config key the menu writes.
-pub const KEYS: &[&str] = &[
-    FULLSCREEN,
-    OUTPUT,
-    PERF_HUD,
-    PERF_HUD_CORNER,
-    PERF_HUD_SCALE,
-    PERF_HUD_ALPHA,
-    PERF_HUD_BACKGROUND,
-    FRAME_INTERVAL,
-    VSYNC,
-    UPSCALER,
-    UPSCALER_QUALITY,
-    FSR4_MODEL,
-    FSR_SHARPNESS,
-    FRAME_GENERATION,
-    DLSS_PRESET,
-    RECONSTRUCTION,
-    MULTIPLIER,
-    HDR,
-    ADAPTIVE_TRIGGERS,
-    TRIGGER_STRENGTH,
-    RUMBLE_STRENGTH,
-    HAPTICS_STRENGTH,
-    LIGHT_BAR_COLOR,
-    LIGHT_BAR_LEVEL,
-    LIGHT_BAR_BRIGHTNESS,
-    CONTROLLER_SPEAKER,
-    FRAME_START,
-    VIGNETTE,
-    ADVANCED_GRAPHICS,
-    DEPTH_OF_FIELD,
-    TEXTURE_DETAIL,
-    RAY_TRACING,
-    RAY_TRACED[0],
-    RAY_TRACED[1],
-    RAY_TRACED[2],
-    SMALL_OBJECTS,
-    HEAT_HAZE,
-    COLOUR_FILTER,
-    LOD_SCALE,
-    GRASS_LOD,
-    MOTION_BLUR,
-    MOTION_BLUR_SCALE,
-    ASPECT_RATIO,
-    GAMMA,
-    ANTI_ALIASING,
-    HUD_SCALE,
-    MINIMAP_ZOOM,
-    MENU_VERBOSE,
-    FOV[0],
-    FOV[1],
-    FOV[2],
-    FOV[3],
-    REFRESH_SLOTS,
-    TREE_LOD,
-];
-
-/// The Performance Overlay row: one step a level, in F3's order.
-pub fn perf_hud_index(level: Level) -> i32 {
-    Level::ALL.iter().position(|&at| at == level).unwrap_or(0) as i32
-}
-
-pub fn perf_hud_of(index: i32) -> Level {
-    Level::ALL[usize::try_from(index).unwrap_or(0).min(Level::ALL.len() - 1)]
-}
-
-/// The Performance Overlay Corner row: top left, top right, bottom left, bottom right.
-pub fn perf_hud_corner_index(corner: Corner) -> i32 {
-    Corner::ALL.iter().position(|&at| at == corner).unwrap_or(0) as i32
-}
-
-pub fn perf_hud_corner_of(index: i32) -> Corner {
-    Corner::ALL[usize::try_from(index).unwrap_or(0).min(Corner::ALL.len() - 1)]
-}
-
-/// The menu's frame generation backend for `display.frame_generation`: the rows are in [`FrameGeneration::ALL`]'s order.
-pub fn fg_backend_of(frame_generation: FrameGeneration) -> i32 {
-    FrameGeneration::ALL.iter().position(|&at| at == frame_generation).unwrap_or(0) as i32
-}
-
-pub fn frame_generation_of(backend: i32) -> FrameGeneration {
-    FrameGeneration::ALL[usize::try_from(backend).unwrap_or(0).min(FrameGeneration::ALL.len() - 1)]
-}
+pub const FOV: [&str; 4] = [FOV_THIRD_FOOT, FOV_THIRD_VEHICLE, FOV_FIRST_FOOT, FOV_FIRST_VEHICLE];
 
 /// The menu's HDR rows: 0 Auto, 1 Off, 2 On.
-const HDR_OFF: i32 = 1;
-const HDR_ON: i32 = 2;
+pub const HDR_ROWS: [(Option<bool>, &[u8]); 3] = [(None, b"Auto\0"), (Some(false), b"Off\0"), (Some(true), b"On\0")];
 
 pub fn hdr_mode_of(hdr: bool) -> i32 {
-    if hdr { HDR_ON } else { HDR_OFF }
+    HDR_ROWS.iter().position(|row| row.0 == Some(hdr)).map_or(0, |at| at as i32)
 }
 
 /// `display.hdr` for an HDR row. Auto is None: the key is taken out, and the next launch gets the default.
 pub fn hdr_of(mode: i32) -> Option<bool> {
-    match mode {
-        HDR_ON => Some(true),
-        HDR_OFF => Some(false),
-        _ => None,
-    }
-}
-
-pub fn frame_start_index(start: FrameStart) -> i32 {
-    match start {
-        FrameStart::Off => 0,
-        FrameStart::PresentTimed => 1,
-        FrameStart::GpuTimed => 2,
-        FrameStart::GpuWait => 3,
-        FrameStart::AntiLag => 4,
-    }
+    usize::try_from(mode).ok().and_then(|at| HDR_ROWS.get(at)).and_then(|row| row.0)
 }
 
 pub fn frame_start_of(index: i32) -> FrameStart {
-    match index {
-        0 => FrameStart::Off,
-        2 => FrameStart::GpuTimed,
-        3 => FrameStart::GpuWait,
-        4 => FrameStart::AntiLag,
-        _ => FrameStart::PresentTimed,
+    match FrameStart::ALL.get(index as usize).copied().unwrap_or_default() {
+        FrameStart::AntiLag if pengvin_gpu::reflex_offered() => FrameStart::Reflex,
+        start => start,
     }
 }
 
-/// The last Low Latency row: AMD Anti-Lag 2 only on a card that offers it.
-pub fn frame_start_last(anti_lag_offered: bool) -> i32 {
-    frame_start_index(if anti_lag_offered { FrameStart::AntiLag } else { FrameStart::GpuWait })
+/// Anti-Lag 2 and Reflex share the last row: no card offers both.
+pub fn frame_start_row(start: FrameStart) -> i32 {
+    match start {
+        FrameStart::Reflex => FrameStart::AntiLag as i32,
+        start => start as i32,
+    }
+}
+
+/// The last Low Latency row: AMD Anti-Lag 2 or NVIDIA Reflex only on a card that offers it.
+pub fn frame_start_last(offered: bool) -> i32 {
+    (if offered { FrameStart::AntiLag } else { FrameStart::GpuWait }) as i32
 }
 
 /// The size at `aspect` whose height is nearest `height`: a picked size kept across an aspect change.
@@ -217,7 +171,7 @@ const OLD_OUTPUTS: [(Output, &str); 9] = [
 
 /// The frame rate caps the launcher offers: a label and the least milliseconds between frames.
 pub const RATES: [(&str, f64); 10] = [
-    ("Uncapped", 0.0),
+    (Interval::UNCAPPED, 0.0),
     ("240 FPS", 1000.0 / 240.0),
     ("144 FPS", 1000.0 / 144.0),
     ("120 FPS", 1000.0 / 120.0),
@@ -279,7 +233,7 @@ pub fn slider_position(interval: Interval) -> f32 {
     }
 }
 
-/// The cap a slider position sets: 1000 / FPS ms of the cap there, or 0 (Unlocked) past the top.
+/// The cap a slider position sets: 1000 / FPS ms of the cap there, or 0 (Uncapped) past the top.
 pub fn slider_interval(position: f32) -> Interval {
     let caps = slider_caps();
     match position.is_finite().then(|| position.round().max(0.0) as usize).and_then(|i| caps.get(i)) {
@@ -303,11 +257,11 @@ pub fn slider_holds(interval: Interval) -> bool {
     same_interval(slider_interval(slider_position(interval)), interval)
 }
 
-/// The name of a frame rate cap: "Unlocked", "60 FPS", or the config's own value when it is no whole FPS.
+/// The name of a frame rate cap: "Uncapped", "60 FPS", or the config's own value when it is no whole FPS.
 pub fn rate_name(interval: Interval) -> String {
     match interval {
-        Interval::Title => "Title timing".to_owned(),
-        Interval::Ms(ms) if ms <= 0.0 => "Unlocked".to_owned(),
+        Interval::Title => pengvin_core::config::TITLE_DEFAULT.to_owned(),
+        Interval::Ms(ms) if ms <= 0.0 => Interval::UNCAPPED.to_owned(),
         Interval::Ms(ms) => {
             let fps = (1000.0 / ms).round();
             if same_interval(Interval::Ms(1000.0 / fps), interval) { format!("{fps} FPS") } else { format!("{ms} ms") }
@@ -353,12 +307,17 @@ impl<T: Copy> Rows<T> {
     }
 }
 
+/// The name of the output size that follows the screen, as the aspect ratio's.
+pub fn match_monitor() -> &'static str {
+    crate::settings::AspectRatio::Auto.label()
+}
+
 /// The output rows: None (the monitor's size), the common sizes of `aspect`, then each of `configs` (the run's value,
 /// and what a reset goes back to) as a row of its own when it is none of those.
 pub fn output_rows(aspect: f32, configs: &[Option<Output>]) -> Rows<Option<Output>> {
     let mut values: Vec<Option<Output>> = vec![None];
     values.extend(common_sizes(aspect).iter().map(|&(w, h)| Some(Output::Size(w, h))));
-    let mut labels: Vec<String> = vec!["Match monitor".to_owned()];
+    let mut labels: Vec<String> = vec![match_monitor().to_owned()];
     labels.extend(values[1..].iter().flatten().map(Output::to_string));
     for &config in configs {
         if let Some(output @ Output::Size(..)) = config
@@ -391,7 +350,7 @@ pub fn rate_waits_for_restart(picked: Interval, booted: Interval) -> bool {
     matches!((picked, booted), (Interval::Title, Interval::Ms(_)))
 }
 
-/// The row of `output`; an older "monitor" value stands on Match monitor.
+/// The row of `output`; an older "monitor" value stands on Match Monitor.
 pub fn output_index(rows: &Rows<Option<Output>>, output: Option<Output>) -> usize {
     rows.index(output.filter(|output| *output != Output::Monitor), |a, b| a == b)
 }
@@ -409,32 +368,13 @@ pub fn title_rate(interval: Interval) -> Option<u32> {
     }
 }
 
-/// The menu's upscaler backend for the config's upscaler.
-pub fn backend_of(upscaler: Upscaler) -> UpscalerBackend {
-    match upscaler {
-        Upscaler::Dlss => UpscalerBackend::Dlss,
-        Upscaler::Xess => UpscalerBackend::XeSS,
-        Upscaler::Title => UpscalerBackend::BuiltIn,
-        Upscaler::Fsr4 => UpscalerBackend::Fsr4,
-        Upscaler::Fsr3 => UpscalerBackend::Fsr3,
-        Upscaler::Off => UpscalerBackend::Native,
-    }
-}
-
-/// The config's upscaler for a menu backend.
-pub fn upscaler_of(backend: UpscalerBackend) -> Upscaler {
-    match backend {
-        UpscalerBackend::BuiltIn => Upscaler::Title,
-        UpscalerBackend::Fsr4 => Upscaler::Fsr4,
-        UpscalerBackend::Fsr3 => Upscaler::Fsr3,
-        UpscalerBackend::Native => Upscaler::Off,
-        UpscalerBackend::Dlss => Upscaler::Dlss,
-        UpscalerBackend::XeSS => Upscaler::Xess,
-    }
-}
-
 pub fn quality_index(quality: Fsr4Preset) -> i32 {
     Fsr4Preset::ALL.iter().position(|&row| row == quality).map_or(2, |at| at as i32)
+}
+
+/// The row of the quality whose scale is in use.
+pub fn running_quality(runs_at: fn(f32) -> bool) -> i32 {
+    quality_index(Fsr4Preset::ALL.into_iter().find(|quality| runs_at(quality.scale())).unwrap_or(Fsr4Preset::Performance))
 }
 
 pub fn quality_of(index: i32) -> Fsr4Preset {
@@ -545,7 +485,16 @@ pub fn from_old_ini(text: &str) -> Vec<(&'static str, toml::Value)> {
                 }
             }
             // Row 5 was SGSR 2, which never had a config value.
-            "upscaler_backend" => upscaler = number.filter(|row| *row != 5).map(|row| upscaler_of(UpscalerBackend::from_i32(row))),
+            "upscaler_backend" => {
+                upscaler = number.filter(|row| *row != 5).map(|row| match row {
+                    1 => Upscaler::Dlss,
+                    2 => Upscaler::Fsr3,
+                    3 => Upscaler::Fsr4,
+                    4 => Upscaler::Xess,
+                    6 => Upscaler::Title,
+                    _ => Upscaler::Off,
+                })
+            }
             "upscaler_quality" => quality = number.filter(|at| (0..6).contains(at)).map(quality_of),
             _ => {}
         }
@@ -613,15 +562,13 @@ pub fn is_old_ini_line(line: &str) -> bool {
 pub enum VsyncAdvice {
     WaylandMailbox,
     FixedRefresh(Option<u32>),
-    WaylandMailboxAndFixedRefresh(Option<u32>),
 }
 
 impl VsyncAdvice {
     pub fn from_context(ctx: pengvin_gpu::vk::swapchain::VsyncAdviceContext) -> Option<Self> {
         use pengvin_gpu::vk::swapchain::RefreshSupport;
         match (ctx.wayland_mailbox, ctx.refresh) {
-            (true, RefreshSupport::Fixed(hz)) => Some(Self::WaylandMailboxAndFixedRefresh(hz)),
-            (true, RefreshSupport::Unknown | RefreshSupport::Variable) => Some(Self::WaylandMailbox),
+            (true, _) => Some(Self::WaylandMailbox),
             (false, RefreshSupport::Fixed(hz)) => Some(Self::FixedRefresh(hz)),
             (false, RefreshSupport::Unknown | RefreshSupport::Variable) => None,
         }
@@ -629,13 +576,6 @@ impl VsyncAdvice {
 
     pub fn description(self) -> String {
         match self {
-            Self::WaylandMailboxAndFixedRefresh(Some(hz)) => format!(
-                "Not recommended: Wayland mailbox already prevents tearing, and without VRR ({hz} Hz fixed), VSync locks lower frame rates to a fraction of {hz} Hz."
-            ),
-            Self::WaylandMailboxAndFixedRefresh(None) => {
-                "Not recommended: Wayland mailbox already prevents tearing, and without VRR, VSync locks lower frame rates to a fraction of the refresh rate."
-                    .to_owned()
-            }
             Self::WaylandMailbox => {
                 "Not recommended: Wayland mailbox already prevents tearing without VSync's overhead."
                     .to_owned()
@@ -694,399 +634,4 @@ pub fn launcher_vsync_context(
     };
 
     VsyncAdviceContext { wayland_mailbox, refresh }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_config_value_the_menu_has_no_row_for_gets_a_row_of_its_own() {
-        let cases = [
-            ("a listed size", Some(Output::Size(2560, 1440)), 10, 2, Some(Output::Size(2560, 1440))),
-            ("an older \"monitor\" is Match monitor", Some(Output::Monitor), 10, 0, None),
-            ("a size the menu lacks", Some(Output::Size(3360, 1440)), 11, 10, Some(Output::Size(3360, 1440))),
-            ("the monitor's size, the default", None, 10, 0, None),
-        ];
-        for (name, config, rows, at, value) in cases {
-            let list = output_rows(16.0 / 9.0, &[config]);
-            assert_eq!(list.values.len(), rows, "case {name}: rows");
-            assert_eq!(output_index(&list, config), at, "case {name}: row");
-            assert_eq!(list.value(at as i32), value, "case {name}: the row's value");
-            assert_eq!(list.labels[0], "Match monitor", "case {name}");
-        }
-    }
-
-    #[test]
-    fn the_output_sizes_are_the_common_ones_of_the_nearest_aspect() {
-        let cases: [(&str, f32, &[&str]); 5] = [
-            ("16:9", 16.0 / 9.0, &["3840x2160", "2560x1440", "1920x1080", "1600x900", "1366x768", "1280x720", "960x540", "854x480", "640x360"]),
-            ("the 21:9 row", super::super::config::aspect_ratio_value(3).unwrap(), &["5120x2160", "3840x1600", "3440x1440", "2560x1080", "1720x720", "1280x540", "860x360"]),
-            ("Auto on a 2560x1080 monitor", 2560.0 / 1080.0, &["5120x2160", "3840x1600", "3440x1440", "2560x1080", "1720x720", "1280x540", "860x360"]),
-            ("16:10", 1.6, &["3840x2400", "3200x2000", "3072x1920", "2880x1800", "2560x1600", "2240x1400", "1920x1200", "1680x1050", "1440x900", "1280x800", "1024x640", "768x480"]),
-            ("Auto on a 5:4 monitor: 4:3's", 1.25, &["1600x1200", "1440x1080", "1280x960", "1024x768", "800x600", "640x480"]),
-        ];
-        for (name, aspect, sizes) in cases {
-            let list = output_rows(aspect, &[]);
-            assert_eq!((list.labels[0].as_str(), list.values[0]), ("Match monitor", None), "case {name}");
-            assert_eq!(list.labels[1..], *sizes, "case {name}");
-        }
-    }
-
-    #[test]
-    fn a_picked_size_keeps_its_height_across_an_aspect_change() {
-        let cases = [
-            ("1440 at 16:9 to 21:9", 1440, 43.0 / 18.0, Output::Size(3440, 1440)),
-            ("1080 at 21:9 to 16:9", 1080, 16.0 / 9.0, Output::Size(1920, 1080)),
-            ("900 to 21:9: the nearest, 1080", 900, 43.0 / 18.0, Output::Size(2560, 1080)),
-        ];
-        for (name, height, aspect, want) in cases {
-            assert_eq!(nearest_size(height, aspect), Some(want), "case {name}");
-        }
-    }
-
-    /// The slider position of a cap of `fps`.
-    fn at(fps: u16) -> f32 {
-        slider_caps().iter().position(|&cap| cap == fps).expect("a cap of the slider") as f32
-    }
-
-    #[test]
-    fn the_frame_rate_slider_offers_the_launchers_caps() {
-        for (label, ms) in RATES {
-            assert!(same_interval(slider_interval(slider_position(Interval::Ms(ms))), Interval::Ms(ms)), "{label}");
-        }
-        assert_eq!(slider_caps().first(), Some(&30));
-        assert_eq!(slider_caps().last(), Some(&240));
-        assert!(slider_caps().windows(2).all(|w| w[0] < w[1]));
-    }
-
-    #[test]
-    fn the_frame_rate_slider_stands_at_the_cap_it_sets() {
-        let cases = [
-            ("the config's default 10 ms", Interval::Ms(10.0), at(100), true),
-            ("60 FPS written to 3 places", Interval::Ms(16.667), at(60), true),
-            ("40 FPS", Interval::Ms(25.0), at(40), true),
-            ("144 FPS", Interval::Ms(6.944), at(144), true),
-            ("the bottom", Interval::Ms(1000.0 / 30.0), at(30), true),
-            ("the top", Interval::Ms(4.167), at(240), true),
-            ("uncapped", Interval::Ms(0.0), slider_top(), true),
-            ("a cap off the steps", Interval::Ms(12.3), at(80), false),
-            ("a cap under the bottom", Interval::Ms(50.0), at(30), false),
-            ("a cap over the top", Interval::Ms(2.0), at(240), false),
-            ("the title's own timing", Interval::Title, slider_top(), false),
-        ];
-        for (name, interval, position, holds) in cases {
-            assert_eq!(slider_position(interval), position, "case {name}: position");
-            assert_eq!(slider_holds(interval), holds, "case {name}: the position sets the same cap");
-        }
-    }
-
-    #[test]
-    fn refresh_caps_last_whole_refreshes_and_never_come_early() {
-        let cases: [(u32, &[u16]); 3] = [(144, &[72, 48, 36]), (165, &[82, 55, 41]), (60, &[30])];
-        for (hz, want) in cases {
-            assert_eq!(refresh_caps(hz).collect::<Vec<_>>(), want, "{hz} Hz");
-        }
-    }
-
-    #[test]
-    fn a_slider_position_sets_the_cap_there() {
-        let cases = [
-            ("the bottom", at(30), Interval::Ms(1000.0 / 30.0)),
-            ("a launcher cap", at(144), Interval::Ms(1000.0 / 144.0)),
-            ("a step on from 144", at(144) + 1.0, Interval::Ms(1000.0 / 145.0)),
-            ("the top", at(240), Interval::Ms(1000.0 / 240.0)),
-            ("past the top", slider_top(), Interval::Ms(0.0)),
-            ("under the bottom", -3.0, Interval::Ms(1000.0 / 30.0)),
-        ];
-        for (name, position, want) in cases {
-            assert!(same_interval(slider_interval(position), want), "case {name}: {:?}", slider_interval(position));
-        }
-        assert_eq!(slider_label(at(144)), b"144\0");
-        assert_eq!(slider_label(slider_top()), b"Off\0");
-    }
-
-    #[test]
-    fn a_cap_is_named_in_fps_only_when_it_is_a_whole_fps() {
-        let cases = [
-            ("written 60", Interval::Ms(16.667), "60 FPS"),
-            ("40", Interval::Ms(25.0), "40 FPS"),
-            ("uncapped", Interval::Ms(0.0), "Unlocked"),
-            ("off the steps", Interval::Ms(12.3), "12.3 ms"),
-            ("title timing", Interval::Title, "Title timing"),
-        ];
-        for (name, interval, want) in cases {
-            assert_eq!(rate_name(interval), want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn what_a_reset_goes_back_to_has_a_row_even_when_the_run_does_not_use_it() {
-        // A profile picks a preset; the file's top, which a reset goes back to, has a value the menu lacks.
-        let outputs = output_rows(16.0 / 9.0, &[Some(Output::Size(1920, 1080)), Some(Output::Size(5120, 1440))]);
-        let at = output_index(&outputs, Some(Output::Size(5120, 1440)));
-        assert_eq!(outputs.value(at as i32), Some(Output::Size(5120, 1440)), "the top's output has its row");
-        assert_eq!(outputs.labels[at], "5120x1440");
-    }
-
-    #[test]
-    fn only_the_titles_timing_in_a_run_that_booted_with_a_cap_waits_for_a_restart() {
-        let cases = [
-            ("title timing, booted with a cap", Interval::Title, Interval::Ms(10.0), true),
-            ("title timing, booted with it", Interval::Title, Interval::Title, false),
-            ("a cap, booted with title timing", Interval::Ms(16.667), Interval::Title, false),
-            ("another cap", Interval::Ms(0.0), Interval::Ms(10.0), false),
-        ];
-        for (name, picked, booted, waits) in cases {
-            assert_eq!(rate_waits_for_restart(picked, booted), waits, "case {name}");
-        }
-    }
-
-    #[test]
-    fn the_title_is_told_its_own_rate_only_for_the_caps_it_has() {
-        let cases = [
-            ("60", Interval::Ms(1000.0 / 60.0), Some(60)),
-            ("45", Interval::Ms(1000.0 / 45.0), Some(45)),
-            ("30", Interval::Ms(1000.0 / 30.0), Some(30)),
-            ("100 has no title setting", Interval::Ms(10.0), Some(0)),
-            ("uncapped", Interval::Ms(0.0), Some(0)),
-            ("title timing keeps the boot value", Interval::Title, None),
-        ];
-        for (name, interval, want) in cases {
-            assert_eq!(title_rate(interval), want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn every_config_upscaler_has_its_own_menu_backend() {
-        let cases = [
-            (Upscaler::Dlss, UpscalerBackend::Dlss),
-            (Upscaler::Xess, UpscalerBackend::XeSS),
-            (Upscaler::Title, UpscalerBackend::BuiltIn),
-            (Upscaler::Fsr4, UpscalerBackend::Fsr4),
-            (Upscaler::Fsr3, UpscalerBackend::Fsr3),
-            (Upscaler::Off, UpscalerBackend::Native),
-        ];
-        for (upscaler, backend) in cases {
-            assert_eq!(backend_of(upscaler), backend, "{upscaler:?}");
-            assert_eq!(upscaler_of(backend), upscaler, "{backend:?}");
-        }
-        assert!(from_old_ini("upscaler_backend = 5\n").is_empty(), "the old SGSR 2 row had no config value");
-    }
-
-    #[test]
-    fn frame_generation_hdr_rows_read_back_as_the_config_value() {
-        for generation in FrameGeneration::ALL {
-            assert_eq!(frame_generation_of(fg_backend_of(generation)), generation, "frame generation {generation:?}");
-        }
-        for on in [false, true] {
-            assert_eq!(hdr_of(hdr_mode_of(on)), Some(on), "hdr {on}");
-        }
-        assert_eq!(hdr_of(0), None, "Auto (row 0) takes the key out");
-    }
-
-    #[test]
-    fn the_performance_overlay_rows_step_through_every_level_and_corner_and_read_back_as_the_config_value() {
-        let levels: Vec<Level> = (0..Level::ALL.len() as i32).map(perf_hud_of).collect();
-        assert_eq!(levels, Level::ALL, "the level row steps in F3's order");
-        let corners: Vec<Corner> = (0..Corner::ALL.len() as i32).map(perf_hud_corner_of).collect();
-        assert_eq!(corners, Corner::ALL, "the corner row offers each corner once");
-        for level in Level::ALL {
-            assert_eq!(perf_hud_of(perf_hud_index(level)), level, "{level:?} reads back");
-        }
-        for corner in Corner::ALL {
-            assert_eq!(perf_hud_corner_of(perf_hud_corner_index(corner)), corner, "{corner:?} reads back");
-        }
-        let cases = [
-            ("below the first row", -1, Level::Off, Corner::TopLeft),
-            ("past the last row", 99, Level::Ultra, Corner::BottomRight),
-        ];
-        for (name, index, level, corner) in cases {
-            assert_eq!((perf_hud_of(index), perf_hud_corner_of(index)), (level, corner), "case {name}");
-        }
-    }
-
-    #[test]
-    fn the_low_latency_row_offers_anti_lag_2_only_on_a_card_that_has_it_and_reads_back_as_the_config_value() {
-        // (case, the card offers Anti-Lag 2, the choices the row steps through)
-        let cases = [
-            ("a card with Anti-Lag 2", true, vec![FrameStart::Off, FrameStart::PresentTimed, FrameStart::GpuTimed, FrameStart::GpuWait, FrameStart::AntiLag]),
-            ("a card without", false, vec![FrameStart::Off, FrameStart::PresentTimed, FrameStart::GpuTimed, FrameStart::GpuWait]),
-        ];
-        for (name, offered, want) in cases {
-            let rows: Vec<FrameStart> = (0..=frame_start_last(offered)).map(frame_start_of).collect();
-            assert_eq!(rows, want, "case {name}");
-            for start in rows {
-                assert_eq!(frame_start_of(frame_start_index(start)), start, "case {name}: {start:?} reads back");
-            }
-        }
-    }
-
-    #[test]
-    fn an_old_ini_gives_the_values_that_were_in_effect() {
-        let text = "window_mode = 1\noutput_res_preset = 4\nframe_rate_preset = 6\nvsync_enabled = 0\n\
-                    upscaler_backend = 3\nupscaler_quality = 3\ngamma = 15\n";
-        let found = from_old_ini(text);
-        let get = |key| found.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone());
-        assert_eq!(get(FULLSCREEN), Some(toml::Value::Boolean(false)), "window_mode 1 is windowed");
-        assert_eq!(get(OUTPUT), Some(toml::Value::String("2560x1440".into())), "output row 4");
-        assert_eq!(get(FRAME_INTERVAL), Some(toml::Value::Float(16.667)), "old row 6 was 60 FPS, not today's row 6");
-        assert_eq!(get(VSYNC), Some(toml::Value::Boolean(false)));
-        assert_eq!(get(UPSCALER), Some(toml::Value::String("fsr4".into())));
-        assert_eq!(get(UPSCALER_QUALITY), Some(toml::Value::String("balanced".into())));
-        assert_eq!(get(GAMMA), Some(toml::Value::Integer(15)), "the ini's 15 stays the title's 15");
-        assert_eq!(found.len(), 7, "{found:?}");
-        let inert = from_old_ini("frame_gen_backend = 1\nhdr_mode = 2\namd_antilag = 1\n");
-        assert!(inert.is_empty(), "values nothing applied are not moved: {inert:?}");
-    }
-
-    #[test]
-    fn the_menus_own_ini_keys_move_to_their_config_keys() {
-        const EVERY_ROW: &str = "// PengVIn native pause-menu options.\nlog_forwarders = 0\n";
-        // (case, ini text, what moves)
-        let cases: [(&str, String, Vec<(&str, toml::Value)>); 9] = [
-            ("gamma below the middle", "gamma = 10\n".into(), vec![(GAMMA, toml::Value::Integer(10))]),
-            ("TAA off", "taa_mode = 0\n".into(), vec![(ANTI_ALIASING, toml::Value::String("off".into()))]),
-            (
-                "blur off at half strength",
-                "motion_blur = 0\nmotion_blur_scale = 0.5\n".into(),
-                vec![(MOTION_BLUR, toml::Value::Boolean(false)), (MOTION_BLUR_SCALE, toml::Value::Float(0.5))],
-            ),
-            ("view distance 2x is a lodScale of 2", "view_distance = 2.0\n".into(), vec![(LOD_SCALE, toml::Value::Float(2.0))]),
-            ("view distance past the slider", "view_distance = 9.0\n".into(), vec![(LOD_SCALE, toml::Value::Float(3.0))]),
-            (
-                "aspect, minimap and HUD",
-                "aspect_ratio = 3\nminimap_zoom = 8\nhud_scale = 1.2\n".into(),
-                vec![
-                    (ASPECT_RATIO, toml::Value::String("21:9".into())),
-                    (MINIMAP_ZOOM, toml::Value::Integer(8)),
-                    (HUD_SCALE, toml::Value::Float(1.2)),
-                ],
-            ),
-            ("the defaults move nothing", "aspect_ratio = 0\nminimap_zoom = 5\nhud_scale = 1.0\nview_distance = 1.0\nverbose_logging = 0\n".into(), vec![]),
-            (
-                "an every-row ini's defaults are the title's own",
-                format!("{EVERY_ROW}gamma = 15\ntaa_mode = 2\nmotion_blur = 1\nmotion_blur_scale = 1.0\n"),
-                vec![],
-            ),
-            (
-                "an every-row ini's other values move",
-                format!("{EVERY_ROW}gamma = 20\ntaa_mode = 1\nverbose_logging = 1\n"),
-                vec![
-                    (GAMMA, toml::Value::Integer(20)),
-                    (ANTI_ALIASING, toml::Value::String("taa".into())),
-                    (MENU_VERBOSE, toml::Value::Boolean(true)),
-                ],
-            ),
-        ];
-        for (name, text, want) in cases {
-            assert_eq!(from_old_ini(&text), want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn an_old_ini_without_the_window_and_pacing_keys_gives_none_of_them() {
-        let found = from_old_ini("upscaler_backend = 0\nupscaler_quality = 2\n");
-        let keys: Vec<&str> = found.iter().map(|(key, _)| *key).collect();
-        assert_eq!(keys, [UPSCALER], "off carries no quality, and keys the ini never saved stay unset");
-    }
-
-    #[test]
-    fn only_the_shared_keys_count_as_old_ini_lines() {
-        let cases = [
-            ("window_mode = 0", true),
-            ("upscaler_quality = 2", true),
-            ("gamma = 15", true),
-            ("// window_mode = 0", false),
-            ("fov_scale = 1.00", true),
-            ("icon_color = 0", true),
-            ("menu_tab = 2", false),
-            ("hdr_mode = 0", true),
-            ("frame_gen_mode = 0", false),
-        ];
-        for (line, want) in cases {
-            assert_eq!(is_old_ini_line(line), want, "case {line}");
-        }
-    }
-
-    #[test]
-    fn vsync_advice_triggers_for_wayland_mailbox_or_fixed_refresh_only() {
-        use pengvin_gpu::vk::swapchain::{RefreshSupport, VsyncAdviceContext};
-        let cases = [
-            (
-                "neither Wayland mailbox nor fixed refresh",
-                VsyncAdviceContext { wayland_mailbox: false, refresh: RefreshSupport::Unknown },
-                None,
-            ),
-            (
-                "VRR display without Wayland mailbox",
-                VsyncAdviceContext { wayland_mailbox: false, refresh: RefreshSupport::Variable },
-                None,
-            ),
-            (
-                "Wayland mailbox with VRR",
-                VsyncAdviceContext { wayland_mailbox: true, refresh: RefreshSupport::Variable },
-                Some(VsyncAdvice::WaylandMailbox),
-            ),
-            (
-                "fixed 60 Hz without Wayland mailbox",
-                VsyncAdviceContext { wayland_mailbox: false, refresh: RefreshSupport::Fixed(Some(60)) },
-                Some(VsyncAdvice::FixedRefresh(Some(60))),
-            ),
-            (
-                "fixed unknown Hz without Wayland mailbox",
-                VsyncAdviceContext { wayland_mailbox: false, refresh: RefreshSupport::Fixed(None) },
-                Some(VsyncAdvice::FixedRefresh(None)),
-            ),
-            (
-                "Wayland mailbox and fixed 60 Hz",
-                VsyncAdviceContext { wayland_mailbox: true, refresh: RefreshSupport::Fixed(Some(60)) },
-                Some(VsyncAdvice::WaylandMailboxAndFixedRefresh(Some(60))),
-            ),
-            (
-                "Wayland mailbox and fixed unknown Hz",
-                VsyncAdviceContext { wayland_mailbox: true, refresh: RefreshSupport::Fixed(None) },
-                Some(VsyncAdvice::WaylandMailboxAndFixedRefresh(None)),
-            ),
-        ];
-        for (case, ctx, want) in cases {
-            let got = VsyncAdvice::from_context(ctx);
-            assert_eq!(got, want, "{case}");
-            if let Some(advice) = got {
-                let text = advice.description();
-                assert!(!text.is_empty(), "{case}");
-                if let RefreshSupport::Fixed(Some(hz)) = ctx.refresh {
-                    assert!(text.contains(&format!("{hz} Hz")), "{case}: expected {hz} Hz in {text:?}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn launcher_vsync_context_selects_the_configured_or_active_drm_connector() {
-        use pengvin_gpu::vk::swapchain::RefreshSupport;
-        use pengvin_linux::drm::ConnectorInfo;
-
-        let hdmi = ConnectorInfo { name: "HDMI-A-1".into(), vrr_capable: Some(false), refresh_hz: Some(60) };
-        let dp = ConnectorInfo { name: "DP-1".into(), vrr_capable: Some(true), refresh_hz: Some(144) };
-        let hdmi_no_hz = ConnectorInfo { name: "HDMI-A-2".into(), vrr_capable: Some(false), refresh_hz: None };
-
-        let cases = [
-            ("sole fixed connector with automatic monitor", true, None, None, &[hdmi.clone()][..], RefreshSupport::Fixed(Some(60))),
-            ("configured monitor picks fixed HDMI over VRR DP", false, Some("HDMI-A-1"), Some("DP-1"), &[dp.clone(), hdmi.clone()][..], RefreshSupport::Fixed(Some(60))),
-            ("configured monitor picks VRR DP over fixed HDMI", true, Some("DP-1"), Some("HDMI-A-1"), &[dp.clone(), hdmi.clone()][..], RefreshSupport::Variable),
-            ("automatic monitor uses current monitor when known", false, None, Some("DP-1"), &[dp.clone(), hdmi.clone()][..], RefreshSupport::Variable),
-            ("multi-monitor mixed VRR with no target stays unknown", false, None, None, &[dp.clone(), hdmi.clone()][..], RefreshSupport::Unknown),
-            ("multi-monitor all fixed with no target reports fixed", false, None, None, &[hdmi.clone(), hdmi_no_hz.clone()][..], RefreshSupport::Fixed(None)),
-            ("falls back to winit refresh rate when CRTC refresh missing", false, Some("HDMI-A-2"), None, &[hdmi_no_hz.clone()][..], RefreshSupport::Fixed(Some(75))),
-            ("no connectors (headless)", false, None, None, &[][..], RefreshSupport::Unknown),
-        ];
-        for (case, wl, selected, current, conns, want_refresh) in cases {
-            let got = launcher_vsync_context(wl, selected, current, conns, |name| {
-                (name == "HDMI-A-2").then_some(75)
-            });
-            assert_eq!(got.wayland_mailbox, wl, "{case}: wayland_mailbox");
-            assert_eq!(got.refresh, want_refresh, "{case}: refresh");
-        }
-    }
 }

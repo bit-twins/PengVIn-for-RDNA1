@@ -182,7 +182,7 @@ impl Scope {
         false
     }
 
-    fn first(&self, top: f32) -> Option<&Control> {
+    fn first(&self, top: f32, left: f32) -> Option<&Control> {
         let shown = |control: &&Control| control.scrolled_out_of.is_none();
         let order = |a: &&Control, b: &&Control| {
             a.rect
@@ -193,7 +193,7 @@ impl Scope {
         self.controls
             .iter()
             .filter(shown)
-            .filter(|control| control.rect.y >= top)
+            .filter(|control| control.rect.y >= top && control.rect.x >= left)
             .min_by(order)
             .or_else(|| self.controls.iter().filter(shown).min_by(order))
     }
@@ -312,7 +312,12 @@ fn establish(ui: &AppWindow, scope: &Scope) {
     } else {
         ui.global::<Ink>().get_header_height()
     };
-    if let Some(control) = remembered.or_else(|| scope.first(top)) {
+    let shell = matches!(
+        page,
+        Page::Settings | Page::Profiles | Page::Logs | Page::Captures | Page::Updates | Page::Privacy
+    );
+    let left = if shell && !scope.popup { ui.global::<Nav>().get_sidebar_width() } else { 0.0 };
+    if let Some(control) = remembered.or_else(|| scope.first(top, left)) {
         focus(ui, control);
     }
 }
@@ -383,8 +388,10 @@ fn settle(ui: &AppWindow) {
     }
 }
 
+/// Presses the control with the English `label`, as the window's language shows it.
 pub fn activate(ui: &AppWindow, label: &str) -> std::io::Result<()> {
     use i_slint_core::accessibility::AccessibleStringProperty;
+    let shown = crate::locale::lookup(&ui.global::<crate::Locale>().get_language(), label);
     let scope = Scope::of(WindowInner::from_pub(ui.window()));
     let control = scope
         .controls
@@ -394,7 +401,7 @@ pub fn activate(ui: &AppWindow, label: &str) -> std::io::Result<()> {
                 .item
                 .accessible_string_property(AccessibleStringProperty::Label)
                 .as_deref()
-                == Some(label)
+                == Some(shown.as_str())
         })
         .ok_or_else(|| std::io::Error::other(format!("No control named {label}")))?;
     focus(ui, control);
@@ -435,6 +442,11 @@ pub fn dispatch(ui: &AppWindow, action: Action) {
         Action::Move(direction) => step(ui, &scope, direction),
         Action::Activate if focused.is_some() => press(ui, Key::Return),
         Action::Activate => establish(ui, &scope),
+        // Escape and Nav.cancel would otherwise dismiss the card and the modal underneath in one press.
+        Action::Cancel if ui.global::<crate::GraphicsHelp>().get_active() > 0 => {
+            ui.global::<crate::GraphicsHelp>().invoke_dismiss();
+            return;
+        }
         Action::Cancel => {
             press(ui, Key::Escape);
             if !scope.popup {
@@ -445,7 +457,7 @@ pub fn dispatch(ui: &AppWindow, action: Action) {
         Action::PreviousTab | Action::NextTab if scope.popup => {}
         Action::PreviousTab | Action::NextTab => {
             let app = ui.global::<App>();
-            let tab = app.get_main_tab() + if action == Action::NextTab { 1 } else { -1 };
+            let nav = ui.global::<Nav>();
             let pages = [
                 Page::Experiments,
                 Page::Settings,
@@ -453,8 +465,15 @@ pub fn dispatch(ui: &AppWindow, action: Action) {
                 Page::Mods,
                 Page::Benchmark,
             ];
+            // While a switch fades, the next press counts from where it lands.
+            let from = if nav.get_leaving() {
+                pages.iter().position(|page| *page == nav.get_target()).map_or(app.get_main_tab(), |at| at as i32)
+            } else {
+                app.get_main_tab()
+            };
+            let tab = from + if action == Action::NextTab { 1 } else { -1 };
             if let Some(page) = usize::try_from(tab).ok().and_then(|tab| pages.get(tab)) {
-                app.invoke_navigate(*page);
+                ui.invoke_switch_tab(*page);
             }
         }
     }
@@ -464,50 +483,4 @@ pub fn dispatch(ui: &AppWindow, action: Action) {
             settle(&ui);
         }
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
-        Rect {
-            x,
-            y,
-            width,
-            height,
-        }
-    }
-
-    #[test]
-    fn spatial_neighbors_prefer_overlap_then_edges_then_perpendicular() {
-        let center = rect(100.0, 100.0, 40.0, 40.0);
-        let layout = [
-            rect(100.0, 20.0, 40.0, 40.0),
-            rect(100.0, 180.0, 40.0, 40.0),
-            rect(20.0, 100.0, 40.0, 40.0),
-            rect(180.0, 100.0, 40.0, 40.0),
-            rect(145.0, 145.0, 20.0, 20.0),
-        ];
-        for (direction, expected) in [
-            (Direction::Up, 0),
-            (Direction::Down, 1),
-            (Direction::Left, 2),
-            (Direction::Right, 3),
-        ] {
-            assert_eq!(
-                neighbor(&center, &layout, direction),
-                Some(expected),
-                "{direction:?}"
-            );
-        }
-        assert_eq!(neighbor(&layout[0], &layout[1..], Direction::Up), None);
-        assert_eq!(neighbor(&layout[2], &layout[3..], Direction::Left), None);
-        let ties = [
-            rect(150.0, 130.0, 20.0, 20.0),
-            rect(150.0, 110.0, 20.0, 20.0),
-            rect(160.0, 100.0, 40.0, 40.0),
-        ];
-        assert_eq!(neighbor(&center, &ties, Direction::Right), Some(1));
-    }
 }

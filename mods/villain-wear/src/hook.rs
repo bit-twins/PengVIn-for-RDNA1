@@ -156,30 +156,6 @@ pub fn hook_entry(
     Ok(Patch { at: entry, expected: found, new, what })
 }
 
-/// Mid-function hook: aligns `rsp` to 16 bytes for the Win64 `before` call and restores it afterwards.
-pub fn hook_mid(
-    place: usize,
-    bytes: &[u8],
-    before: Before,
-    what: &'static str,
-) -> Result<Patch, String> {
-    if bytes.len() < 5 {
-        return Err(format!("{what}: bytes < 5 bytes"));
-    }
-    let mut found = vec![0u8; bytes.len()];
-    if !crate::mem::bytes(place, &mut found) {
-        return Err(format!("{what}: unreadable at {place:#x}"));
-    }
-    if found != bytes {
-        return Err(format!("{what}: bytes at {place:#x} differ"));
-    }
-    let code = alloc_sealed(place, &thunk(before as usize, bytes, place + bytes.len(), false, true))?;
-    let mut new = vec![0xE9];
-    new.extend(rel32(place + 5, code)?);
-    new.resize(bytes.len(), 0x90);
-    Ok(Patch { at: place, expected: found, new, what })
-}
-
 pub fn after_stub(_page: usize, after: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
     let mut head = Vec::with_capacity(128);
     head.extend([0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28
@@ -406,14 +382,6 @@ pub fn write_live(patches: &[Patch]) -> Result<WriteOk, WriteFail> {
     Ok(WriteOk::Wrote { suspended: 0 })
 }
 
-pub fn recover_stuck() -> usize {
-    0
-}
-
-pub fn stuck_count() -> usize {
-    0
-}
-
 #[cfg(test)]
 mod thunk_tests {
     use super::*;
@@ -427,15 +395,5 @@ mod thunk_tests {
         assert_eq!(plain[at - 1], 0x9D); // popfq
         assert_eq!(&skip[at..at + 6], &[0x48, 0x85, 0xC0, 0x74, 0x01, 0xC3]);
         assert_eq!(&skip[at + 6..], &plain[at..]);
-    }
-
-    #[test]
-    fn aligned_thunk_emits_stack_alignment_around_call() {
-        let unaligned = thunk(0x1122_3344, &[0x90; 5], 0x5566_7788, false, false);
-        let aligned = thunk(0x1122_3344, &[0x90; 5], 0x5566_7788, false, true);
-        // mov rax, rsp (3) + and rsp, -16 (4) + sub rsp, 0x30 (4) + mov [rsp+0x28], rax (5) + mov rsp, [rsp+0x28] (5) = 21 bytes
-        assert_eq!(aligned.len(), unaligned.len() + 21);
-        assert!(aligned.windows(4).any(|w| w == [0x48, 0x83, 0xE4, 0xF0]));
-        assert!(aligned.windows(5).any(|w| w == [0x48, 0x8B, 0x64, 0x24, 0x28]));
     }
 }

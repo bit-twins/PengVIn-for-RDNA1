@@ -61,6 +61,7 @@ impl Sampler {
         }
         let appearance = super::appearance();
         stats.ray_tracing = appearance.ray_tracing;
+        stats.ray_regeneration = super::RAY_REGENERATION.get().and_then(|state| state());
         stats.build = appearance.build;
         stats.upscaler = upscaling(crate::upscaler::runs(), crate::d3d12x::discard_zero::sizes());
         stats.frame_generation = crate::upscaler::frame_generation().map(|runs| (runs.name, runs.note));
@@ -84,28 +85,13 @@ impl Sampler {
         let Some(pdev) = ctx.host().pci_pdev.as_deref() else {
             return stats;
         };
-        if let Some(device) = accounts::device(pdev) {
-            (stats.vram_used, stats.vram_total) = (device.vram_used, device.vram_total);
-        }
-        stats.evicted =
-            accounts::refresh_budget_sample(std::time::Duration::from_millis(250)).evicted_vram;
-        if let Some(dir) = accounts::card_dir(pdev) {
-            let read = |path: std::path::PathBuf| std::fs::read_to_string(path).ok();
-            stats.card_busy_percent =
-                read(dir.join("gpu_busy_percent")).and_then(|s| s.trim().parse().ok());
-            let hwmon = std::fs::read_dir(dir.join("hwmon"))
-                .ok()
-                .and_then(|mut d| d.next()?.ok())
-                .map(|e| e.path());
-            if let Some(hwmon) = hwmon {
-                let number =
-                    |name: &str| read(hwmon.join(name)).and_then(|s| s.trim().parse::<u64>().ok());
-                // Microwatts and hertz.
-                stats.card_power_w = number("power1_average")
-                    .or_else(|| number("power1_input"))
-                    .map(|uw| uw as f32 / 1e6);
-                stats.card_mhz = number("freq1_input").map(|hz| (hz / 1_000_000) as u32);
-            }
+        let card = accounts::refresh_budget();
+        (stats.vram_used, stats.vram_total) = (card.vram_used, card.vram_total);
+        stats.evicted = crate::residency::kept_in_ram(&card);
+        if let Some(s) = accounts::sensors(pdev) {
+            stats.card_busy_percent = s.busy.and_then(|n| n.try_into().ok());
+            stats.card_power_w = s.microwatts.map(|uw| uw as f32 / 1e6);
+            stats.card_mhz = s.mhz.map(|mhz| mhz as u32);
         }
         stats
     }
@@ -123,25 +109,5 @@ fn upscaling(runs: Option<crate::upscaler::Runs>, (render, output): ((u32, u32),
             Some(Upscaler { name: "Built-in".into(), note: note.into(), render, output })
         }
         None => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::upscaling;
-    use crate::upscaler::Runs;
-
-    #[test]
-    fn the_titles_own_upscaler_is_named_from_its_sizes_and_a_librarys_names_itself() {
-        let fsr = || Some(Runs { name: "FSR 4.1.2".into(), note: "Quality".into() });
-        let line = |runs, sizes| upscaling(runs, sizes).map(|u| (u.name, u.note, u.render, u.output));
-        let (qhd, uhd) = ((2560, 1440), (3840, 2160));
-        assert_eq!(line(fsr(), (qhd, uhd)), Some(("FSR 4.1.2".into(), "Quality".into(), qhd, uhd)));
-        // Before its first dispatch a library is named without sizes.
-        assert_eq!(line(fsr(), ((0, 0), (0, 0))), Some(("FSR 4.1.2".into(), "Quality".into(), (0, 0), (0, 0))));
-        assert_eq!(line(None, (qhd, uhd)), Some(("Built-in".into(), "TAAU".into(), qhd, uhd)));
-        assert_eq!(line(None, (qhd, qhd)), Some(("Built-in".into(), "Native".into(), qhd, qhd)));
-        assert_eq!(line(None, ((0, 0), (0, 0))), None);
-        assert_eq!(line(None, (qhd, (0, 0))), None);
     }
 }

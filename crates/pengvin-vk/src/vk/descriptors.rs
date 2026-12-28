@@ -4,6 +4,7 @@ use pengvin_probe::Mutex;
 
 use super::VkError;
 use super::ffi::*;
+use super::native_heap::NativeHeap;
 
 #[inline]
 pub fn canonical_f32_bits(v: f32) -> u32 {
@@ -34,6 +35,7 @@ pub struct SamplerDesc {
     pub border_color: u32,
     pub unnormalized_coordinates: bool,
     pub reduction_mode: u32,
+    pub preserve_anisotropy: bool,
 }
 
 impl Default for SamplerDesc {
@@ -55,6 +57,7 @@ impl Default for SamplerDesc {
             border_color: VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
             unnormalized_coordinates: false,
             reduction_mode: VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE,
+            preserve_anisotropy: false,
         }
     }
 }
@@ -62,12 +65,6 @@ impl Default for SamplerDesc {
 impl SamplerDesc {
     pub fn with_mip_lod_bias(mut self, bias: f32) -> Self {
         self.mip_lod_bias_bits = canonical_f32_bits(bias);
-        self
-    }
-
-    pub fn with_anisotropy(mut self, max_anisotropy: f32) -> Self {
-        self.anisotropy_enable = max_anisotropy > 1.0;
-        self.max_anisotropy_bits = canonical_f32_bits(max_anisotropy.max(1.0));
         self
     }
 
@@ -118,8 +115,13 @@ pub struct DescriptorExtractor {
     get_descriptor: Option<PFN_vkGetDescriptorEXT>,
     create_sampler: PFN_vkCreateSampler,
     destroy_sampler: PFN_vkDestroySampler,
-    props: VkPhysicalDeviceDescriptorBufferPropertiesEXT,
+    sampled_size: usize,
+    storage_size: usize,
+    sampler_size: usize,
+    max_anisotropy: f32,
     samplers: Mutex<HashMap<SamplerDesc, (VkSampler, [u32; 4])>>,
+    placed: Mutex<Vec<VkSampler>>,
+    heap: Option<NativeHeap>,
 }
 
 // SAFETY: Sampler cache is protected by Mutex; vkGetDescriptorEXT and vkCreateSampler are
@@ -133,24 +135,31 @@ impl DescriptorExtractor {
         get_descriptor: Option<PFN_vkGetDescriptorEXT>,
         create_sampler: PFN_vkCreateSampler,
         destroy_sampler: PFN_vkDestroySampler,
-        props: VkPhysicalDeviceDescriptorBufferPropertiesEXT,
+        props: &ash::vk::PhysicalDeviceDescriptorBufferPropertiesEXT<'_>,
+        max_anisotropy: f32,
+        heap: Option<NativeHeap>,
     ) -> Self {
         Self {
             device,
             get_descriptor,
             create_sampler,
             destroy_sampler,
-            props,
+            sampled_size: props.sampled_image_descriptor_size,
+            storage_size: props.storage_image_descriptor_size,
+            sampler_size: props.sampler_descriptor_size,
+            max_anisotropy: max_anisotropy.clamp(1.0, 16.0),
             samplers: Mutex::new(HashMap::new()),
+            placed: Mutex::default(),
+            heap,
         }
     }
 
     pub fn is_supported(&self) -> bool {
-        self.get_descriptor.is_some()
+        self.heap.is_some() || self.get_descriptor.is_some()
     }
 
-    pub fn properties(&self) -> &VkPhysicalDeviceDescriptorBufferPropertiesEXT {
-        &self.props
+    pub fn heap(&self) -> Option<&NativeHeap> {
+        self.heap.as_ref()
     }
 
     fn extract_words<const N: usize>(
@@ -198,6 +207,9 @@ impl DescriptorExtractor {
     /// When the driver returns a larger descriptor (e.g. 64B with FMASK on RDNA2/3),
     /// truncates to the first 32 bytes (the primary T# without FMASK).
     pub fn sampled_image_tsharp(&self, view: VkImageView, layout: VkImageLayout) -> [u32; 8] {
+        if let Some(heap) = &self.heap {
+            return heap.image(view, false);
+        }
         let img = VkDescriptorImageInfo {
             sampler: VK_NULL_HANDLE,
             imageView: view,
@@ -211,10 +223,13 @@ impl DescriptorExtractor {
                 pSampledImage: &img,
             },
         };
-        self.extract_words::<8>(&info, self.props.sampledImageDescriptorSize)
+        self.extract_words::<8>(&info, self.sampled_size)
     }
 
     pub fn storage_image_tsharp(&self, view: VkImageView, layout: VkImageLayout) -> [u32; 8] {
+        if let Some(heap) = &self.heap {
+            return heap.image(view, true);
+        }
         let img = VkDescriptorImageInfo {
             sampler: VK_NULL_HANDLE,
             imageView: view,
@@ -228,50 +243,27 @@ impl DescriptorExtractor {
                 pStorageImage: &img,
             },
         };
-        self.extract_words::<8>(&info, self.props.storageImageDescriptorSize)
+        self.extract_words::<8>(&info, self.storage_size)
     }
 
-    pub fn texel_buffer_tsharp(
-        &self,
-        va: u64,
-        size: u64,
-        format: VkFormat,
-        is_storage: bool,
-    ) -> [u32; 8] {
-        let addr = VkDescriptorAddressInfoEXT {
-            sType: VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
-            pNext: std::ptr::null_mut(),
-            address: va,
-            range: size,
-            format,
-        };
-        let (desc_type, driver_size, data) = if is_storage {
-            (
-                VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
-                self.props.storageTexelBufferDescriptorSize,
-                VkDescriptorDataEXT {
-                    pStorageTexelBuffer: &addr,
-                },
-            )
-        } else {
-            (
-                VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
-                self.props.uniformTexelBufferDescriptorSize,
-                VkDescriptorDataEXT {
-                    pUniformTexelBuffer: &addr,
-                },
-            )
-        };
-        let info = VkDescriptorGetInfoEXT {
-            sType: VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+    pub fn written_image_tsharp(&self, view: VkImageView, atomics: VkImageView, layout: VkImageLayout) -> [u32; 8] {
+        match &self.heap {
+            Some(heap) => heap.written_image(view, atomics),
+            None => self.storage_image_tsharp(view, layout),
+        }
+    }
+
+    pub(crate) fn sampler_info<R>(&self, info: &SamplerDesc, with: impl FnOnce(&VkSamplerCreateInfo) -> R) -> R {
+        let reduction = VkSamplerReductionModeCreateInfo {
+            sType: VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO,
             pNext: std::ptr::null(),
-            r#type: desc_type,
-            data,
+            reductionMode: info.reduction_mode,
         };
-        let words4 = self.extract_words::<4>(&info, driver_size);
-        [
-            words4[0], words4[1], words4[2], words4[3], 0, 0, 0, 0,
-        ]
+        let mut create_info = info.to_vk_create_info_with_anisotropy(self.max_anisotropy);
+        if info.reduction_mode != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE {
+            create_info.pNext = std::ptr::from_ref(&reduction).cast();
+        }
+        with(&create_info)
     }
 
     pub fn sampler_ssharp(&self, info: &SamplerDesc) -> Result<(VkSampler, [u32; 4]), VkError> {
@@ -282,19 +274,10 @@ impl DescriptorExtractor {
             }
         }
 
-        let reduction = VkSamplerReductionModeCreateInfo {
-            sType: VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            reductionMode: info.reduction_mode,
-        };
-        let mut create_info = info.to_vk_create_info();
-        if info.reduction_mode != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE {
-            create_info.pNext = std::ptr::from_ref(&reduction).cast();
-        }
         let mut sampler = VK_NULL_HANDLE;
-        let res = unsafe {
-            (self.create_sampler)(self.device, &create_info, std::ptr::null(), &mut sampler)
-        };
+        let res = self.sampler_info(info, |create_info| unsafe {
+            (self.create_sampler)(self.device, create_info, std::ptr::null(), &mut sampler)
+        });
         VkError::check("vkCreateSampler", res)?;
 
         let get_info = VkDescriptorGetInfoEXT {
@@ -303,7 +286,7 @@ impl DescriptorExtractor {
             r#type: VK_DESCRIPTOR_TYPE_SAMPLER,
             data: VkDescriptorDataEXT { pSampler: &sampler },
         };
-        let ssharp = self.extract_words::<4>(&get_info, self.props.samplerDescriptorSize);
+        let ssharp = self.extract_words::<4>(&get_info, self.sampler_size);
 
         let mut cache = self.samplers.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&existing) = cache.get(info) {
@@ -315,12 +298,46 @@ impl DescriptorExtractor {
         Ok((sampler, ssharp))
     }
 
+    pub(crate) fn place_sampler(&self, info: &SamplerDesc, number: u32) -> Result<(), VkError> {
+        let planes = [number, 0];
+        let mut sampler = VK_NULL_HANDLE;
+        let res = self.sampler_info(info, |create_info| {
+            let place = VkOpaqueCaptureDescriptorDataCreateInfoEXT {
+                sType: VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT,
+                pNext: create_info.pNext,
+                opaqueCaptureDescriptorData: planes.as_ptr().cast(),
+            };
+            let create_info = VkSamplerCreateInfo { pNext: (&raw const place).cast(), ..*create_info };
+            unsafe { (self.create_sampler)(self.device, &create_info, std::ptr::null(), &mut sampler) }
+        });
+        VkError::check("vkCreateSampler", res)?;
+        self.placed.lock().unwrap_or_else(|e| e.into_inner()).push(sampler);
+        Ok(())
+    }
+
     pub(crate) fn destroy_all(&self) {
+        for sampler in self.placed.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            unsafe { (self.destroy_sampler)(self.device, sampler, std::ptr::null()) };
+        }
         let mut cache = self.samplers.lock().unwrap_or_else(|e| e.into_inner());
         for (_, (sampler, _)) in cache.drain() {
             if sampler != VK_NULL_HANDLE {
                 unsafe { (self.destroy_sampler)(self.device, sampler, std::ptr::null()) };
             }
         }
+    }
+}
+
+impl SamplerDesc {
+    pub fn to_vk_create_info_with_anisotropy(&self, max_anisotropy: f32) -> VkSamplerCreateInfo {
+        let mut create_info = self.to_vk_create_info();
+        if !self.preserve_anisotropy
+            && create_info.anisotropyEnable == VK_TRUE
+            && create_info.unnormalizedCoordinates == VK_FALSE
+            && self.reduction_mode == VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE
+        {
+            create_info.maxAnisotropy = max_anisotropy.clamp(1.0, 16.0);
+        }
+        create_info
     }
 }

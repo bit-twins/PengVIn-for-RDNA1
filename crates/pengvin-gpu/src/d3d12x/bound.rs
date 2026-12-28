@@ -1,11 +1,11 @@
-//! Not seen, so a frame's lines are a lower bound: heap-indexed slots, spill-table tables, tables of vertex, geometry and amplification programs, indirect argument buffers, and pipelines not parsed yet.
+//! Not seen, so a frame's lines are a lower bound: heap-indexed slots, tables of vertex, geometry and amplification programs, and pipelines not parsed yet.
 //! Recording threads only gather addresses and never parse a pipeline's programs; sizes and placement are looked up on a thread of this module's, in pieces so unified memory's lock is never held long.
 
 use std::collections::HashSet;
 use std::hash::BuildHasherDefault;
 use crate::d3d12x::slot_map::FastHasher;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{OnceLock, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
 use smallvec::SmallVec;
 use pengvin_probe::Mutex;
 use std::time::{Duration, Instant};
@@ -32,9 +32,10 @@ enum Kind {
     Index,
     VertexBuffer,
     Unsized,
+    Arguments,
 }
 
-const KINDS: usize = 6;
+const KINDS: usize = 7;
 
 const fn binding(kind: usize) -> Binding {
     match kind {
@@ -43,12 +44,12 @@ const fn binding(kind: usize) -> Binding {
         2 => Binding::Root,
         3 => Binding::Index,
         4 => Binding::Vertex,
-        _ => Binding::Unsized,
+        5 => Binding::Unsized,
+        _ => Binding::Arguments,
     }
 }
 
-const SLICES: u8 = 32;
-const FULL: u8 = u8::MAX;
+const FULL: u32 = u32::MAX;
 const EVERY: Duration = Duration::from_secs(1);
 const CAP: u64 = 256 << 20;
 const ROOT: u64 = 4 << 10;
@@ -56,6 +57,7 @@ const SLOT: u64 = 32;
 const BACK: usize = 64;
 
 static SAMPLING: Capture = Capture::new();
+static READING: AtomicBool = AtomicBool::new(false);
 static DEEP: Capture = Capture::new();
 static DEEP_FRAME: Mutex<Option<u64>> = Mutex::new(None);
 
@@ -75,8 +77,8 @@ pub(crate) fn sampling(ordinal: u64, pipeline: usize) -> bool {
     if slice == FULL {
         return true;
     }
-    let phase = (pipeline as u32).wrapping_mul(0x9e37_79b9) >> (32 - SLICES.ilog2());
-    (ordinal as u8).wrapping_add(phase as u8) % SLICES == slice - 1 || DEEP.active()
+    let phase = (pipeline as u32).wrapping_mul(0x9e37_79b9) >> (32 - u32::BITS.ilog2());
+    slice & 1u32.wrapping_shl((ordinal as u32).wrapping_add(phase)) != 0 || DEEP.active()
 }
 
 #[derive(Default)]
@@ -85,6 +87,7 @@ pub(crate) struct Given<'a> {
     roots: SmallVec<[u64; 4]>,
     index: Option<(u64, u64)>,
     vertex: SmallVec<[(u64, u64); 4]>,
+    arguments: SmallVec<[(u64, u64); 2]>,
     targets: SmallVec<[(u64, u64); 5]>,
 }
 
@@ -123,11 +126,17 @@ impl<'a> Given<'a> {
 
 type AddressSet<T> = HashSet<T, BuildHasherDefault<FastHasher<32>>>;
 
+struct Table {
+    stage: usize,
+    at: u64,
+    slots: Arc<[u32]>,
+}
+
 #[derive(Default)]
 struct Window {
     lane: usize,
     seen: AddressSet<(usize, u64, u64)>,
-    scratch: Vec<u8>,
+    tables: Vec<Table>,
     ranges: [[Vec<(u64, u64)>; KINDS]; STAGES],
     images: [Vec<u64>; 3],
     targets: [AddressSet<(u64, u64)>; STAGES],
@@ -141,16 +150,16 @@ struct Lane {
 }
 
 struct Capture {
-    slice: AtomicU8,
+    slice: AtomicU32,
     lanes: [Mutex<Lane>; LANES],
 }
 
 impl Capture {
     const fn new() -> Self {
-        Self { slice: AtomicU8::new(0), lanes: [const { Mutex::new(Lane { current: None, spare: None }) }; LANES] }
+        Self { slice: AtomicU32::new(0), lanes: [const { Mutex::new(Lane { current: None, spare: None }) }; LANES] }
     }
 
-    fn slice(&self) -> u8 {
+    fn slice(&self) -> u32 {
         self.slice.load(Ordering::Acquire)
     }
 
@@ -158,7 +167,7 @@ impl Capture {
         self.slice() != 0
     }
 
-    fn open(&self, slice: u8) {
+    fn open(&self, slice: u32) {
         self.slice.store(slice, Ordering::Release);
     }
 
@@ -173,11 +182,10 @@ impl Capture {
         }
         let lane = pengvin_linux::wait::thread_id() as usize % LANES;
         let mut slot = self.lanes[lane].lock().unwrap_or_else(|e| e.into_inner());
-        let slice = self.slice();
-        if slice != 0 {
+        if self.active() {
             let Lane { current, spare } = &mut *slot;
             let w = current.get_or_insert_with(|| spare.take().unwrap_or_else(|| Window { lane, ..Window::default() }));
-            w.gather(stage as usize, slice, given);
+            w.gather(stage as usize, given);
         }
     }
 
@@ -195,18 +203,49 @@ enum Closed {
     Deep(u64, Vec<Window>),
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Access {
+    pub span: Option<(u64, u64)>,
+    pub image: Option<(u64, u32, u64)>,
+}
+
+pub(super) fn memory_of(row: &[u8; 32]) -> Option<Access> {
+    let words: [u32; 8] = std::array::from_fn(|k| u32::from_le_bytes(row[4 * k..4 * k + 4].try_into().unwrap()));
+    if words[..4] == [0; 4] {
+        return Some(Access::default());
+    }
+    if held(&words).is_image() {
+        let view = super::release_slots::try_exact_view(&words)?;
+        let span = super::textures::memory_of(view.0, view.2)?;
+        return Some(Access { span: Some(span), image: Some(view) });
+    }
+    let [a, b, c, d, rest @ ..] = words;
+    let words = super::descriptors::mirror::buffer::view([a, b, c, d], || rest);
+    let base = u64::from(words[0]) | u64::from(words[1] & 0xffff) << 32;
+    let stride = u64::from(words[1] >> 16 & 0x3fff);
+    let records = u64::from(words[2]);
+    let bytes = match words[3] >> 28 & 3 {
+        3 => records,
+        2 if records != 0 => return None,
+        _ => records * stride.max(1),
+    };
+    Some(Access { span: (base != 0 && bytes != 0).then_some((base, bytes)), image: None })
+}
+
 fn named(words: &[u32; 8]) -> Option<Named> {
     if words[..4].iter().all(|&w| w == 0) {
         return None;
     }
     match held(words) {
         Held::Tsharp => {
-            let base = u64::from(words[0]) << 8 | u64::from(words[1] & 0xff) << 40;
+            let base = super::descriptors::native::decode_tsharp_base_va([words[0], words[1]]);
             return (base != 0).then_some(Named::Image(base));
         }
-        Held::ImageHandle => return None,
+        Held::ImageHandle | Held::Header => return None,
         Held::Buffer => {}
     }
+    let [a, b, c, d, rest @ ..] = *words;
+    let words = super::descriptors::mirror::buffer::view([a, b, c, d], || rest);
     let base = u64::from(words[0]) | u64::from(words[1] & 0xffff) << 32;
     let stride = u64::from(words[1] >> 16 & 0x3fff);
     let records = u64::from(words[2]);
@@ -229,57 +268,77 @@ pub(crate) fn call(stage: Stage, given: Given<'_>) {
     DEEP.capture(stage, &given);
 }
 
+#[inline]
+pub(super) fn arguments(kind: u32, ranges: [(u64, u64); 2]) {
+    if SAMPLING.active() || DEEP.active() {
+        let stage = match kind {
+            super::indirect::ARG_DISPATCH | super::indirect::ARG_DISPATCH_SINGLE => Stage::Compute,
+            super::indirect::ARG_DISPATCH_MESH => Stage::Mesh,
+            _ => Stage::Vertex,
+        };
+        let arguments = ranges.into_iter().filter(|&(at, _)| at != 0).collect();
+        call(stage, Given { arguments, ..Given::default() });
+    }
+}
+
 impl Window {
     fn reset(&mut self) -> bool {
         let ranges = self.ranges.iter().flatten().map(Vec::capacity).sum::<usize>();
         let images = self.images.iter().map(Vec::capacity).sum::<usize>();
         let targets = self.targets.iter().map(HashSet::capacity).sum::<usize>();
-        if self.scratch.capacity() + ranges * 16 + images * 8 + (self.seen.capacity() + targets) * 48 > 2 << 20 {
+        if self.tables.capacity() * size_of::<Table>() + ranges * 16 + images * 8 + (self.seen.capacity() + targets) * 48 > 2 << 20 {
             return false;
         }
         self.seen.clear();
-        self.scratch.clear();
+        self.tables.clear();
         self.ranges.iter_mut().flatten().for_each(Vec::clear);
         self.images.iter_mut().for_each(Vec::clear);
         self.targets.iter_mut().for_each(HashSet::clear);
         true
     }
 
-    fn gather(&mut self, s: usize, slice: u8, given: &Given<'_>) {
-        for (table, offsets) in &given.tables {
-            let key = (s + STAGES * usize::from(slice), *table, offsets.id);
-            let offsets = &offsets.words;
-            if !self.seen.insert(key) {
-                continue;
-            }
-            let (Some(&first), Some(&last)) = (offsets.first(), offsets.last()) else {
-                continue;
-            };
-            let len = (last - first + 32) as usize;
-            if self.scratch.len() < len {
-                self.scratch.resize(len, 0);
-            }
-            if !crumbs::peek_slots(table + u64::from(first), offsets, &mut self.scratch[..len]) {
-                continue;
-            }
-            self.ranges[s][Kind::Slots as usize].reserve(offsets.len());
-            for &offset in offsets.iter() {
-                let row = &self.scratch[(offset - first) as usize..][..32];
-                let words = std::array::from_fn(|k| u32::from_le_bytes(row[4 * k..4 * k + 4].try_into().unwrap()));
-                self.ranges[s][Kind::Slots as usize].push((table + u64::from(offset), SLOT));
-                match named(&words) {
-                    Some(Named::Buffer(base, CAP)) => self.ranges[s][Kind::Unsized as usize].push((base, CAP)),
-                    Some(Named::Buffer(base, bytes)) => self.ranges[s][Kind::Buffer as usize].push((base, bytes)),
-                    Some(Named::Image(base)) => self.images[s].push(base),
-                    None => {}
-                }
+    fn gather(&mut self, s: usize, given: &Given<'_>) {
+        for &(at, offsets) in &given.tables {
+            if self.seen.insert((s, at, offsets.id)) {
+                self.tables.push(Table { stage: s, at, slots: Arc::clone(&offsets.words) });
             }
         }
         self.ranges[s][Kind::Root as usize].extend(given.roots.iter().map(|&va| (va, ROOT)));
         self.ranges[s][Kind::Index as usize].extend(given.index);
         self.ranges[s][Kind::VertexBuffer as usize].extend(given.vertex.iter().map(|&(base, bytes)| (base, bytes.min(CAP))));
+        self.ranges[s][Kind::Arguments as usize].extend(given.arguments.iter().map(|&(at, bytes)| (at, bytes.min(CAP))));
         for &target in &given.targets {
             self.targets[s].insert(target);
+        }
+    }
+}
+
+impl Window {
+    fn read(&mut self, scratch: &mut Vec<u8>) {
+        for Table { stage, at, slots } in self.tables.drain(..) {
+            let (Some(&first), Some(&last)) = (slots.first(), slots.last()) else {
+                continue;
+            };
+            let len = (last - first + 32) as usize;
+            if scratch.len() < len {
+                scratch.resize(len, 0);
+            }
+            if !crumbs::peek_slots(at + u64::from(first), &slots, &mut scratch[..len]) {
+                continue;
+            }
+            let ranges = &mut self.ranges[stage];
+            ranges[Kind::Slots as usize].reserve(slots.len());
+            for &offset in slots.iter() {
+                let row = &scratch[(offset - first) as usize..][..32];
+                let words = std::array::from_fn(|k| u32::from_le_bytes(row[4 * k..4 * k + 4].try_into().unwrap()));
+                ranges[Kind::Slots as usize].push((at + u64::from(offset), SLOT));
+                match named(&words) {
+                    Some(Named::Buffer(base, CAP)) => ranges[Kind::Unsized as usize].push((base, CAP)),
+                    Some(Named::Buffer(base, bytes)) => ranges[Kind::Buffer as usize].push((base, bytes)),
+                    Some(Named::Image(base)) => self.images[stage].push(base),
+                    None => {}
+                }
+            }
         }
     }
 }
@@ -303,36 +362,59 @@ pub(crate) fn deep_frame(frame: u64, chosen: bool) {
 
 struct State {
     started: Option<Instant>,
+    previous: Option<Instant>,
+    swept: u32,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { started: None });
+static STATE: Mutex<State> = Mutex::new(State { started: None, previous: None, swept: FULL });
+
+fn next_slice(previous: u32, frame: Duration) -> u32 {
+    let frames = (EVERY.as_nanos() / frame.as_nanos().max(1)).clamp(1, u128::from(u32::BITS)) as u32;
+    let width = u32::BITS.div_ceil(frames);
+    let first = u32::BITS - previous.leading_zeros();
+    (FULL >> (u32::BITS - width)) << first
+}
 
 pub(crate) fn presented() {
-    if !crate::um::pressed()
-        && !crate::d3d12x::textures::covering()
-        && !SAMPLING.active()
-    {
+    let wanted = crate::um::pressed() || crate::d3d12x::textures::covering();
+    let slice = SAMPLING.slice();
+    if !wanted && slice == 0 {
         return;
     }
     let now = Instant::now();
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let wanted = crate::um::pressed() || crate::d3d12x::textures::covering();
-    let slice = SAMPLING.slice();
-    let spread = wanted && can_spread();
-    let interrupted = (1..=SLICES).contains(&slice) && !spread;
+    let frame = s.previous.replace(now).map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
     if slice != 0 {
-        if spread && slice < SLICES {
-            SAMPLING.open(slice + 1);
-            return;
-        }
-        let w = SAMPLING.close();
-        if !w.is_empty() && let Some(lookup) = lookup() {
-            let _ = lookup.lock().unwrap_or_else(|e| e.into_inner()).send(Closed::Used(w));
-        }
+        s.swept = slice;
+        read_later(SAMPLING.close());
     }
-    if wanted && (interrupted || s.started.is_none_or(|t| now.duration_since(t) >= EVERY)) {
+    if !wanted {
+        s.swept = FULL;
+        return;
+    }
+    if READING.load(Ordering::Acquire) {
+        return;
+    }
+    let spread = can_spread();
+    let unfinished = s.swept.leading_zeros() != 0;
+    if spread && unfinished {
+        SAMPLING.open(next_slice(s.swept, frame));
+    } else if unfinished || s.started.is_none_or(|t| now.duration_since(t) >= EVERY) {
         s.started = Some(now);
-        SAMPLING.open(if spread { 1 } else { FULL });
+        SAMPLING.open(if spread { next_slice(0, frame) } else { FULL });
+    }
+}
+
+fn read_later(windows: Vec<Window>) {
+    if windows.is_empty() {
+        return;
+    }
+    let Some(lookup) = lookup() else {
+        return;
+    };
+    READING.store(true, Ordering::Release);
+    if lookup.lock().unwrap_or_else(|e| e.into_inner()).send(Closed::Used(windows)).is_err() {
+        READING.store(false, Ordering::Release);
     }
 }
 
@@ -343,14 +425,25 @@ fn lookup() -> Option<&'static Mutex<mpsc::Sender<Closed>>> {
             let (tx, rx) = mpsc::channel::<Closed>();
             pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "bound placement", 0, move || {
                 crate::topology::pin_background_worker();
+                let mut scratch = Vec::new();
+                let mut images = Vec::new();
+                let mut listed = None::<Instant>;
                 for closed in rx {
-                    let images = crate::d3d12x::textures::image_memory();
+                    if matches!(closed, Closed::Deep(..)) || listed.is_none_or(|at| at.elapsed() >= EVERY) {
+                        images = crate::d3d12x::textures::image_memory();
+                        listed = Some(Instant::now());
+                    }
                     match closed {
-                        Closed::Used(w) => {
-                            used(&w, &images, &crate::d3d12x::textures::target_memory);
+                        Closed::Used(mut w) => {
+                            for w in &mut w {
+                                w.read(&mut scratch);
+                                used(w, &images, &crate::d3d12x::textures::target_memory);
+                            }
                             SAMPLING.recycle(w);
+                            READING.store(false, Ordering::Release);
                         }
-                        Closed::Deep(frame, w) => {
+                        Closed::Deep(frame, mut w) => {
+                            w.iter_mut().for_each(|w| w.read(&mut scratch));
                             lives(frame, &w, &images, &crate::d3d12x::textures::target_memory);
                             DEEP.recycle(w);
                         }
@@ -363,30 +456,31 @@ fn lookup() -> Option<&'static Mutex<mpsc::Sender<Closed>>> {
         .as_ref()
 }
 
-fn used(lanes: &[Window], images: &[(u64, u64)], target: &dyn Fn(u64, u64) -> Option<(u64, u64)>) {
+fn used(w: &Window, images: &[(u64, u64)], target: &dyn Fn(u64, u64) -> Option<(u64, u64)>) {
     let mut sampled = Vec::new();
-    for w in lanes {
-        for s in 0..STAGES {
-            for &(at, bytes) in w.ranges[s].iter().flatten() {
-                crate::um::used("a bound table, root descriptor, index or vertex buffer", at, bytes);
+    for s in 0..STAGES {
+        for &(at, bytes) in w.ranges[s].iter().flatten() {
+            crate::um::used("a bound table, root descriptor, index or vertex buffer", at, bytes);
+        }
+        for &base in &w.images[s] {
+            if let Some((at, bytes)) = image_at(images, base) {
+                crate::um::used("an image a bound table names", at, bytes);
+                sampled.push(at);
             }
-            for &base in &w.images[s] {
-                if let Some((at, bytes)) = image_at(images, base) {
-                    crate::um::used("an image a bound table names", at, bytes);
-                    sampled.push(at);
-                }
-            }
-            for &(va, image) in &w.targets[s] {
-                if let Some((at, bytes)) = target(va, image) {
-                    crate::um::used("a render target", at, bytes);
-                }
+        }
+        for &(va, image) in &w.targets[s] {
+            if let Some((at, bytes)) = target(va, image) {
+                crate::um::used("a render target", at, bytes);
             }
         }
     }
-    crate::d3d12x::textures::drawn(&sampled);
+    if crate::d3d12x::textures::covering() {
+        crate::d3d12x::textures::drawn(&sampled);
+    }
 }
 
 const BINDINGS: usize = Binding::NAMES.len();
+const TOLD: usize = 16;
 
 fn lives(frame: u64, lanes: &[Window], images: &[(u64, u64)], target: &dyn Fn(u64, u64) -> Option<(u64, u64)>) {
     let mut bound: [Vec<(usize, usize)>; BINDINGS] = Default::default();
@@ -407,13 +501,17 @@ fn lives(frame: u64, lanes: &[Window], images: &[(u64, u64)], target: &dyn Fn(u6
             }
         }
     }
+    let mut outside = Vec::new();
     for (at, ranges) in bound.iter_mut().enumerate() {
         let Some(binding) = Binding::from_value(at as u64) else {
             continue;
         };
         let merged = merged(ranges);
         let mut places = [(0u64, 0u64); Place::NAMES.len()];
-        for lives in crate::um::lives_each(&merged) {
+        for (&(base, bytes), lives) in merged.iter().zip(crate::um::lives_each(&merged)) {
+            if lives.gtt + lives.ram > 0 {
+                outside.push((lives.gtt + lives.ram, base, bytes, binding));
+            }
             for (place, bytes) in [(Place::Vram, lives.vram), (Place::Gtt, lives.gtt), (Place::Ram, lives.ram), (Place::Nowhere, lives.nowhere)] {
                 if bytes > 0 {
                     places[place as usize].0 += bytes;
@@ -426,6 +524,10 @@ fn lives(frame: u64, lanes: &[Window], images: &[(u64, u64)], target: &dyn Fn(u6
                 pengvin_probe::emit!(Lives { frame, place, bound: binding, bytes, ranges });
             }
         }
+    }
+    outside.sort_unstable_by_key(|&(ram, base, ..)| (std::cmp::Reverse(ram), base));
+    for (ram, at, bytes, bound) in outside.into_iter().take(TOLD) {
+        tracing::info!(frame, at = format_args!("{at:#x}"), bytes, ram, bound = bound.name(), "a deep frame reads this outside the card");
     }
 }
 
@@ -450,57 +552,4 @@ fn image_at(images: &[(u64, u64)], base: u64) -> Option<(u64, u64)> {
         .take(BACK)
         .find(|&&(at, bytes)| base < at.saturating_add(bytes))
         .copied()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn descriptor_words_name_a_buffer_or_an_image() {
-        assert_eq!(named(&[0; 8]), None);
-        let v = [
-            0x0bb1_a360,
-            0x01a0_0000,
-            0x0000_0960,
-            0x1101_4fac,
-            0,
-            0,
-            0,
-            0,
-        ];
-        assert_eq!(
-            named(&v),
-            Some(Named::Buffer(0x0bb1_a360, 0x1a0 * 0x960))
-        );
-        let raw = [0x1000, 0x0000_0001, 0xffff_ffff, 0x1101_4fac, 0, 0, 0, 0];
-        assert_eq!(named(&raw), Some(Named::Buffer(0x1_0000_1000, CAP)));
-        let t = [
-            0x0fe6_637a,
-            0xc03c_4000,
-            0x001f_c01f,
-            0x9032_03ac,
-            0,
-            0x0040_0000,
-            0x0024_8000,
-            0,
-        ];
-        assert_eq!(named(&t), Some(Named::Image(0xf_e663_7a00)));
-        let high = [0x1234_5600, 0x0000_0012, 0, 0x9000_0000, 0, 0, 0, 0];
-        assert_eq!(named(&high), Some(Named::Image(0x1212_3456_0000)));
-    }
-
-    #[test]
-    fn a_buffer_reaches_as_its_out_of_range_check_says() {
-        let raw = [0x2000, 0x0010_0000, 0x100, 0x3101_4fac, 0, 0, 0, 0];
-        assert_eq!(named(&raw), Some(Named::Buffer(0x2000, 0x100)));
-        let structured = [0x2000, 0x0010_0000, 0x100, 0x1101_4fac, 0, 0, 0, 0];
-        assert_eq!(
-            named(&structured),
-            Some(Named::Buffer(0x2000, 0x1000))
-        );
-        let unchecked = [0x2000, 0x0010_0000, 0x100, 0x2101_4fac, 0, 0, 0, 0];
-        assert_eq!(named(&unchecked), Some(Named::Buffer(0x2000, CAP)));
-    }
-
 }

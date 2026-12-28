@@ -9,7 +9,9 @@
 //! `TOP_OF_PIPE` and again at `ALL_COMMANDS`. A background thread samples the ring every 10 ms
 //! and logs the oldest in-flight candidate (by recording id) that stands past the threshold,
 //! together with its program ids, active render phase, and (for compute dispatches) the 35
-//! compute root push words (32 root words plus the 3 `DISPATCH_THREADS` words).
+//! compute root push words (32 root words plus the 3 `DISPATCH_THREADS` words). When every call the card
+//! started has ended and nothing moves for 2 s, it names the calls that never started, so a card that
+//! stands in unmarked work between two calls can still be placed.
 //!
 //! Limits: ring coverage wraps after 65,536 newer calls; overlapping simultaneous or back-to-back
 //! replays of a reusable command list share slot ids; serialized replays of previously completed
@@ -30,6 +32,7 @@ use crate::d3d12x::backend::{
     VkMemoryMarkerInfo,
 };
 use crate::vk::context::VkBufferAlloc;
+use crate::vk::sent::{self, Sent};
 
 pub(crate) const COMPUTE_ROOT_WORDS: usize = pengvin_shader::spirv::DISPATCH_THREADS as usize + 3;
 
@@ -43,6 +46,12 @@ const PREFIX_SWEEP_INTERVAL: Duration = Duration::from_millis(100);
 const REPORT_THRESHOLD: Duration = Duration::from_millis(20);
 const STILL_INTERVAL: Duration = Duration::from_secs(1);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+/// How often the whole ring is counted to see whether the card still starts or ends calls.
+const MOVED_CHECK: Duration = Duration::from_millis(250);
+/// How long the ring may stand still, with no call in flight, before the calls that never started are named.
+const UNMOVED_AFTER: Duration = Duration::from_secs(2);
+const UNMOVED_LOWEST: usize = 6;
+const UNMOVED_AFTER_ENDED: usize = 16;
 const MAX_LINES_PER_SEC: u32 = 40;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -108,7 +117,7 @@ pub(crate) enum InternalSite {
 }
 
 impl InternalSite {
-    fn from_code(code: u32) -> Option<Self> {
+    pub(super) fn from_code(code: u32) -> Option<Self> {
         Some(match code {
             1 => Self::SyncTwin,
             2 => Self::CopyMemory,
@@ -131,7 +140,7 @@ impl InternalSite {
         })
     }
 
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::SyncTwin => "list::sync_twin",
             Self::CopyMemory => "list::copy_memory",
@@ -214,6 +223,10 @@ struct CallSnapshot {
 }
 
 impl CallSnapshot {
+    fn title_programs(&self) -> [u32; 4] {
+        if self.kind == Some(Kind::Internal) { [0; 4] } else { self.programs }
+    }
+
     fn format_text(&self, phase_name: fn(u32) -> Option<&'static str>) -> String {
         let kind = self.kind.map_or("?", Kind::label);
         let [gx, gy, gz] = self.groups;
@@ -278,8 +291,17 @@ impl CallSnapshot {
     }
 }
 
+struct Standing {
+    queue: usize,
+    turn: u64,
+    first: u64,
+    before: Option<u64>,
+    calls: u32,
+}
+
 struct MarkTable {
     calls: Box<[Call]>,
+    lists: Box<[(AtomicU64, AtomicU64)]>,
     write_locks: Box<[Mutex<()>]>,
     slots: usize,
     next: AtomicU64,
@@ -302,6 +324,7 @@ impl MarkTable {
             .into_boxed_slice();
         Self {
             calls,
+            lists: (0..slots).map(|_| (AtomicU64::new(0), AtomicU64::new(0))).collect(),
             write_locks,
             slots,
             next: AtomicU64::new(start_id.max(1)),
@@ -564,6 +587,97 @@ impl MarkTable {
         (next, oldest, wrapped)
     }
 
+    /// The lowest `lowest` ids in the window that never started, and up to `after` that never started right after an
+    /// id that ended.
+    fn unstarted(&self, next: u64, read_marker: &impl Fn(usize) -> u32, lowest: usize, after: usize) -> (Vec<u64>, Vec<u64>) {
+        let state = |id: u64| {
+            let slot = (id as usize) % self.slots;
+            let tag = marker_tag(id);
+            (read_marker(slot) == tag, read_marker(self.slots + slot) == tag)
+        };
+        let range = self.scan_range(next);
+        let (mut low, mut after_ended) = (Vec::new(), Vec::new());
+        let mut ended_before = false;
+        for id in range {
+            let (started, ended) = state(id);
+            if !started {
+                if low.len() < lowest {
+                    low.push(id);
+                }
+                if ended_before && after_ended.len() < after {
+                    after_ended.push(id);
+                }
+            }
+            ended_before = ended;
+        }
+        (low, after_ended)
+    }
+
+    fn drawing(&self, next: u64, read_marker: &impl Fn(usize) -> u32) -> Option<(CallSnapshot, bool)> {
+        let mut last = None;
+        for id in self.scan_range(next).rev() {
+            let (slot, tag) = ((id as usize) % self.slots, marker_tag(id));
+            if read_marker(slot) != tag {
+                continue;
+            }
+            let ended = read_marker(self.slots + slot) == tag;
+            if ended && last.is_some() {
+                continue;
+            }
+            let drawn = |call: &CallSnapshot| matches!(call.kind, Some(Kind::Draw | Kind::Indexed | Kind::Mesh | Kind::IndirectDraw));
+            if let Some(call) = self.snapshot(id).filter(drawn) {
+                last = Some((call, ended));
+            }
+        }
+        last
+    }
+
+    fn recorded_in(&self, id: u64, cmd: VkCommandBuffer, sent_before: u64) {
+        let (list, turn) = &self.lists[(id as usize) % self.slots];
+        list.store(cmd as u64, Ordering::Relaxed);
+        turn.store(sent_before, Ordering::Release);
+    }
+
+    fn list_of(&self, id: u64) -> (VkCommandBuffer, u64) {
+        let (list, turn) = &self.lists[(id as usize) % self.slots];
+        let sent_before = turn.load(Ordering::Acquire);
+        (list.load(Ordering::Relaxed) as VkCommandBuffer, sent_before)
+    }
+
+    fn standing(
+        &self,
+        next: u64,
+        read_marker: &impl Fn(usize) -> u32,
+        sent: impl Fn(VkCommandBuffer) -> Option<Sent>,
+    ) -> Vec<Standing> {
+        let ended = |id: u64| {
+            let (slot, tag) = ((id as usize) % self.slots, marker_tag(id));
+            (read_marker(slot) == tag).then(|| read_marker(self.slots + slot) == tag)
+        };
+        let mut queues: Vec<Standing> = Vec::new();
+        for id in self.scan_range(next).filter(|&id| ended(id) == Some(false)) {
+            let (list, sent_before) = self.list_of(id);
+            let at = sent(list).filter(|at| at.turn > sent_before);
+            let (queue, turn) = at.map_or((0, u64::MAX), |at| (at.queue, at.turn));
+            match queues.iter_mut().find(|of| of.queue == queue) {
+                Some(of) => {
+                    of.calls += 1;
+                    if turn < of.turn {
+                        (of.first, of.turn) = (id, turn);
+                    }
+                }
+                None => queues.push(Standing { queue, turn, first: id, before: None, calls: 1 }),
+            }
+        }
+        for of in &mut queues {
+            let list = self.list_of(of.first);
+            let earlier = self.scan_range(next).start..of.first;
+            of.before = earlier.rev().find(|&id| self.list_of(id) == list && ended(id) == Some(true));
+        }
+        queues.sort_unstable_by_key(|of| of.turn);
+        queues
+    }
+
     fn count_ring(&self, next: u64, read_marker: &impl Fn(usize) -> u32) -> (u32, u32) {
         let range = self.scan_range(next);
         if range.is_empty() {
@@ -612,6 +726,16 @@ enum Report {
         text: String,
         next_recorded: Vec<String>,
     },
+    /// Every call the card started has ended, and nothing started or ended for [`UNMOVED_AFTER`]: the card stands
+    /// in work that is not marked, before the first call of each list that never started.
+    Unmoved {
+        next: u64,
+        started: u32,
+        /// The lowest ids that never started.
+        lowest: Vec<String>,
+        /// Ids that never started right after an id that ended: where a list may have stopped.
+        after_ended: Vec<(String, String)>,
+    },
 }
 
 struct DetectorState {
@@ -626,21 +750,16 @@ struct DetectorState {
     prefix_swept_at: Instant,
     wrap_warned: bool,
     pending_wrap: Option<WrappedSlot>,
-    threshold: Duration,
-    still_interval: Duration,
-    heartbeat_interval: Duration,
-    prefix_sweep_interval: Duration,
+    /// The ring's last (next, started, ended), when it last changed and when it was last counted.
+    moved: (u64, u32, u32),
+    moved_at: Instant,
+    moved_checked_at: Option<Instant>,
+    told_unmoved: bool,
     phase_name: fn(u32) -> Option<&'static str>,
 }
 
 impl DetectorState {
-    fn new(
-        now: Instant,
-        threshold: Duration,
-        still_interval: Duration,
-        heartbeat_interval: Duration,
-        phase_name: fn(u32) -> Option<&'static str>,
-    ) -> Self {
+    fn new(now: Instant, phase_name: fn(u32) -> Option<&'static str>) -> Self {
         Self {
             oldest: 0,
             cursor: 1,
@@ -653,12 +772,43 @@ impl DetectorState {
             prefix_swept_at: now,
             wrap_warned: false,
             pending_wrap: None,
-            threshold,
-            still_interval,
-            heartbeat_interval,
-            prefix_sweep_interval: PREFIX_SWEEP_INTERVAL,
+            moved: (0, 0, 0),
+            moved_at: now,
+            moved_checked_at: None,
+            told_unmoved: false,
             phase_name,
         }
+    }
+
+    fn check_moved(&mut self, table: &MarkTable, next: u64, now: Instant, read_marker: &impl Fn(usize) -> u32, on_report: &mut impl FnMut(Report)) {
+        if self.moved_checked_at.is_some_and(|at| now.saturating_duration_since(at) < MOVED_CHECK) {
+            return;
+        }
+        self.moved_checked_at = Some(now);
+        let (started, ended) = table.count_ring(next, read_marker);
+        if self.moved != (next, started, ended) {
+            self.moved = (next, started, ended);
+            self.moved_at = now;
+            self.told_unmoved = false;
+            return;
+        }
+        if self.told_unmoved || started != ended || now.saturating_duration_since(self.moved_at) < UNMOVED_AFTER {
+            return;
+        }
+        let (lowest, after_ended) = table.unstarted(next, read_marker, UNMOVED_LOWEST, UNMOVED_AFTER_ENDED);
+        if lowest.is_empty() {
+            return;
+        }
+        self.told_unmoved = true;
+        on_report(Report::Unmoved {
+            next,
+            started,
+            lowest: lowest.into_iter().map(|id| table.describe(id, self.phase_name)).collect(),
+            after_ended: after_ended
+                .into_iter()
+                .map(|id| (table.describe(id - 1, self.phase_name), table.describe(id, self.phase_name)))
+                .collect(),
+        });
     }
 
     fn emit_stood(
@@ -697,7 +847,7 @@ impl DetectorState {
         on_report: &mut impl FnMut(Report),
     ) {
         let sweep_prefix =
-            now.saturating_duration_since(self.prefix_swept_at) >= self.prefix_sweep_interval;
+            now.saturating_duration_since(self.prefix_swept_at) >= PREFIX_SWEEP_INTERVAL;
         if sweep_prefix {
             self.prefix_swept_at = now;
         }
@@ -752,7 +902,8 @@ impl DetectorState {
                 });
             }
         }
-        if now.saturating_duration_since(self.counted_at) >= self.heartbeat_interval {
+        self.check_moved(table, next, now, read_marker, on_report);
+        if now.saturating_duration_since(self.counted_at) >= HEARTBEAT_INTERVAL {
             self.counted_at = now;
             let (started, ended) = table.count_ring(next, read_marker);
             on_report(Report::Heartbeat {
@@ -773,7 +924,7 @@ impl DetectorState {
                     read_marker(prev_slot) == prev_tag
                         && read_marker(table.slots + prev_slot) == prev_tag
                 };
-            if prev_completed && stood >= self.threshold {
+            if prev_completed && stood >= REPORT_THRESHOLD {
                 self.emit_stood(table, now, stood, true, on_report);
             }
             self.oldest = found;
@@ -782,8 +933,7 @@ impl DetectorState {
             self.told_secs = 0;
         } else if self.oldest != 0 {
             let stood = now.saturating_duration_since(self.since);
-            let step_ms = self.still_interval.as_millis().max(1);
-            let ticks = (stood.as_millis() / step_ms) as u32;
+            let ticks = (stood.as_millis() / STILL_INTERVAL.as_millis()) as u32;
             if ticks >= 1 && ticks > self.told_secs {
                 self.told_secs = ticks;
                 self.reported_initial = true;
@@ -802,12 +952,105 @@ impl DetectorState {
                     text,
                     next_recorded,
                 });
-            } else if !self.reported_initial && stood >= self.threshold {
+            } else if !self.reported_initial && stood >= REPORT_THRESHOLD {
                 self.reported_initial = true;
                 self.emit_stood(table, now, stood, false, on_report);
             }
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stuck {
+    pub seconds: u32,
+    pub kind: &'static str,
+    pub site: Option<&'static str>,
+    pub programs: [u32; 4],
+    pub groups: [u32; 3],
+    pub args_at: Option<u64>,
+    pub phase: Option<&'static str>,
+    pub phase_id: Option<u32>,
+    pub started: u32,
+    pub ended: u32,
+    pub standing: u32,
+    pub before: [u32; 4],
+    pub draw: Option<Drawn>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drawn {
+    pub kind: &'static str,
+    pub programs: [u32; 4],
+    pub groups: [u32; 3],
+    pub phase: Option<&'static str>,
+    pub phase_id: Option<u32>,
+    pub ended: bool,
+}
+
+static ON_STUCK: OnceLock<fn(&Stuck)> = OnceLock::new();
+
+pub fn on_stuck(tell: fn(&Stuck)) {
+    let _ = ON_STUCK.set(tell);
+}
+
+fn tell_stuck(seconds: u32, oldest: Option<&CallSnapshot>, table: &MarkTable, read_marker: &impl Fn(usize) -> u32) {
+    let next = table.next_id();
+    let standing = table.standing(next, read_marker, sent::last);
+    if matches!(seconds, 0 | 1 | 3 | 10 | 30) {
+        sent::report(if seconds == 0 { "device loss" } else { "stalled calls" });
+        for of in &standing {
+            let first = table.describe(of.first, crate::frame::phase_name);
+            let before = of.before.map_or_else(
+                || "no marked call".to_owned(),
+                |id| table.describe(id, crate::frame::phase_name),
+            );
+            tracing::warn!(
+                "gpu marks: {} calls stand on queue {:#x}, the first it was sent is {first} ; the last that ended before it in the same list: {before}",
+                of.calls,
+                of.queue,
+            );
+        }
+    }
+    let first = standing.first();
+    let snapshot = first.and_then(|of| table.snapshot(of.first));
+    let (Some(call), Some(tell)) = (snapshot.as_ref().or(oldest), ON_STUCK.get()) else { return };
+    let internal = call.kind == Some(Kind::Internal);
+    let (started, ended) = table.count_ring(next, read_marker);
+    let draw = table.drawing(next, read_marker).map(|(draw, ended)| Drawn {
+        kind: draw.kind.map_or("unknown", Kind::label),
+        programs: draw.programs,
+        groups: draw.groups,
+        phase: draw.phase_id.and_then(crate::frame::phase_name),
+        phase_id: draw.phase_id,
+        ended,
+    });
+    tell(&Stuck {
+        seconds,
+        kind: call.kind.map_or("unknown", Kind::label),
+        site: internal.then(|| InternalSite::from_code(call.programs[0]).map(InternalSite::name)).flatten(),
+        programs: call.title_programs(),
+        groups: call.groups,
+        args_at: Some(call.extra).filter(|&at| !internal && at != 0),
+        phase: call.phase_id.and_then(crate::frame::phase_name),
+        phase_id: call.phase_id,
+        started,
+        ended,
+        standing: first.map_or(0, |of| of.calls),
+        before: first
+            .and_then(|of| table.snapshot(of.before?))
+            .map_or([0; 4], |before| before.title_programs()),
+        draw,
+    });
+}
+
+pub(super) fn lost() {
+    if FINISHED.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(Some(live)) = LIVE.get() else { return };
+    let ring = live.buffer.mapped as *mut u32;
+    let read_marker = |slot: usize| unsafe { AtomicU32::from_ptr(ring.add(slot)).load(Ordering::Acquire) };
+    tell_stuck(0, None, &live.table, &read_marker);
 }
 
 fn log_report(report: Report) {
@@ -854,16 +1097,32 @@ fn log_report(report: Report) {
                 tracing::warn!("gpu marks: oldest call in flight standing {stood_ms} ms: {text}");
             }
         }
+        Report::Unmoved { next, started, lowest, after_ended } => {
+            sent::report(&format!("idle marks for {} s, {started} started, next {next}, first unstarted: {}", UNMOVED_AFTER.as_secs(), lowest.join("; ")));
+            tracing::warn!(
+                next,
+                started,
+                "gpu marks: every call the card started has ended and nothing moved for {} s: it stands in unmarked work",
+                UNMOVED_AFTER.as_secs()
+            );
+            for call in lowest {
+                tracing::warn!("gpu marks: never started (lowest): {call}");
+            }
+            for (ended, call) in after_ended {
+                tracing::warn!("gpu marks: never started, right after one that ended: {call} ; ended: {ended}");
+            }
+        }
         Report::StillStuck {
             stood_secs,
+            snapshot,
             text,
             next_recorded,
-            ..
         } => {
             tracing::warn!(
                 "gpu marks: oldest call in flight STILL standing {stood_secs} s: {text} ; next recorded: {}",
                 next_recorded.join(" | ")
             );
+            crate::vk::warps::stands(stood_secs, snapshot.as_ref().map_or([0; 4], CallSnapshot::title_programs));
         }
     }
 }
@@ -962,10 +1221,17 @@ struct Live {
 }
 
 static LIVE: OnceLock<Option<Live>> = OnceLock::new();
+static FINISHED: AtomicBool = AtomicBool::new(false);
+
+pub fn finish_loading() {
+    FINISHED.store(true, Ordering::Release);
+    sent::stop_watching();
+    shutdown();
+}
 
 #[inline]
 pub(crate) fn enabled() -> bool {
-    crate::settings::settings().marks
+    crate::settings::settings().marks && !FINISHED.load(Ordering::Acquire)
 }
 
 /// Initializes and returns the live shared host-coherent marker ring and sampler thread.
@@ -978,7 +1244,7 @@ fn live() -> Option<&'static Live> {
     if !enabled() {
         return None;
     }
-    LIVE.get_or_init(|| {
+    let live = LIVE.get_or_init(|| {
         let vk = backend::get()?;
         let visible = crate::vk::ffi::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
             | crate::vk::ffi::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
@@ -1017,21 +1283,15 @@ fn live() -> Option<&'static Live> {
             tracing::error!(
                 "gpu marks: host buffer has no aligned mapped address or device address, off"
             );
-            vk.ctx.destroy_buffer_alloc(alloc);
             return None;
         }
         // SAFETY: `alloc.mapped` points to `bytes` of freshly allocated host-visible memory.
         unsafe { std::ptr::write_bytes(alloc.mapped, 0, bytes as usize) };
+        sent::watch();
         let table = Arc::new(MarkTable::new(SLOTS));
         let ring_addr = alloc.mapped as usize;
         let sampler_table = Arc::clone(&table);
-        let mut detector = DetectorState::new(
-            Instant::now(),
-            REPORT_THRESHOLD,
-            STILL_INTERVAL,
-            HEARTBEAT_INTERVAL,
-            pengvin_loader::render_phases::name,
-        );
+        let mut detector = DetectorState::new(Instant::now(), crate::frame::phase_name);
         let sampler = match Sampler::start(POLL_INTERVAL, move || {
             let ring = ring_addr as *mut u32;
             let read_marker = |slot: usize| -> u32 {
@@ -1039,12 +1299,17 @@ fn live() -> Option<&'static Live> {
                 // process, and `slot < 2 * SLOTS`.
                 unsafe { AtomicU32::from_ptr(ring.add(slot)).load(Ordering::Acquire) }
             };
-            detector.poll(&sampler_table, Instant::now(), &read_marker, &mut log_report);
+            super::loop_cap::report();
+            detector.poll(&sampler_table, Instant::now(), &read_marker, &mut |report| {
+                if let Report::StillStuck { stood_secs, snapshot, .. } = &report {
+                    tell_stuck(*stood_secs, snapshot.as_ref(), &sampler_table, &read_marker);
+                }
+                log_report(report);
+            });
         }) {
             Ok(sampler) => sampler,
             Err(why) => {
                 tracing::error!(%why, "gpu marks: could not start sampler thread, off");
-                vk.ctx.destroy_buffer_alloc(alloc);
                 return None;
             }
         };
@@ -1058,8 +1323,23 @@ fn live() -> Option<&'static Live> {
             buffer: alloc,
             sampler: pengvin_probe::Mutex::new(Some(sampler)),
         })
-    })
-    .as_ref()
+    });
+    if FINISHED.load(Ordering::Acquire) {
+        shutdown();
+        return None;
+    }
+    live.as_ref()
+}
+
+pub(super) fn oldest_programs() -> [u32; 4] {
+    if FINISHED.load(Ordering::Acquire) {
+        return [0; 4];
+    }
+    let Some(Some(live)) = LIVE.get() else { return [0; 4] };
+    let ring = live.buffer.mapped as *mut u32;
+    let read_marker = |slot: usize| unsafe { AtomicU32::from_ptr(ring.add(slot)).load(Ordering::Acquire) };
+    let (_, oldest, _) = live.table.find_oldest_in_flight(&mut 1, false, false, &read_marker);
+    live.table.snapshot(oldest).map_or([0; 4], |call| call.title_programs())
 }
 
 pub(crate) struct Guard;
@@ -1108,10 +1388,11 @@ pub(crate) fn begin(
     let Some(live) = live() else {
         return 0;
     };
-    let phase_id = pengvin_loader::render_phases::current();
+    let phase_id = pengvin_core::gpu::phase::current();
     let id = live
         .table
         .record(programs, kind, groups, extra, phase_id, root_args);
+    live.table.recorded_in(id, cmd, sent::last(cmd).map_or(0, |at| at.turn));
     // publish `begin = tag` and clear stale `end == tag` from an earlier execution of a replayed
     // command list. both overlapping concurrent executions and back-to-back single-queue replays
     // of a reusable command list can still race the `TOP_OF_PIPE` clear against the prior
@@ -1131,6 +1412,7 @@ pub(crate) fn begin(
 
 #[inline]
 pub(crate) fn begin_internal(cmd: VkCommandBuffer, site: InternalSite) -> u64 {
+    super::pass_time::ours(cmd, site);
     begin(
         cmd,
         [site as u32, 0, 0, 0],
@@ -1146,7 +1428,7 @@ pub(crate) fn end(cmd: VkCommandBuffer, id: u64) {
     if id == 0 {
         return;
     }
-    if let Some(live) = live() {
+    if let Some(Some(live)) = LIVE.get() {
         let (slot, marker) = end_marker_write(live.table.slots, id);
         write_raw(
             live.vk,
@@ -1168,8 +1450,8 @@ fn write_raw(
     marker: u32,
 ) {
     let info = VkMemoryMarkerInfo {
-        s_type: VK_STRUCTURE_TYPE_MEMORY_MARKER_INFO_AMD,
-        p_next: std::ptr::null(),
+        sType: VK_STRUCTURE_TYPE_MEMORY_MARKER_INFO_AMD,
+        pNext: std::ptr::null(),
         stage,
         dst: VkDeviceAddressRange {
             address: ring.device_address + 4 * slot as u64,
@@ -1180,1387 +1462,4 @@ fn write_raw(
     };
     // SAFETY: `cmd` is an open Vulkan command buffer and `ring.device_address` covers `2 * slots` dwords.
     unsafe { (vk.fns.cmd_write_marker)(cmd, &info) };
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Barrier;
-
-    use super::*;
-
-    fn test_phase_name(id: u32) -> Option<&'static str> {
-        const TABLE: &[(u32, &str)] = &[(35, "g-buffer"), (67, "g-buffer, opaque")];
-        pengvin_loader::render_phases::lookup(TABLE, id)
-    }
-
-    #[test]
-    fn stuck_dispatch_reports_program_phase_and_exact_root_words() {
-        const TEST_SLOTS: usize = 64;
-        let table = MarkTable::new(TEST_SLOTS);
-        let markers: Vec<AtomicU32> = (0..2 * TEST_SLOTS).map(|_| AtomicU32::new(0)).collect();
-        let read_marker = |slot: usize| markers[slot].load(Ordering::Acquire);
-
-        let mut root_words = [0u32; COMPUTE_ROOT_WORDS];
-        root_words[0] = 0x1234_5600;
-        root_words[1] = 0x0000_0007;
-        root_words[10] = 0xCAFE_BABE;
-        root_words[31] = 0xDEAD_BEEF;
-        root_words[32] = 1024;
-        root_words[33] = 1;
-        root_words[34] = 0x89AB_CDEF;
-
-        let id = {
-            let _phase = pengvin_loader::render_phases::Scope::enter(67);
-            table.record(
-                [0x97EB_2CBB, 0, 0, 0],
-                Kind::Dispatch,
-                [16, 4, 1],
-                0,
-                pengvin_loader::render_phases::current(),
-                Some(&root_words),
-            )
-        };
-        for (slot, val) in begin_marker_writes(TEST_SLOTS, id) {
-            markers[slot].store(val, Ordering::Release);
-        }
-
-        let t0 = Instant::now();
-        let mut detector = DetectorState::new(
-            t0,
-            Duration::from_millis(20),
-            Duration::from_secs(1),
-            Duration::from_secs(60),
-            test_phase_name,
-        );
-        let mut reports = Vec::new();
-        detector.poll(&table, t0, &read_marker, &mut |r| reports.push(r));
-        assert!(
-            reports.is_empty(),
-            "first sample only observes start of call"
-        );
-
-        detector.poll(
-            &table,
-            t0 + Duration::from_secs(1),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        assert_eq!(reports.len(), 1);
-        let Report::StillStuck {
-            stood_secs,
-            snapshot,
-            text,
-            ..
-        } = &reports[0]
-        else {
-            panic!("expected StillStuck report, got {:?}", reports[0]);
-        };
-        assert_eq!(*stood_secs, 1);
-        let snap = snapshot.as_ref().expect("call snapshot present");
-        assert_eq!(snap.id, id);
-        assert_eq!(snap.kind, Some(Kind::Dispatch));
-        assert_eq!(snap.programs, [0x97EB_2CBB, 0, 0, 0]);
-        assert_eq!(snap.groups, [16, 4, 1]);
-        assert_eq!(snap.phase_id, Some(67));
-        assert_eq!(snap.root_args, Some(root_words));
-
-        assert!(text.contains("programs=97eb2cbb"), "{text}");
-        assert!(
-            text.contains("phase=\"phase 67: g-buffer, opaque\""),
-            "{text}"
-        );
-        assert!(text.contains("w0..1=0x712345600"), "{text}");
-        assert!(!text.contains("w32..33"), "{text}");
-        assert!(text.contains("cafebabe"), "{text}");
-        assert!(text.contains("89abcdef"), "{text}");
-
-        let (end_slot, end_val) = end_marker_write(TEST_SLOTS, id);
-        markers[end_slot].store(end_val, Ordering::Release);
-        detector.poll(
-            &table,
-            t0 + Duration::from_millis(1050),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        assert_eq!(reports.len(), 2);
-        let Report::Stood {
-            stood_ms,
-            snapshot: stood_snap,
-            ..
-        } = &reports[1]
-        else {
-            panic!(
-                "expected Stood report when slow call completes, got {:?}",
-                reports[1]
-            );
-        };
-        assert_eq!(*stood_ms, 1050);
-        assert_eq!(
-            stood_snap.as_ref().and_then(|s| s.root_args),
-            Some(root_words)
-        );
-    }
-
-    #[test]
-    fn ongoing_stall_reports_at_threshold_then_repeats_on_still_interval() {
-        const TEST_SLOTS: usize = 64;
-        let table = MarkTable::new(TEST_SLOTS);
-        let markers: Vec<AtomicU32> = (0..2 * TEST_SLOTS).map(|_| AtomicU32::new(0)).collect();
-        let read_marker = |slot: usize| markers[slot].load(Ordering::Acquire);
-
-        let id = table.record(
-            [0x1234_5678, 0, 0, 0],
-            Kind::Dispatch,
-            [4, 4, 1],
-            0,
-            Some(35),
-            None,
-        );
-        for (slot, val) in begin_marker_writes(TEST_SLOTS, id) {
-            markers[slot].store(val, Ordering::Release);
-        }
-
-        let t0 = Instant::now();
-        let mut detector = DetectorState::new(
-            t0,
-            Duration::from_millis(20),
-            Duration::from_secs(1),
-            Duration::from_secs(60),
-            test_phase_name,
-        );
-        let mut reports = Vec::new();
-        detector.poll(&table, t0, &read_marker, &mut |r| reports.push(r));
-        detector.poll(
-            &table,
-            t0 + Duration::from_millis(19),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        assert!(
-            reports.is_empty(),
-            "must not report below 20 ms: {reports:?}"
-        );
-
-        detector.poll(
-            &table,
-            t0 + Duration::from_millis(20),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        assert_eq!(reports.len(), 1);
-        assert!(
-            matches!(
-                &reports[0],
-                Report::Stood {
-                    stood_ms: 20,
-                    completed: false,
-                    snapshot: Some(snap),
-                    text,
-                } if snap.id == id && text.contains("phase=\"phase 35: g-buffer\"")
-            ),
-            "expected initial 20 ms standing report while still stuck, got {:?}",
-            reports[0]
-        );
-
-        detector.poll(
-            &table,
-            t0 + Duration::from_millis(500),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        assert_eq!(reports.len(), 1, "must not repeat before still_interval");
-
-        detector.poll(
-            &table,
-            t0 + Duration::from_secs(1),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        assert_eq!(reports.len(), 2);
-        assert!(matches!(
-            &reports[1],
-            Report::StillStuck { stood_secs: 1, .. }
-        ));
-
-        detector.poll(
-            &table,
-            t0 + Duration::from_secs(2),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        assert_eq!(reports.len(), 3);
-        assert!(matches!(
-            &reports[2],
-            Report::StillStuck { stood_secs: 2, .. }
-        ));
-    }
-
-    #[test]
-    fn completed_call_is_not_reported_as_stuck() {
-        const TEST_SLOTS: usize = 64;
-        let table = MarkTable::new(TEST_SLOTS);
-        let markers: Vec<AtomicU32> = (0..2 * TEST_SLOTS).map(|_| AtomicU32::new(0)).collect();
-        let read_marker = |slot: usize| markers[slot].load(Ordering::Acquire);
-
-        let id = table.record(
-            [0x0D9E_B586, 0, 0, 0],
-            Kind::Dispatch,
-            [1, 1, 1],
-            0,
-            None,
-            None,
-        );
-        for (slot, val) in begin_marker_writes(TEST_SLOTS, id) {
-            markers[slot].store(val, Ordering::Release);
-        }
-        let (end_slot, end_val) = end_marker_write(TEST_SLOTS, id);
-        markers[end_slot].store(end_val, Ordering::Release);
-
-        let t0 = Instant::now();
-        let mut detector = DetectorState::new(
-            t0,
-            Duration::from_millis(20),
-            Duration::from_secs(1),
-            Duration::from_secs(60),
-            test_phase_name,
-        );
-        let mut reports = Vec::new();
-        detector.poll(&table, t0, &read_marker, &mut |r| reports.push(r));
-        detector.poll(
-            &table,
-            t0 + Duration::from_secs(5),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        assert!(
-            reports.is_empty(),
-            "completed call must not be reported: {reports:?}"
-        );
-    }
-
-    #[test]
-    fn seqlock_rejects_in_progress_and_concurrent_rewrites_without_mixed_fields() {
-        const TEST_SLOTS: usize = 4;
-        let table = Arc::new(MarkTable::new(TEST_SLOTS));
-
-        let id = table.record(
-            [1, 2, 3, 4],
-            Kind::Dispatch,
-            [10, 20, 30],
-            0x1000,
-            Some(7),
-            None,
-        );
-        assert!(table.snapshot(id).is_some());
-        let call = &table.calls[(id as usize) % TEST_SLOTS];
-        let prev_seq = call.seq.load(Ordering::Acquire);
-        call.seq.store(prev_seq + 1, Ordering::Release);
-        assert!(
-            table.snapshot(id).is_none(),
-            "odd seqlock must reject in-progress rewrite"
-        );
-        call.seq.store(prev_seq + 2, Ordering::Release);
-        assert!(table.snapshot(id).is_some());
-
-        let table = Arc::new(MarkTable::new(TEST_SLOTS));
-        let stop = Arc::new(AtomicBool::new(false));
-        let wrapped = Arc::new(Barrier::new(4));
-        let mut writers = Vec::new();
-        for _ in 0..3 {
-            let t = Arc::clone(&table);
-            let s = Arc::clone(&stop);
-            let ready = Arc::clone(&wrapped);
-            writers.push(std::thread::spawn(move || {
-                let write = || {
-                    let tag = (t.next_id() as u32).wrapping_add(1);
-                    let mut root = [0u32; COMPUTE_ROOT_WORDS];
-                    root[0] = tag;
-                    root[COMPUTE_ROOT_WORDS - 1] = !tag;
-                    let _ = t.record(
-                        [tag, tag.wrapping_mul(3), 0, 0],
-                        Kind::Dispatch,
-                        [tag, 1, 1],
-                        u64::from(tag) << 8,
-                        Some(tag % 100),
-                        Some(&root),
-                    );
-                };
-                for _ in 0..=TEST_SLOTS {
-                    write();
-                }
-                ready.wait();
-                while !s.load(Ordering::Relaxed) {
-                    write();
-                }
-            }));
-        }
-
-        wrapped.wait();
-        let mut verified = 0usize;
-        let mut iters = 0usize;
-        while iters < 20_000 || (verified == 0 && iters < 200_000) {
-            iters += 1;
-            let next = table.next_id();
-            let lo = next.saturating_sub(TEST_SLOTS as u64).max(1);
-            for candidate in lo..next {
-                if let Some(snap) = table.snapshot(candidate) {
-                    let tag = snap.programs[0];
-                    assert_eq!(snap.programs[1], tag.wrapping_mul(3));
-                    assert_eq!(snap.groups[0], tag);
-                    assert_eq!(snap.extra, u64::from(tag) << 8);
-                    assert_eq!(snap.phase_id, Some(tag % 100));
-                    let root = snap.root_args.expect("root args present");
-                    assert_eq!(root[0], tag);
-                    assert_eq!(root[COMPUTE_ROOT_WORDS - 1], !tag);
-                    verified += 1;
-                }
-            }
-        }
-        stop.store(true, Ordering::Relaxed);
-        for w in writers {
-            w.join().expect("writer exits");
-        }
-        assert!(
-            table.next_id() - 1 > TEST_SLOTS as u64,
-            "writers must wrap around the ring"
-        );
-        assert!(
-            verified > 0,
-            "concurrent reader must verify at least one live snapshot"
-        );
-    }
-
-    #[test]
-    fn coverage_wrapped_boundary_warns_only_after_slot_overwrite() {
-        const TEST_SLOTS: usize = 64;
-        let table = MarkTable::new(TEST_SLOTS);
-        let markers: Vec<AtomicU32> = (0..2 * TEST_SLOTS).map(|_| AtomicU32::new(0)).collect();
-        let read_marker = |slot: usize| markers[slot].load(Ordering::Acquire);
-
-        let hung_id = table.record(
-            [0xAAAA_0001, 0, 0, 0],
-            Kind::Dispatch,
-            [1, 1, 1],
-            0,
-            None,
-            None,
-        );
-        assert_eq!(hung_id, 1);
-        for (slot, val) in begin_marker_writes(TEST_SLOTS, hung_id) {
-            markers[slot].store(val, Ordering::Release);
-        }
-
-        let t0 = Instant::now();
-        let mut tracked = DetectorState::new(
-            t0,
-            Duration::from_millis(20),
-            Duration::from_secs(1),
-            Duration::from_secs(60),
-            test_phase_name,
-        );
-        let mut fresh = DetectorState::new(
-            t0,
-            Duration::from_millis(20),
-            Duration::from_secs(1),
-            Duration::from_secs(60),
-            test_phase_name,
-        );
-        let mut reports = Vec::new();
-        tracked.poll(&table, t0, &read_marker, &mut |r| reports.push(r));
-        assert_eq!(tracked.oldest, hung_id);
-
-        for _ in 0..(TEST_SLOTS - 1) {
-            table.record([0xBBBB_0002, 0, 0, 0], Kind::Draw, [3, 1, 0], 0, None, None);
-        }
-        assert_eq!(table.next_id(), (TEST_SLOTS + 1) as u64);
-        assert_eq!(table.snapshot(hung_id).map(|s| s.id), Some(hung_id));
-
-        tracked.poll(
-            &table,
-            t0 + Duration::from_millis(5),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        assert!(
-            !reports
-                .iter()
-                .any(|r| matches!(r, Report::CoverageWrapped { .. })),
-            "must not warn at next == slots + 1 before slot 1 is overwritten: {reports:?}"
-        );
-
-        table.record([0xCCCC_0003, 0, 0, 0], Kind::Draw, [3, 1, 0], 0, None, None);
-        assert_eq!(table.next_id(), (TEST_SLOTS + 2) as u64);
-
-        reports.clear();
-        tracked.poll(
-            &table,
-            t0 + Duration::from_millis(10),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        assert_eq!(
-            reports
-                .iter()
-                .filter(|r| matches!(
-                    r,
-                    Report::CoverageWrapped { oldest, slot, tag, next, slots }
-                        if *oldest == Some(hung_id)
-                            && *slot == (hung_id as usize) % TEST_SLOTS
-                            && *tag == marker_tag(hung_id)
-                            && *next == (TEST_SLOTS + 2) as u64
-                            && *slots == TEST_SLOTS
-                ))
-                .count(),
-            1,
-            "tracked detector must warn at next == slots + 2: {reports:?}"
-        );
-
-        let mut fresh_reports = Vec::new();
-        fresh.poll(
-            &table,
-            t0 + Duration::from_millis(10),
-            &read_marker,
-            &mut |r| fresh_reports.push(r),
-        );
-        assert!(
-            fresh_reports.is_empty(),
-            "per-slot wrap must wait for a confirming second poll: {fresh_reports:?}"
-        );
-        fresh.poll(
-            &table,
-            t0 + Duration::from_millis(20),
-            &read_marker,
-            &mut |r| fresh_reports.push(r),
-        );
-        assert_eq!(
-            fresh_reports
-                .iter()
-                .filter(|r| matches!(
-                    r,
-                    Report::CoverageWrapped { oldest, slot, tag, next, slots }
-                        if *oldest == Some(hung_id)
-                            && *slot == (hung_id as usize) % TEST_SLOTS
-                            && *tag == marker_tag(hung_id)
-                            && *next == (TEST_SLOTS + 2) as u64
-                            && *slots == TEST_SLOTS
-                ))
-                .count(),
-            1,
-            "fresh detector must confirm overwritten in-flight slot on second poll: {fresh_reports:?}"
-        );
-    }
-
-    #[test]
-    fn mid_begin_transient_does_not_latch_false_coverage_wrapped() {
-        const TEST_SLOTS: usize = 64;
-        let table = MarkTable::new(TEST_SLOTS);
-        let markers: Vec<AtomicU32> = (0..2 * TEST_SLOTS).map(|_| AtomicU32::new(0)).collect();
-        let read_marker = |slot: usize| markers[slot].load(Ordering::Acquire);
-
-        let writes = begin_marker_writes(TEST_SLOTS, 1);
-        assert_eq!(writes[0].0, 1, "begin must be written before end clear");
-        assert_eq!(writes[1], (TEST_SLOTS + 1, 0));
-
-        for id in 1..=(TEST_SLOTS as u64) {
-            let recorded = table.record([id as u32, 0, 0, 0], Kind::Draw, [3, 1, 0], 0, None, None);
-            assert_eq!(recorded, id);
-            for (slot, val) in begin_marker_writes(TEST_SLOTS, id) {
-                markers[slot].store(val, Ordering::Release);
-            }
-            let (end_slot, end_val) = end_marker_write(TEST_SLOTS, id);
-            markers[end_slot].store(end_val, Ordering::Release);
-        }
-
-        let reused_id = table.record([0xABCD, 0, 0, 0], Kind::Draw, [3, 1, 0], 0, None, None);
-        assert_eq!(reused_id, (TEST_SLOTS + 1) as u64);
-
-        let t0 = Instant::now();
-        let mut detector = DetectorState::new(
-            t0,
-            Duration::from_millis(20),
-            Duration::from_secs(1),
-            Duration::from_secs(60),
-            test_phase_name,
-        );
-        let mut reports = Vec::new();
-        // simulate a single-poll reordered visibility where end[1] == 0 before begin[1] updates.
-        markers[TEST_SLOTS + 1].store(0, Ordering::Release);
-        detector.poll(&table, t0, &read_marker, &mut |r| reports.push(r));
-        assert!(
-            !reports
-                .iter()
-                .any(|r| matches!(r, Report::CoverageWrapped { .. })),
-            "single-poll transient must not emit CoverageWrapped: {reports:?}"
-        );
-        assert!(!detector.wrap_warned);
-
-        markers[1].store(marker_tag(reused_id), Ordering::Release);
-        detector.poll(
-            &table,
-            t0 + Duration::from_millis(10),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        assert!(
-            !reports
-                .iter()
-                .any(|r| matches!(r, Report::CoverageWrapped { .. })),
-            "resolved transient must not emit CoverageWrapped: {reports:?}"
-        );
-        assert!(!detector.wrap_warned);
-
-        use std::sync::atomic::AtomicUsize;
-        let begin_reads = AtomicUsize::new(0);
-        let racing_read = |slot: usize| -> u32 {
-            if slot == 1 {
-                if begin_reads.fetch_add(1, Ordering::Relaxed) == 0 {
-                    marker_tag(1)
-                } else {
-                    marker_tag(reused_id)
-                }
-            } else {
-                0
-            }
-        };
-        assert_eq!(
-            table.wrapped_in_flight(reused_id, 1, racing_read(1), &racing_read),
-            None,
-            "begin re-read must discard a slot whose begin tag updated mid-sample"
-        );
-    }
-
-    #[test]
-    fn prefix_sweep_confirms_expired_replay_wrap_on_next_tick() {
-        const TEST_SLOTS: usize = 4;
-        let table = MarkTable::new(TEST_SLOTS);
-        let markers: Vec<AtomicU32> = (0..2 * TEST_SLOTS).map(|_| AtomicU32::new(0)).collect();
-        let read_marker = |slot: usize| markers[slot].load(Ordering::Acquire);
-
-        for id in 1..=5u64 {
-            assert_eq!(
-                table.record([id as u32, 0, 0, 0], Kind::Draw, [3, 1, 0], 0, None, None),
-                id
-            );
-            for (slot, val) in begin_marker_writes(TEST_SLOTS, id) {
-                markers[slot].store(val, Ordering::Release);
-            }
-            let (end_slot, end_val) = end_marker_write(TEST_SLOTS, id);
-            markers[end_slot].store(end_val, Ordering::Release);
-        }
-
-        let t0 = Instant::now();
-        let mut detector = DetectorState::new(
-            t0,
-            Duration::from_millis(20),
-            Duration::from_secs(1),
-            Duration::from_secs(60),
-            test_phase_name,
-        );
-        let mut reports = Vec::new();
-        detector.poll(&table, t0, &read_marker, &mut |r| reports.push(r));
-        assert_eq!(detector.cursor, 6);
-
-        for (slot, val) in begin_marker_writes(TEST_SLOTS, 1) {
-            markers[slot].store(val, Ordering::Release);
-        }
-
-        detector.poll(&table, t0 + PREFIX_SWEEP_INTERVAL, &read_marker, &mut |r| {
-            reports.push(r)
-        });
-        assert!(
-            reports.is_empty(),
-            "first sweep should only stage pending_wrap: {reports:?}"
-        );
-
-        detector.poll(
-            &table,
-            t0 + PREFIX_SWEEP_INTERVAL + Duration::from_millis(10),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        assert_eq!(
-            reports
-                .iter()
-                .filter(|r| matches!(
-                    r,
-                    Report::CoverageWrapped {
-                        oldest: Some(1),
-                        slot: 1,
-                        ..
-                    }
-                ))
-                .count(),
-            1,
-            "next non-sweep tick must confirm prefix-staged wrap: {reports:?}"
-        );
-    }
-
-    #[test]
-    fn competing_transient_tail_wrap_does_not_starve_pending_prefix_wrap() {
-        const TEST_SLOTS: usize = 4;
-        let table = MarkTable::new(TEST_SLOTS);
-        let markers: Vec<AtomicU32> = (0..2 * TEST_SLOTS).map(|_| AtomicU32::new(0)).collect();
-        let read_marker = |slot: usize| markers[slot].load(Ordering::Acquire);
-
-        for id in 1..=5u64 {
-            assert_eq!(
-                table.record([id as u32, 0, 0, 0], Kind::Draw, [3, 1, 0], 0, None, None),
-                id
-            );
-            for (slot, val) in begin_marker_writes(TEST_SLOTS, id) {
-                markers[slot].store(val, Ordering::Release);
-            }
-            let (end_slot, end_val) = end_marker_write(TEST_SLOTS, id);
-            markers[end_slot].store(end_val, Ordering::Release);
-        }
-
-        let t0 = Instant::now();
-        let mut detector = DetectorState::new(
-            t0,
-            Duration::from_millis(20),
-            Duration::from_secs(1),
-            Duration::from_secs(60),
-            test_phase_name,
-        );
-        let mut reports = Vec::new();
-        detector.poll(&table, t0, &read_marker, &mut |r| reports.push(r));
-        assert_eq!(detector.cursor, 6);
-
-        // record id 6 so slot 2 sits in the fast tail, while expired id 1 stays active in prefix slot 1.
-        assert_eq!(
-            table.record([6, 0, 0, 0], Kind::Draw, [3, 1, 0], 0, None, None),
-            6
-        );
-        for (slot, val) in begin_marker_writes(TEST_SLOTS, 1) {
-            markers[slot].store(val, Ordering::Release);
-        }
-
-        detector.poll(&table, t0 + PREFIX_SWEEP_INTERVAL, &read_marker, &mut |r| {
-            reports.push(r)
-        });
-        assert!(reports.is_empty());
-
-        // a transient expired replay appears in tail slot 2 on the confirmation tick.
-        for (slot, val) in begin_marker_writes(TEST_SLOTS, 2) {
-            markers[slot].store(val, Ordering::Release);
-        }
-        detector.poll(
-            &table,
-            t0 + PREFIX_SWEEP_INTERVAL + Duration::from_millis(10),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        assert_eq!(
-            reports
-                .iter()
-                .filter(|r| matches!(
-                    r,
-                    Report::CoverageWrapped {
-                        oldest: Some(1),
-                        slot: 1,
-                        ..
-                    }
-                ))
-                .count(),
-            1,
-            "pending prefix wrap must still confirm even when a competing tail candidate appears: {reports:?}"
-        );
-    }
-
-    #[test]
-    fn stall_between_threshold_and_still_interval_reports_final_duration() {
-        const TEST_SLOTS: usize = 64;
-        let table = MarkTable::new(TEST_SLOTS);
-        let markers: Vec<AtomicU32> = (0..2 * TEST_SLOTS).map(|_| AtomicU32::new(0)).collect();
-        let read_marker = |slot: usize| markers[slot].load(Ordering::Acquire);
-
-        let id = table.record(
-            [0x7777, 0, 0, 0],
-            Kind::Dispatch,
-            [2, 2, 1],
-            0,
-            Some(35),
-            None,
-        );
-        for (slot, val) in begin_marker_writes(TEST_SLOTS, id) {
-            markers[slot].store(val, Ordering::Release);
-        }
-
-        let t0 = Instant::now();
-        let mut detector = DetectorState::new(
-            t0,
-            Duration::from_millis(20),
-            Duration::from_secs(1),
-            Duration::from_secs(60),
-            test_phase_name,
-        );
-        let mut reports = Vec::new();
-        detector.poll(&table, t0, &read_marker, &mut |r| reports.push(r));
-        detector.poll(
-            &table,
-            t0 + Duration::from_millis(20),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        assert_eq!(reports.len(), 1);
-        assert!(matches!(
-            reports[0],
-            Report::Stood {
-                stood_ms: 20,
-                completed: false,
-                ..
-            }
-        ));
-
-        let (end_slot, end_val) = end_marker_write(TEST_SLOTS, id);
-        markers[end_slot].store(end_val, Ordering::Release);
-        detector.poll(
-            &table,
-            t0 + Duration::from_millis(250),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        assert_eq!(
-            reports.len(),
-            2,
-            "completion must preserve final duration: {reports:?}"
-        );
-        assert!(matches!(
-            reports[1],
-            Report::Stood {
-                stood_ms: 250,
-                completed: true,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn full_ring_scan_and_one_shot_coverage_wrap_warning() {
-        const TEST_SLOTS: usize = 64;
-        let table = MarkTable::new(TEST_SLOTS);
-        let markers: Vec<AtomicU32> = (0..2 * TEST_SLOTS).map(|_| AtomicU32::new(0)).collect();
-        let read_marker = |slot: usize| markers[slot].load(Ordering::Acquire);
-
-        let hung_id = table.record(
-            [0xAAAA_0001, 0, 0, 0],
-            Kind::Dispatch,
-            [1, 1, 1],
-            0,
-            None,
-            None,
-        );
-        assert_eq!(hung_id, 1);
-        for (slot, val) in begin_marker_writes(TEST_SLOTS, hung_id) {
-            markers[slot].store(val, Ordering::Release);
-        }
-
-        for _ in 0..50 {
-            table.record([0xBBBB_0002, 0, 0, 0], Kind::Draw, [3, 1, 0], 0, None, None);
-        }
-
-        let t0 = Instant::now();
-        let mut detector = DetectorState::new(
-            t0,
-            Duration::from_millis(20),
-            Duration::from_secs(1),
-            Duration::from_secs(60),
-            test_phase_name,
-        );
-        let mut reports = Vec::new();
-        detector.poll(&table, t0, &read_marker, &mut |r| reports.push(r));
-        detector.poll(
-            &table,
-            t0 + Duration::from_secs(1),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        assert!(
-            reports.iter().any(|r| matches!(
-                r,
-                Report::StillStuck {
-                    snapshot: Some(snap),
-                    ..
-                } if snap.id == hung_id
-            )),
-            "full-ring scan must still find hung call at slot 1: {reports:?}"
-        );
-        assert!(
-            !reports
-                .iter()
-                .any(|r| matches!(r, Report::CoverageWrapped { .. })),
-            "must not warn before ring wraps: {reports:?}"
-        );
-
-        for _ in 0..20 {
-            table.record([0xCCCC_0003, 0, 0, 0], Kind::Draw, [3, 1, 0], 0, None, None);
-        }
-        reports.clear();
-        detector.poll(
-            &table,
-            t0 + Duration::from_secs(2),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        let wrap_count = reports
-            .iter()
-            .filter(
-                |r| matches!(r, Report::CoverageWrapped { oldest, .. } if *oldest == Some(hung_id)),
-            )
-            .count();
-        assert_eq!(
-            wrap_count, 1,
-            "expected one-shot CoverageWrapped warning: {reports:?}"
-        );
-
-        reports.clear();
-        detector.poll(
-            &table,
-            t0 + Duration::from_secs(3),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        assert!(
-            !reports
-                .iter()
-                .any(|r| matches!(r, Report::CoverageWrapped { .. })),
-            "CoverageWrapped warning must be one-shot: {reports:?}"
-        );
-    }
-
-    #[test]
-    fn steady_state_cursor_avoids_full_ring_rescan() {
-        use std::sync::atomic::AtomicUsize;
-
-        const TEST_SLOTS: usize = 64;
-        let table = MarkTable::new(TEST_SLOTS);
-        let markers: Vec<AtomicU32> = (0..2 * TEST_SLOTS).map(|_| AtomicU32::new(0)).collect();
-        let reads = AtomicUsize::new(0);
-        let read_marker = |slot: usize| {
-            reads.fetch_add(1, Ordering::Relaxed);
-            markers[slot].load(Ordering::Acquire)
-        };
-
-        for id in 1..=100u64 {
-            let recorded = table.record([id as u32, 0, 0, 0], Kind::Draw, [3, 1, 0], 0, None, None);
-            assert_eq!(recorded, id);
-            if id <= 95 {
-                for (slot, val) in begin_marker_writes(TEST_SLOTS, id) {
-                    markers[slot].store(val, Ordering::Release);
-                }
-                let (end_slot, end_val) = end_marker_write(TEST_SLOTS, id);
-                markers[end_slot].store(end_val, Ordering::Release);
-            } else if id == 96 {
-                for (slot, val) in begin_marker_writes(TEST_SLOTS, id) {
-                    markers[slot].store(val, Ordering::Release);
-                }
-            }
-        }
-
-        let t0 = Instant::now();
-        let mut detector = DetectorState::new(
-            t0,
-            Duration::from_millis(20),
-            Duration::from_secs(1),
-            Duration::from_secs(60),
-            test_phase_name,
-        );
-        let mut reports = Vec::new();
-        detector.poll(&table, t0, &read_marker, &mut |r| reports.push(r));
-        assert_eq!(detector.oldest, 96);
-        assert_eq!(detector.cursor, 96);
-
-        reads.store(0, Ordering::Relaxed);
-        detector.poll(
-            &table,
-            t0 + Duration::from_millis(10),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        let tail_reads = reads.load(Ordering::Relaxed);
-        assert!(
-            tail_reads <= 12,
-            "steady-state poll with cursor at 96 must scan only tail 96..=100, did {tail_reads} reads"
-        );
-
-        detector.wrap_warned = true;
-        reads.store(0, Ordering::Relaxed);
-        detector.poll(
-            &table,
-            t0 + Duration::from_millis(20),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        let post_wrap_reads = reads.load(Ordering::Relaxed);
-        assert_eq!(
-            post_wrap_reads, 2,
-            "when wrap_warned is already set, poll must break immediately on oldest (2 reads), did {post_wrap_reads}"
-        );
-    }
-
-    #[test]
-    fn idle_ring_skips_full_rescan_between_prefix_sweeps() {
-        use std::sync::atomic::AtomicUsize;
-
-        const TEST_SLOTS: usize = 64;
-        let table = MarkTable::new(TEST_SLOTS);
-        let markers: Vec<AtomicU32> = (0..2 * TEST_SLOTS).map(|_| AtomicU32::new(0)).collect();
-        let reads = AtomicUsize::new(0);
-        let read_marker = |slot: usize| {
-            reads.fetch_add(1, Ordering::Relaxed);
-            markers[slot].load(Ordering::Acquire)
-        };
-
-        for id in 1..=100u64 {
-            let recorded = table.record([id as u32, 0, 0, 0], Kind::Draw, [3, 1, 0], 0, None, None);
-            assert_eq!(recorded, id);
-            for (slot, val) in begin_marker_writes(TEST_SLOTS, id) {
-                markers[slot].store(val, Ordering::Release);
-            }
-            let (end_slot, end_val) = end_marker_write(TEST_SLOTS, id);
-            markers[end_slot].store(end_val, Ordering::Release);
-        }
-
-        let t0 = Instant::now();
-        let mut detector = DetectorState::new(
-            t0,
-            Duration::from_millis(20),
-            Duration::from_secs(1),
-            Duration::from_secs(60),
-            test_phase_name,
-        );
-        let mut reports = Vec::new();
-        detector.poll(&table, t0, &read_marker, &mut |r| reports.push(r));
-        assert_eq!(detector.oldest, 0);
-        assert_eq!(detector.cursor, 101);
-
-        reads.store(0, Ordering::Relaxed);
-        detector.poll(
-            &table,
-            t0 + Duration::from_millis(10),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        assert_eq!(
-            reads.load(Ordering::Relaxed),
-            0,
-            "idle poll between prefix sweeps must not rescan the completed ring"
-        );
-
-        reads.store(0, Ordering::Relaxed);
-        detector.poll(&table, t0 + PREFIX_SWEEP_INTERVAL, &read_marker, &mut |r| {
-            reports.push(r)
-        });
-        assert!(
-            reads.load(Ordering::Relaxed) >= TEST_SLOTS,
-            "scheduled prefix sweep must inspect completed prefix"
-        );
-
-        reads.store(0, Ordering::Relaxed);
-        detector.poll(
-            &table,
-            t0 + PREFIX_SWEEP_INTERVAL + Duration::from_millis(10),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        assert_eq!(
-            reads.load(Ordering::Relaxed),
-            0,
-            "idle poll after prefix sweep must return to zero reads"
-        );
-    }
-
-    #[test]
-    fn prefix_sweep_catches_serialized_replay_while_newer_call_is_in_flight() {
-        const TEST_SLOTS: usize = 64;
-        let table = MarkTable::new(TEST_SLOTS);
-        let markers: Vec<AtomicU32> = (0..2 * TEST_SLOTS).map(|_| AtomicU32::new(0)).collect();
-        let read_marker = |slot: usize| markers[slot].load(Ordering::Acquire);
-
-        let replay_id = table.record([0x1001, 0, 0, 0], Kind::Dispatch, [4, 1, 1], 0, None, None);
-        for (slot, val) in begin_marker_writes(TEST_SLOTS, replay_id) {
-            markers[slot].store(val, Ordering::Release);
-        }
-        let (end_slot, end_val) = end_marker_write(TEST_SLOTS, replay_id);
-        markers[end_slot].store(end_val, Ordering::Release);
-
-        let t0 = Instant::now();
-        let mut detector = DetectorState::new(
-            t0,
-            Duration::from_millis(20),
-            Duration::from_secs(1),
-            Duration::from_secs(60),
-            test_phase_name,
-        );
-        let mut reports = Vec::new();
-        detector.poll(&table, t0, &read_marker, &mut |r| reports.push(r));
-        assert_eq!(detector.cursor, 2);
-
-        let newer_id = table.record([0x2002, 0, 0, 0], Kind::Draw, [3, 1, 0], 0, None, None);
-        for (slot, val) in begin_marker_writes(TEST_SLOTS, newer_id) {
-            markers[slot].store(val, Ordering::Release);
-        }
-
-        detector.poll(
-            &table,
-            t0 + Duration::from_millis(10),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        detector.poll(
-            &table,
-            t0 + Duration::from_millis(35),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        assert!(
-            reports.iter().any(|r| matches!(
-                r,
-                Report::Stood {
-                    completed: false,
-                    snapshot: Some(snap),
-                    ..
-                } if snap.id == newer_id
-            )),
-            "newer call must emit standing report before replay preemption: {reports:?}"
-        );
-
-        for (slot, val) in begin_marker_writes(TEST_SLOTS, replay_id) {
-            markers[slot].store(val, Ordering::Release);
-        }
-
-        reports.clear();
-        detector.poll(&table, t0 + PREFIX_SWEEP_INTERVAL, &read_marker, &mut |r| {
-            reports.push(r)
-        });
-        assert_eq!(
-            detector.oldest, replay_id,
-            "prefix sweep must report older stalled replay even while newer call is in flight"
-        );
-        assert_eq!(detector.cursor, replay_id);
-        assert!(
-            !reports.iter().any(|r| matches!(
-                r,
-                Report::Stood {
-                    completed: true,
-                    ..
-                }
-            )),
-            "preempting a still-running call must not emit a completed report: {reports:?}"
-        );
-
-        detector.poll(
-            &table,
-            t0 + PREFIX_SWEEP_INTERVAL + Duration::from_millis(25),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        assert!(
-            reports.iter().any(|r| matches!(
-                r,
-                Report::Stood {
-                    completed: false,
-                    snapshot: Some(snap),
-                    ..
-                } if snap.id == replay_id
-            )),
-            "stalled replay must remain tracked across subsequent ticks: {reports:?}"
-        );
-    }
-
-    #[test]
-    fn u32_id_rollover_tracks_in_flight_calls_and_wrap_across_boundary() {
-        const TEST_SLOTS: usize = 64;
-        let start_id = u64::from(u32::MAX) - 1;
-        let table = MarkTable::with_start_id(TEST_SLOTS, start_id);
-        let markers: Vec<AtomicU32> = (0..2 * TEST_SLOTS).map(|_| AtomicU32::new(0)).collect();
-        let read_marker = |slot: usize| markers[slot].load(Ordering::Acquire);
-
-        let id_before = table.record([1, 0, 0, 0], Kind::Draw, [3, 1, 0], 0, None, None);
-        let id_max = table.record([2, 0, 0, 0], Kind::Draw, [3, 1, 0], 0, None, None);
-        let id_rollover = table.record(
-            [0xFEED_FACE, 0, 0, 0],
-            Kind::Dispatch,
-            [8, 2, 1],
-            0,
-            Some(67),
-            None,
-        );
-        assert_eq!(id_before, u64::from(u32::MAX) - 1);
-        assert_eq!(id_max, u64::from(u32::MAX));
-        assert_eq!(id_rollover, u64::from(u32::MAX) + 1);
-        assert_ne!(marker_tag(id_rollover), 0);
-
-        for completed in [id_before, id_max] {
-            for (slot, val) in begin_marker_writes(TEST_SLOTS, completed) {
-                markers[slot].store(val, Ordering::Release);
-            }
-            let (end_slot, end_val) = end_marker_write(TEST_SLOTS, completed);
-            markers[end_slot].store(end_val, Ordering::Release);
-        }
-        for (slot, val) in begin_marker_writes(TEST_SLOTS, id_rollover) {
-            markers[slot].store(val, Ordering::Release);
-        }
-
-        let t0 = Instant::now();
-        let mut detector = DetectorState::new(
-            t0,
-            Duration::from_millis(20),
-            Duration::from_secs(1),
-            Duration::from_secs(60),
-            test_phase_name,
-        );
-        let mut reports = Vec::new();
-        detector.poll(&table, t0, &read_marker, &mut |r| reports.push(r));
-        detector.poll(
-            &table,
-            t0 + Duration::from_millis(25),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        assert!(
-            reports.iter().any(|r| matches!(
-                r,
-                Report::Stood {
-                    snapshot: Some(snap),
-                    ..
-                } if snap.id == id_rollover && snap.programs[0] == 0xFEED_FACE
-            )),
-            "must track in-flight call across u32 rollover: {reports:?}"
-        );
-
-        for _ in 0..TEST_SLOTS {
-            table.record([3, 0, 0, 0], Kind::Draw, [3, 1, 0], 0, None, None);
-        }
-        let mut fresh = DetectorState::new(
-            t0,
-            Duration::from_millis(20),
-            Duration::from_secs(1),
-            Duration::from_secs(60),
-            test_phase_name,
-        );
-        let mut wrap_reports = Vec::new();
-        fresh.poll(
-            &table,
-            t0 + Duration::from_millis(35),
-            &read_marker,
-            &mut |r| wrap_reports.push(r),
-        );
-        fresh.poll(
-            &table,
-            t0 + Duration::from_millis(45),
-            &read_marker,
-            &mut |r| wrap_reports.push(r),
-        );
-        assert!(
-            wrap_reports.iter().any(|r| matches!(
-                r,
-                Report::CoverageWrapped { oldest, .. } if *oldest == Some(id_rollover)
-            )),
-            "must detect coverage wrap across u32 rollover: {wrap_reports:?}"
-        );
-
-        for _ in 0..TEST_SLOTS {
-            table.record([4, 0, 0, 0], Kind::Draw, [3, 1, 0], 0, None, None);
-        }
-        let mut two_lap = DetectorState::new(
-            t0,
-            Duration::from_millis(20),
-            Duration::from_secs(1),
-            Duration::from_secs(60),
-            test_phase_name,
-        );
-        let mut two_lap_reports = Vec::new();
-        two_lap.poll(
-            &table,
-            t0 + Duration::from_millis(55),
-            &read_marker,
-            &mut |r| two_lap_reports.push(r),
-        );
-        two_lap.poll(
-            &table,
-            t0 + Duration::from_millis(65),
-            &read_marker,
-            &mut |r| two_lap_reports.push(r),
-        );
-        assert!(
-            two_lap_reports.iter().any(|r| matches!(
-                r,
-                Report::CoverageWrapped { oldest: None, slot, tag, .. }
-                    if *slot == (id_rollover as usize) % TEST_SLOTS
-                        && *tag == marker_tag(id_rollover)
-            )),
-            "multi-lap expired tag must report oldest=None with raw slot/tag rather than a fabricated host id: {two_lap_reports:?}"
-        );
-    }
-
-    #[test]
-    fn replay_clears_stale_end_marker_to_catch_stalled_second_run() {
-        const TEST_SLOTS: usize = 64;
-        let table = MarkTable::new(TEST_SLOTS);
-        let markers: Vec<AtomicU32> = (0..2 * TEST_SLOTS).map(|_| AtomicU32::new(0)).collect();
-        let read_marker = |slot: usize| markers[slot].load(Ordering::Acquire);
-
-        let id = table.record(
-            [0x1122_3344, 0, 0, 0],
-            Kind::Dispatch,
-            [8, 1, 1],
-            0,
-            None,
-            None,
-        );
-
-        for (slot, val) in begin_marker_writes(TEST_SLOTS, id) {
-            markers[slot].store(val, Ordering::Release);
-        }
-        let (end_slot, end_val) = end_marker_write(TEST_SLOTS, id);
-        markers[end_slot].store(end_val, Ordering::Release);
-
-        let t0 = Instant::now();
-        let mut detector = DetectorState::new(
-            t0,
-            Duration::from_millis(20),
-            Duration::from_secs(1),
-            Duration::from_secs(60),
-            test_phase_name,
-        );
-        let mut reports = Vec::new();
-        detector.poll(&table, t0, &read_marker, &mut |r| reports.push(r));
-        assert!(reports.is_empty());
-
-        for (slot, val) in begin_marker_writes(TEST_SLOTS, id) {
-            markers[slot].store(val, Ordering::Release);
-        }
-        assert_eq!(
-            markers[end_slot].load(Ordering::Acquire),
-            0,
-            "begin must clear stale end marker to 0"
-        );
-
-        detector.poll(&table, t0 + PREFIX_SWEEP_INTERVAL, &read_marker, &mut |r| {
-            reports.push(r)
-        });
-        detector.poll(
-            &table,
-            t0 + PREFIX_SWEEP_INTERVAL + Duration::from_secs(1),
-            &read_marker,
-            &mut |r| reports.push(r),
-        );
-        assert!(
-            reports.iter().any(|r| matches!(
-                r,
-                Report::StillStuck {
-                    snapshot: Some(snap),
-                    ..
-                } if snap.id == id
-            )),
-            "stalled replay must be reported as StillStuck: {reports:?}"
-        );
-    }
-
-    #[test]
-    fn sampler_drop_stops_and_exits_promptly_without_hanging() {
-        let (ticked_tx, ticked_rx) = mpsc::sync_channel(1);
-        let exited = Arc::new(AtomicBool::new(false));
-        struct MarkExit(Arc<AtomicBool>);
-        impl Drop for MarkExit {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-        let marker = MarkExit(Arc::clone(&exited));
-        let sampler = Sampler::start(Duration::from_millis(1), move || {
-            let _keep = &marker;
-            let _ = ticked_tx.try_send(());
-        })
-        .expect("sampler starts");
-
-        ticked_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("sampler ran at least one tick");
-        let before_drop = Instant::now();
-        drop(sampler);
-        assert!(
-            exited.load(Ordering::Acquire),
-            "sampler loop must observe stop and exit before Drop returns"
-        );
-        assert!(
-            before_drop.elapsed() < Duration::from_secs(2),
-            "Drop must not hang"
-        );
-    }
-
-    #[test]
-    fn sampler_drop_returns_promptly_when_tick_blocks_past_join_timeout() {
-        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
-        let (release_tx, release_rx) = mpsc::sync_channel(1);
-        let (exited_tx, exited_rx) = mpsc::sync_channel(1);
-        let timeout = Duration::from_millis(50);
-
-        let sampler =
-            Sampler::start_with_join_timeout(Duration::from_millis(1), timeout, move || {
-                let _ = entered_tx.try_send(());
-                let _ = release_rx.recv();
-                let _ = exited_tx.try_send(());
-            })
-            .expect("sampler starts");
-
-        entered_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("blocked tick entered");
-        let (dropped_tx, dropped_rx) = mpsc::sync_channel(1);
-        let dropper = std::thread::spawn(move || {
-            let before_drop = Instant::now();
-            drop(sampler);
-            let _ = dropped_tx.send(before_drop.elapsed());
-        });
-
-        let drop_result = dropped_rx.recv_timeout(Duration::from_millis(500));
-        release_tx.send(()).expect("release blocked tick");
-        let _ = dropper.join();
-        exited_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("blocked worker cleaned up after release");
-
-        let elapsed = drop_result.expect("Drop must return promptly after bounded join timeout");
-        assert!(
-            elapsed >= Duration::from_millis(35) && elapsed < Duration::from_millis(500),
-            "Drop must return promptly after bounded join timeout, took {elapsed:?}"
-        );
-    }
-
-    #[test]
-    fn sampler_catches_panic_once_and_stops_cleanly() {
-        let calls = Arc::new(AtomicU32::new(0));
-        let calls_in = Arc::clone(&calls);
-        let sampler = Sampler::start(Duration::from_millis(1), move || {
-            calls_in.fetch_add(1, Ordering::Relaxed);
-            panic!("simulated sampler panic");
-        })
-        .expect("sampler starts");
-
-        let clean = sampler
-            .done
-            .recv_timeout(Duration::from_secs(2))
-            .expect("sampler must exit after first caught panic");
-        assert!(
-            clean,
-            "sampler must catch the panic and exit cleanly rather than unwinding the worker"
-        );
-        drop(sampler);
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn marks_disabled_by_default_and_noops_without_vulkan() {
-        assert!(!crate::settings::Settings::for_tools().marks);
-        assert!(!enabled());
-        assert_eq!(begin(0, [1, 0, 0, 0], Kind::Draw, [3, 1, 0], 0, None), 0);
-        assert_eq!(begin_internal(0, InternalSite::CopyMemory), 0);
-        end(0, 0);
-        assert!(
-            LIVE.get().is_none(),
-            "disabled marks must not initialize LIVE"
-        );
-    }
 }

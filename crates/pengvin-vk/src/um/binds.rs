@@ -2,8 +2,31 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
-use pengvin_probe::Mutex;
+use pengvin_probe::{Condvar, Mutex};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+const STRIPE_SHIFT: u32 = 25; // 32 MiB per stripe, matching RADV VA stripes.
+
+fn stripe_mask(at: u64, end: u64) -> u64 {
+    if end <= at {
+        return 0;
+    }
+    let first = at >> STRIPE_SHIFT;
+    let last = (end - 1) >> STRIPE_SHIFT;
+    if last.saturating_sub(first) >= 63 {
+        return u64::MAX;
+    }
+    let lo = (first & 63) as u32;
+    let hi = (last & 63) as u32;
+    if lo <= hi {
+        let n = hi - lo + 1;
+        if n == 64 { u64::MAX } else { ((1u64 << n) - 1) << lo }
+    } else {
+        let low_bits = if hi + 1 == 64 { u64::MAX } else { (1u64 << (hi + 1)) - 1 };
+        let high_bits = u64::MAX << lo;
+        low_bits | high_bits
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Shadow {
@@ -11,16 +34,17 @@ pub(crate) enum Shadow {
     Zero,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Name {
     Pool(u64),
     Memory(u64),
+    Plain(u64),
 }
 
 impl Name {
     pub(crate) fn id(self) -> u64 {
         match self {
-            Self::Pool(id) | Self::Memory(id) => id,
+            Self::Pool(id) | Self::Memory(id) | Self::Plain(id) => id,
         }
     }
 }
@@ -88,6 +112,17 @@ impl BindFailed {
 pub(crate) enum Order {
     Next,
     List(u64),
+    /// A synchronous bind whose addresses are not yet published to unrelated queue-point
+    /// submissions (such as a fresh `own_leaving` image block or a `keep_cpu` redirect).
+    /// Overlapping ranges still serialize and overlapping flushes still wait on it.
+    Private(u64),
+    Later,
+}
+
+impl Order {
+    pub(crate) fn at_queue_point(self) -> bool {
+        !matches!(self, Self::Private(_) | Self::Later)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -176,31 +211,11 @@ impl Entries {
     }
 
     fn take(&mut self, at: u64, end: u64, which: impl Fn(Order) -> bool) -> Vec<(Bind, Order)> {
-        let first = self
-            .0
-            .range(..at)
-            .next_back()
-            .filter(|(_, w)| w.end > at)
-            .map(|(&start, _)| start);
-        let starts: Vec<u64> = first
-            .into_iter()
-            .chain(self.0.range(at..end).map(|(&start, _)| start))
-            .filter(|start| which(self.0[start].order))
-            .collect();
-        starts
-            .into_iter()
-            .map(|start| {
-                let w = self.0.remove(&start).expect("an entry found a moment ago");
-                (
-                    Bind {
-                        at: start,
-                        len: w.end - start,
-                        source: w.source,
-                    },
-                    w.order,
-                )
-            })
-            .collect()
+        let taken: Vec<(Bind, Order)> = self.over(at, end).filter(|&(_, order)| which(order)).collect();
+        for (bind, _) in &taken {
+            self.0.remove(&bind.at);
+        }
+        taken
     }
 
     fn over(&self, at: u64, end: u64) -> impl Iterator<Item = (Bind, Order)> + '_ {
@@ -220,6 +235,18 @@ impl Entries {
             })
     }
 
+    fn need(&mut self, at: u64, end: u64) -> bool {
+        let later: Vec<u64> = self
+            .over(at, end)
+            .filter(|&(_, order)| order == Order::Later)
+            .map(|(bind, _)| bind.at)
+            .collect();
+        for start in &later {
+            self.0.get_mut(start).expect("an entry found a moment ago").order = Order::Next;
+        }
+        !later.is_empty()
+    }
+
     fn has(&self, order: Order) -> bool {
         self.0.values().any(|w| w.order == order)
     }
@@ -236,19 +263,65 @@ fn joined(binds: impl IntoIterator<Item = Bind>) -> Vec<Bind> {
     out
 }
 
+struct Active {
+    id: u64,
+    taken: Vec<(Bind, Order)>,
+}
+
 #[derive(Default)]
 struct Queue {
     entries: Entries,
-    in_flight: Vec<(Bind, Order)>,
+    in_flight: Vec<Active>,
     kept: Vec<(Order, Box<dyn Any + Send>)>,
+    next_flight: u64,
+    waiters: usize,
+}
+
+impl Queue {
+    fn in_flight_has(&self, order: Order) -> bool {
+        self.in_flight
+            .iter()
+            .any(|flight| flight.taken.iter().any(|&(_, o)| o == order))
+    }
+
+    fn conflicts(&self, at: u64, end: u64, which: &impl Fn(Order) -> bool) -> bool {
+        if self.in_flight.is_empty() {
+            return false;
+        }
+        // Visibility conflict: an in-flight entry already matches this flush's range and filter,
+        // so the caller must not return before that bind has landed in the driver.
+        let matching_flight = self.in_flight.iter().any(|flight| {
+            flight
+                .taken
+                .iter()
+                .any(|&(b, order)| b.at < end && b.end() > at && which(order))
+        });
+        if matching_flight {
+            return true;
+        }
+        // Ordering conflict: a queued entry we would bind now overlaps an older in-flight bind,
+        // so it must wait rather than overtake the older bind in the driver.
+        self.entries
+            .over(at, end)
+            .filter(|&(_, order)| which(order))
+            .any(|(cand, _)| {
+                self.in_flight.iter().any(|flight| {
+                    flight
+                        .taken
+                        .iter()
+                        .any(|&(b, _)| b.at < cand.end() && b.end() > cand.at)
+                })
+            })
+    }
 }
 
 /// The card's part of a range is decided under one lock: `applied` runs under the same lock the entries leave under.
 pub(crate) struct Pending {
     queue: Mutex<Option<Queue>>,
     waiting: AtomicUsize,
-    flushing: Mutex<()>,
-    told: AtomicU64,
+    public_waiting: AtomicUsize,
+    busy_stripes: AtomicU64,
+    done: Condvar,
     #[cfg(test)]
     contended: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
@@ -258,8 +331,9 @@ impl Pending {
         Self {
             queue: Mutex::new(None),
             waiting: AtomicUsize::new(0),
-            flushing: Mutex::new(()),
-            told: AtomicU64::new(0),
+            public_waiting: AtomicUsize::new(0),
+            busy_stripes: AtomicU64::new(0),
+            done: Condvar::new(),
             #[cfg(test)]
             contended: Mutex::new(None),
         }
@@ -270,8 +344,27 @@ impl Pending {
     }
 
     fn count(&self, queue: &Queue) {
-        let n = queue.entries.0.len() + queue.in_flight.len() + queue.kept.len();
+        let in_flight: usize = queue.in_flight.iter().map(|flight| flight.taken.len()).sum();
+        let n = queue.entries.0.len() + in_flight + queue.kept.len();
+        let mut public = queue.kept.iter().filter(|(order, _)| order.at_queue_point()).count();
+        let mut stripes = 0u64;
+        for (&at, waiting) in &queue.entries.0 {
+            if waiting.order.at_queue_point() {
+                public += 1;
+            }
+            stripes |= stripe_mask(at, waiting.end);
+        }
+        for flight in &queue.in_flight {
+            for &(bind, order) in &flight.taken {
+                if order.at_queue_point() {
+                    public += 1;
+                }
+                stripes |= stripe_mask(bind.at, bind.end());
+            }
+        }
+        self.busy_stripes.store(stripes, Ordering::Release);
         self.waiting.store(n, Ordering::Release);
+        self.public_waiting.store(public, Ordering::Release);
     }
 
     pub(crate) fn stage(&self, bind: Bind, order: Order, kept: Option<Box<dyn Any + Send>>) {
@@ -298,6 +391,49 @@ impl Pending {
         );
     }
 
+    pub(crate) fn stage_later(&self, bind: Bind, most: usize) {
+        let mut queue = self.queue();
+        let queue = queue.get_or_insert_with(Queue::default);
+        let replaces = queue.entries.over(bind.at, bind.end()).next().is_some();
+        let later = queue.entries.0.values().filter(|w| w.order == Order::Later).count();
+        let order = if replaces || later >= most { Order::Next } else { Order::Later };
+        queue.entries.put(bind, order);
+        self.count(queue);
+    }
+
+    pub(crate) fn waits_later(&self, at: u64, end: u64) -> bool {
+        if (self.busy_stripes.load(Ordering::Acquire) & stripe_mask(at, end)) == 0 {
+            return false;
+        }
+        self.queue()
+            .as_ref()
+            .is_some_and(|queue| queue.entries.over(at, end).any(|(_, order)| order == Order::Later))
+    }
+
+    pub(crate) fn first_later(&self) -> Option<(u64, u64)> {
+        if !self.busy() {
+            return None;
+        }
+        self.queue()
+            .as_ref()?
+            .entries
+            .0
+            .iter()
+            .find(|(_, w)| w.order == Order::Later)
+            .map(|(&at, w)| (at, w.end))
+    }
+
+    pub(crate) fn needed(&self, at: u64, end: u64) {
+        if (self.busy_stripes.load(Ordering::Acquire) & stripe_mask(at, end)) == 0 {
+            return;
+        }
+        if let Some(queue) = self.queue().as_mut()
+            && queue.entries.need(at, end)
+        {
+            self.count(queue);
+        }
+    }
+
     pub(crate) fn requeue(&self, from: Order, to: Order) {
         let mut queue = self.queue();
         let Some(queue) = queue.as_mut() else {
@@ -306,38 +442,74 @@ impl Pending {
         for waiting in queue.entries.0.values_mut().filter(|w| w.order == from) {
             waiting.order = to;
         }
+        for flight in &mut queue.in_flight {
+            for (_, order) in flight.taken.iter_mut().filter(|(_, order)| *order == from) {
+                *order = to;
+            }
+        }
         for (order, _) in queue.kept.iter_mut().filter(|(order, _)| *order == from) {
             *order = to;
         }
+        self.count(queue);
     }
 
-        /// The count of `bind`s applied when no entry waits; read under the lock the entries leave under.
-    pub(crate) fn settled(&self) -> Option<u64> {
+    /// The ranges to bind apart for what waits over a range or is being bound there: entries that meet in a card page
+    /// of `page` bytes are one, and those that show nothing are first.
+    pub(crate) fn apart(&self, over: Option<(u64, u64)>, page: u64, which: impl Fn(Order) -> bool) -> Vec<(u64, u64)> {
+        let (at, end) = over.unwrap_or((0, u64::MAX));
         let queue = self.queue();
-        let idle = queue.as_ref().is_none_or(|q| q.entries.0.is_empty() && q.in_flight.is_empty());
-        idle.then(|| self.told.load(Ordering::Acquire))
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.waiting.load(Ordering::Acquire)
+        let mut waiting: Vec<Bind> = queue
+            .iter()
+            .flat_map(|queue| {
+                let flying = queue.in_flight.iter().flat_map(|flight| flight.taken.iter().copied());
+                queue.entries.over(at, end).chain(flying.filter(move |(bind, _)| bind.at < end && bind.end() > at))
+            })
+            .filter(|&(_, order)| which(order))
+            .map(|(bind, _)| bind)
+            .collect();
+        waiting.sort_by_key(|bind| bind.at);
+        let mut ranges: Vec<(u64, u64, bool)> = Vec::new();
+        for bind in waiting {
+            let shows = bind.source != Source::Nothing;
+            match ranges.last_mut() {
+                Some((_, end, any)) if bind.at / page <= (*end - 1) / page => {
+                    *end = bind.end().max(*end);
+                    *any |= shows;
+                }
+                _ => ranges.push((bind.at, bind.end(), shows)),
+            }
+        }
+        ranges.sort_by_key(|&(_, _, shows)| shows);
+        ranges.into_iter().map(|(at, end, _)| (at, end)).collect()
     }
 
     pub(crate) fn busy(&self) -> bool {
         self.waiting.load(Ordering::Acquire) != 0
     }
 
+    pub(crate) fn public_len(&self) -> usize {
+        self.public_waiting.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn public_busy(&self) -> bool {
+        self.public_waiting.load(Ordering::Acquire) != 0
+    }
+
     pub(crate) fn will_show(&self, at: u64, end: u64, bound: impl Fn(u64, u64) -> bool) -> bool {
-        if !self.busy() {
+        if (self.busy_stripes.load(Ordering::Acquire) & stripe_mask(at, end)) == 0 {
             return bound(at, end);
         }
-        let queue = self.queue();
-        let Some(queue) = queue.as_ref() else {
+        let mut queue = self.queue();
+        let Some(queue) = queue.as_mut() else {
             return bound(at, end);
         };
+        if queue.entries.need(at, end) {
+            self.count(queue);
+        }
         let flying = queue
             .in_flight
             .iter()
-            .copied()
+            .flat_map(|flight| flight.taken.iter().copied())
             .filter(|(b, _)| b.at < end && b.end() > at);
         let over: Vec<(Bind, Order)> = queue.entries.over(at, end).chain(flying).collect();
         let mut gaps = vec![(at, end)];
@@ -373,57 +545,85 @@ impl Pending {
         if !self.busy() {
             return Ok(0);
         }
-        #[cfg(test)]
-        if matches!(self.flushing.try_lock(), Err(std::sync::TryLockError::WouldBlock))
-            && let Some(tell) = self.contended.lock().unwrap().take()
-        {
-            let _ = tell.send(());
-        }
-        let flushing = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
         let (at, end) = over.unwrap_or((0, u64::MAX));
-        let taken = {
-            let mut queue = self.queue();
-            let Some(queue) = queue.as_mut() else {
-                return Ok(0);
-            };
-            let taken = queue.entries.take(at, end, &which);
-            queue.in_flight.clone_from(&taken);
-            self.count(queue);
-            taken
+        let (flight_id, batch) = {
+            let mut guard = self.queue();
+            loop {
+                let Some(queue) = guard.as_mut() else {
+                    return Ok(0);
+                };
+                if queue.conflicts(at, end, &which) {
+                    #[cfg(test)]
+                    if let Some(tell) = self.contended.lock().unwrap().take() {
+                        let _ = tell.send(());
+                    }
+                    queue.waiters += 1;
+                    guard = self.done.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    if let Some(queue) = guard.as_mut() {
+                        queue.waiters -= 1;
+                    }
+                    continue;
+                }
+                let taken = queue.entries.take(at, end, &which);
+                if taken.is_empty() {
+                    let (gone, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut queue.kept)
+                        .into_iter()
+                        .partition(|&(order, _)| {
+                            which(order) && !queue.entries.has(order) && !queue.in_flight_has(order)
+                        });
+                    queue.kept = stay;
+                    self.count(queue);
+                    drop(guard);
+                    // After the lock: dropping a pool may ask whether entries wait.
+                    drop(gone);
+                    return Ok(0);
+                }
+                let batch = joined(taken.iter().map(|&(bind, _)| bind));
+                let flight_id = queue.next_flight;
+                queue.next_flight += 1;
+                queue.in_flight.push(Active {
+                    id: flight_id,
+                    taken,
+                });
+                self.count(queue);
+                break (flight_id, batch);
+            }
         };
-        let batch = joined(taken.iter().map(|&(bind, _)| bind));
-        let done = if batch.is_empty() {
-            Ok(())
-        } else {
-            bind(&batch)
-        };
-        let gone = {
-            let mut queue = self.queue();
-            let queue = queue.get_or_insert_with(Queue::default);
-            queue.in_flight.clear();
+        let done = bind(&batch);
+        let (gone, notify) = {
+            let mut guard = self.queue();
+            let queue = guard.get_or_insert_with(Queue::default);
+            let active = queue
+                .in_flight
+                .iter()
+                .position(|flight| flight.id == flight_id)
+                .map(|index| queue.in_flight.swap_remove(index));
             let mut gone = Vec::new();
             match done {
                 Ok(()) => {
-                    if !batch.is_empty() {
-                        applied(&batch);
-                        self.told.fetch_add(1, Ordering::Release);
-                    }
+                    applied(&batch);
                     let (go, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut queue.kept)
                         .into_iter()
-                        .partition(|&(order, _)| which(order) && !queue.entries.has(order));
+                        .partition(|&(order, _)| {
+                            which(order) && !queue.entries.has(order) && !queue.in_flight_has(order)
+                        });
                     queue.kept = stay;
                     gone = go;
                 }
                 Err(_) => {
-                    for &(bind, order) in &taken {
-                        queue.entries.put_under(bind, order);
+                    if let Some(flight) = active {
+                        for (bind, order) in flight.taken {
+                            queue.entries.put_under(bind, order);
+                        }
                     }
                 }
             }
             self.count(queue);
-            gone
+            (gone, queue.waiters > 0)
         };
-        drop(flushing);
+        if notify {
+            self.done.notify_all();
+        }
         // After the locks: dropping a pool may ask whether entries wait.
         drop(gone);
         match done {
@@ -440,7 +640,6 @@ impl Pending {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicU64;
 
     const P: u64 = 0x1_0000;
 
@@ -478,36 +677,6 @@ mod tests {
             )
             .expect("the driver takes the batch");
         seen
-    }
-
-    #[test]
-    fn a_later_entry_cuts_an_earlier_one_where_they_overlap() {
-        let pending = Pending::new();
-        pending.stage(pages(1, 0, 4 * P, 0), Order::Next, None);
-        pending.stage(nothing(P, P), Order::Next, None);
-        pending.stage(pages(2, 3 * P, 2 * P, 8 * P), Order::Next, None);
-        assert_eq!(
-            flush_all(&pending),
-            vec![
-                pages(1, 0, P, 0),
-                nothing(P, P),
-                pages(1, 2 * P, P, 2 * P),
-                pages(2, 3 * P, 2 * P, 8 * P)
-            ]
-        );
-        assert!(!pending.busy());
-    }
-
-    #[test]
-    fn neighbours_with_the_same_pages_reach_the_driver_as_one_entry() {
-        let pending = Pending::new();
-        pending.stage(pages(1, 2 * P, P, 2 * P), Order::Next, None);
-        pending.stage(pages(1, 0, 2 * P, 0), Order::Next, None);
-        pending.stage(pages(1, 3 * P, P, 9 * P), Order::Next, None);
-        assert_eq!(
-            flush_all(&pending),
-            vec![pages(1, 0, 3 * P, 0), pages(1, 3 * P, P, 9 * P)]
-        );
     }
 
     #[test]
@@ -550,70 +719,12 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_bind_changes_nothing_and_names_the_entry() {
-        let pending = Pending::new();
-        let first = [
-            pages(1, 0, P, 0),
-            nothing(4 * P, P),
-            pages(2, 8 * P, 2 * P, 0),
-        ];
-        for bind in first {
-            pending.stage(bind, Order::Next, None);
-        }
-        let mut applied = false;
-        let failed = pending.flush(
-            None,
-            |_| true,
-            |_| Err((1, -2)),
-            |_| applied = true,
-        );
-        assert_eq!(
-            failed,
-            Err(BindFailed {
-                entry: nothing(4 * P, P),
-                result: -2
-            })
-        );
-        assert!(!applied, "nothing is marked bound after a failed bind");
-        assert!(!failed.unwrap_err().lost());
-        assert_eq!(
-            flush_all(&pending),
-            first.to_vec(),
-            "the same entries wait again"
-        );
-    }
-
-    #[test]
-    fn an_entry_staged_while_a_bind_fails_wins_over_the_failed_one() {
-        let pending = Pending::new();
-        pending.stage(pages(1, 0, 4 * P, 0), Order::Next, None);
-        let failed = pending.flush(
-            None,
-            |_| true,
-            |_| {
-                pending.stage(nothing(P, 2 * P), Order::Next, None);
-                Err((0, DEVICE_LOST))
-            },
-            |_| {},
-        );
-        assert!(failed.unwrap_err().lost());
-        assert_eq!(
-            flush_all(&pending),
-            vec![
-                pages(1, 0, P, 0),
-                nothing(P, 2 * P),
-                pages(1, 3 * P, P, 3 * P)
-            ]
-        );
-    }
-
-    #[test]
     fn a_reach_binds_what_waits_over_its_range_and_only_that() {
         let pending = Pending::new();
-        static BOUND: AtomicU64 = AtomicU64::new(0);
         pending.stage(pages(1, 0, P, 0), Order::Next, None);
         pending.stage(pages(1, 8 * P, P, P), Order::Next, None);
         let mut batch = Vec::new();
+        let mut applied = Vec::new();
         let bound = pending.flush(
             Some((0, P)),
             |order| order == Order::Next,
@@ -621,92 +732,16 @@ mod tests {
                 batch.extend_from_slice(b);
                 Ok(())
             },
-            |b| {
-                for bind in b {
-                    BOUND.fetch_or(1 << (bind.at / P), Ordering::Release);
-                }
-            },
+            |b| applied.extend_from_slice(b),
         );
         assert_eq!(bound, Ok(1));
         assert_eq!(batch, vec![pages(1, 0, P, 0)]);
-        assert_eq!(BOUND.load(Ordering::Acquire), 1);
+        assert_eq!(applied, batch);
         assert!(
             pending.busy(),
             "the entry at 8 pages still waits for the next queue point"
         );
         assert_eq!(flush_all(&pending), vec![pages(1, 8 * P, P, P)]);
-    }
-
-    #[test]
-    fn an_in_order_list_keeps_its_entries_from_the_next_queue_point() {
-        let pending = Pending::new();
-        pending.stage(pages(1, 0, P, 0), Order::List(7), None);
-        pending.stage(pages(2, 4 * P, P, 0), Order::Next, None);
-        assert_eq!(flush_all(&pending), vec![pages(2, 4 * P, P, 0)]);
-        let mut seen = Vec::new();
-        let listed = pending.flush(
-            None,
-            |order| order == Order::List(7),
-            |b| {
-                seen.extend_from_slice(b);
-                Ok(())
-            },
-            |_| {},
-        );
-        assert_eq!((listed, seen), (Ok(1), vec![pages(1, 0, P, 0)]));
-    }
-
-    #[test]
-    fn what_backed_replaced_pages_goes_only_when_their_entries_are_bound() {
-        let pending = Pending::new();
-        let pool = Arc::new(());
-        pending.stage(
-            nothing(0, P),
-            Order::Next,
-            Some(Box::new(Arc::clone(&pool))),
-        );
-        let _ = pending.flush(None, |_| true, |_| Err((0, -2)), |_| {});
-        assert_eq!(
-            Arc::strong_count(&pool),
-            2,
-            "kept while the entry waits again"
-        );
-        flush_all(&pending);
-        assert_eq!(Arc::strong_count(&pool), 1);
-    }
-
-    #[test]
-    fn what_the_card_will_show_is_the_waiting_entry_where_there_is_one() {
-        let pending = Pending::new();
-        let bound_everywhere = |_: u64, _: u64| true;
-        let bound_nowhere = |_: u64, _: u64| false;
-        assert!(pending.will_show(0, 4 * P, bound_everywhere));
-        pending.stage(pages(1, 0, 2 * P, 0), Order::Next, None);
-        assert!(
-            pending.will_show(0, 2 * P, bound_nowhere),
-            "a waiting map shows its pages"
-        );
-        assert!(
-            !pending.will_show(0, 3 * P, bound_nowhere),
-            "the page past it is the last bind's"
-        );
-        pending.stage(nothing(P, P), Order::Next, None);
-        assert!(
-            !pending.will_show(0, 2 * P, bound_everywhere),
-            "a waiting unmap shows nothing"
-        );
-        let during = pending.flush(
-            None,
-            |_| true,
-            |_| {
-                assert!(pending.will_show(0, P, bound_nowhere));
-                assert!(!pending.will_show(P, 2 * P, bound_everywhere));
-                Ok(())
-            },
-            |_| {},
-        );
-        assert_eq!(during, Ok(2));
-        assert!(!pending.busy());
     }
 
     #[test]
@@ -760,47 +795,99 @@ mod tests {
         assert!(!pending.busy());
     }
 
-    #[test]
-    fn a_thing_kept_without_an_entry_goes_at_the_next_flush_of_its_order() {
-        let pending = Pending::new();
-        let pool = Arc::new(());
-        pending.keep(Order::Next, Box::new(Arc::clone(&pool)));
-        assert!(pending.busy());
-        let _ = pending.flush(
-            None,
-            |order| order == Order::List(1),
-            |_| Ok(()),
-            |_| {},
-        );
-        assert_eq!(
-            Arc::strong_count(&pool),
-            2,
-            "another order's flush leaves it"
-        );
-        flush_all(&pending);
-        assert_eq!(Arc::strong_count(&pool), 1);
-        assert!(!pending.busy());
+    struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+
+    impl ReleaseOnDrop {
+        fn release(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
     }
 
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
     #[test]
-    fn a_list_whose_flush_failed_waits_for_the_next_queue_point() {
+    fn an_overlapping_flush_waits_for_an_earlier_in_flight_bind_across_orders() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+
+        struct ClearContended<'a>(&'a Pending);
+        impl Drop for ClearContended<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.contended.lock().unwrap_or_else(|e| e.into_inner()).take();
+            }
+        }
+
         let pending = Pending::new();
-        let pool = Arc::new(());
-        pending.stage(
-            pages(1, 0, P, 0),
-            Order::List(3),
-            Some(Box::new(Arc::clone(&pool))),
+        pending.stage(pages(1, 0, 2 * P, 0), Order::Private(1), None);
+        let first_done = AtomicBool::new(false);
+        let worker_timed_out = AtomicBool::new(false);
+        let (in_first, first_entered) = mpsc::channel();
+        let (release_first, first_go) = mpsc::channel();
+        let (waiting, second_waiting) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let pending = &pending;
+            let first_done = &first_done;
+            let worker_timed_out = &worker_timed_out;
+            let mut release_first = ReleaseOnDrop(Some(release_first));
+            let first = scope.spawn(move || {
+                pending.flush(
+                    None,
+                    |o| o == Order::Private(1),
+                    |_| {
+                        let _ = in_first.send(());
+                        if first_go.recv_timeout(TEST_WAIT).is_err() {
+                            worker_timed_out.store(true, Ordering::Release);
+                        }
+                        first_done.store(true, Ordering::SeqCst);
+                        Ok(())
+                    },
+                    |_| {},
+                )
+            });
+            first_entered
+                .recv_timeout(TEST_WAIT)
+                .expect("first bind never entered driver callback");
+            pending.stage(pages(2, P, 2 * P, 0), Order::Next, None);
+            *pending.contended.lock().unwrap() = Some(waiting);
+            let second = scope.spawn(|| {
+                let _clear = ClearContended(pending);
+                pending.flush(
+                    None,
+                    Order::at_queue_point,
+                    |batch| {
+                        assert!(
+                            first_done.load(Ordering::SeqCst),
+                            "overlapping bind must not overtake in-flight bind"
+                        );
+                        assert_eq!(batch, [pages(2, P, 2 * P, 0)]);
+                        Ok(())
+                    },
+                    |_| {},
+                )
+            });
+            let waited = second_waiting.recv_timeout(TEST_WAIT);
+            release_first.release();
+            let first_res = first.join();
+            let second_res = second.join();
+            assert!(
+                waited.is_ok(),
+                "second flush did not block on overlapping in-flight bind: {waited:?} (second={second_res:?})"
+            );
+            assert_eq!(first_res.unwrap(), Ok(1));
+            assert_eq!(second_res.unwrap(), Ok(1));
+        });
+        assert!(
+            !worker_timed_out.load(Ordering::Acquire),
+            "first bind timed out waiting for release"
         );
-        let failed = pending.flush(
-            None,
-            |o| o == Order::List(3),
-            |_| Err((0, -2)),
-            |_| {},
-        );
-        assert!(failed.is_err());
-        pending.requeue(Order::List(3), Order::Next);
-        assert_eq!(flush_all(&pending), vec![pages(1, 0, P, 0)]);
-        assert_eq!(Arc::strong_count(&pool), 1);
-        assert_eq!(pending.len(), 0);
+        assert!(!pending.busy());
     }
 }

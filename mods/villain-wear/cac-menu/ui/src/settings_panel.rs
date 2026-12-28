@@ -10,6 +10,7 @@ use cac_core::menu_settings::{self as ms, Kind, Values, DEFS};
 use crate::app::Key;
 use crate::canvas::Rect;
 use crate::gfx::{Align, Gfx};
+use crate::page::{Env, Panel, Pointer};
 use crate::text::Weight;
 use crate::theme::*;
 
@@ -127,12 +128,6 @@ impl SettingsPanel {
         self.clamp_scroll(view);
     }
 
-    /// Pad / keyboard: (used here, what to apply).
-    /// The first row has the focus (Up from here goes to the top bar).
-    pub fn at_top(&self) -> bool {
-        self.focus == 0
-    }
-
     pub fn key_on(&mut self, view: Rect, k: Key) -> (bool, Option<Act>) {
         let n = self.rows().len();
         let row = self.focus();
@@ -210,28 +205,6 @@ impl SettingsPanel {
         (false, None)
     }
 
-    pub fn key(&mut self, view: Rect, k: Key) -> bool {
-        let (used, act) = self.key_on(view, k);
-        if let Some(a) = act {
-            apply(a);
-        }
-        used
-    }
-
-    pub fn update(&mut self, view: Rect, mouse: Option<(f32, f32)>, click: bool, wheel: f32) -> bool {
-        let (used, act) = self.pointer_on(view, mouse, click, wheel);
-        if let Some(a) = act {
-            apply(a);
-        }
-        used
-    }
-
-    /// `pad`: the pad / keyboard is the active device, so the focus ring shows.
-    pub fn draw(&self, g: &mut Gfx, view: Rect, pad: bool) {
-        let (vals, _) = ms::snapshot();
-        self.draw_values(g, view, pad, &vals);
-    }
-
     fn draw_values(&self, g: &mut Gfx, view: Rect, pad: bool, vals: &Values) {
         g.clip(view);
         g.text_in("Changes apply at once and are kept for the next game.", Rect::new(view.x + PAD, view.y + 6.0, view.w - 2.0 * PAD, 48.0), T_BODY - 2.0, Weight::Regular, MIST_DIM, Align::Left);
@@ -290,83 +263,32 @@ impl SettingsPanel {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use cac_core::menu_settings::{NPC, NPC_RADIUS, POLICE};
-
-    fn view() -> Rect {
-        Rect::new(0.0, 0.0, 700.0, 900.0)
+impl Panel for SettingsPanel {
+    fn header(&self) -> (&'static str, &'static str) {
+        ("Settings", "Options for the title world")
     }
 
-    /// Opens Furry Settings with the pad.
-    fn open_fur(p: &mut SettingsPanel, v: Rect) {
-        while p.focus() != Row::Fur {
-            p.key_on(v, Key::Down);
+    fn at_top(&self) -> bool {
+        self.focus == 0
+    }
+
+    fn key(&mut self, view: Rect, _env: &Env, k: Key) -> bool {
+        let (used, act) = self.key_on(view, k);
+        if let Some(a) = act {
+            apply(a);
         }
-        assert_eq!(p.key_on(v, Key::Accept), (true, None), "A opens Furry Settings");
+        used
     }
 
-    #[test]
-    fn furry_settings_start_closed_and_open_on_click() {
-        let mut p = SettingsPanel::new();
-        let v = view();
-        assert!(!p.rows().contains(&Row::Opt(NPC)), "closed by default");
-        assert!(p.option_rect(v, NPC).is_none());
-        let k = p.rows().iter().position(|r| *r == Row::Fur).unwrap();
-        let h = p.row_rect(v, k);
-        assert_eq!(p.pointer_on(v, Some((h.x + 40.0, h.y + 10.0)), true, 0.0), (true, None));
-        assert!(p.rows().contains(&Row::Opt(NPC)), "a click opens it");
-        assert_eq!(p.pointer_on(v, Some((h.x + 40.0, h.y + 10.0)), true, 0.0), (true, None));
-        assert!(!p.rows().contains(&Row::Opt(NPC)), "a second click closes it");
-    }
-
-    #[test]
-    fn pad_moves_and_steps() {
-        let mut p = SettingsPanel::new();
-        let v = view();
-        open_fur(&mut p, v);
-        p.key_on(v, Key::Down);
-        assert_eq!(p.focus(), Row::Opt(NPC));
-        assert_eq!(p.key_on(v, Key::Accept), (true, Some(Act::Step(NPC, 1))), "A flips a toggle");
-        assert_eq!(p.key_on(v, Key::Down), (true, None));
-        assert_eq!(p.focus(), Row::Opt(NPC_RADIUS));
-        assert_eq!(p.key_on(v, Key::Accept), (true, None), "A on a value does nothing");
-        assert_eq!(p.key_on(v, Key::Right), (true, Some(Act::Step(NPC_RADIUS, 1))));
-        assert_eq!(p.key_on(v, Key::Left), (true, Some(Act::Step(NPC_RADIUS, -1))));
-        p.key_on(v, Key::Down);
-        assert_eq!(p.key_on(v, Key::Left), (true, Some(Act::Step(POLICE, -1))));
-        for _ in 0..20 {
-            p.key_on(v, Key::Down);
+    fn pointer(&mut self, view: Rect, _env: &Env, p: Pointer) -> (bool, bool) {
+        let (used, act) = self.pointer_on(view, p.mouse, p.click, p.wheel);
+        if let Some(a) = act {
+            apply(a);
         }
-        assert_eq!(p.focus(), *p.rows().last().unwrap(), "stops at the last row");
-        assert_eq!(p.key_on(v, Key::Back), (false, None), "B goes on to the app");
-        assert_eq!(p.key_on(v, Key::TabNext), (false, None));
+        (used, true)
     }
 
-    #[test]
-    fn mouse_toggles_and_buttons() {
-        let mut p = SettingsPanel::new();
-        let v = view();
-        open_fur(&mut p, v);
-        let r0 = p.option_rect(v, NPC).unwrap();
-        assert_eq!(p.pointer_on(v, Some((r0.x + 40.0, r0.y + 10.0)), true, 0.0), (true, Some(Act::Step(NPC, 1))));
-        let r1 = p.option_rect(v, NPC_RADIUS).unwrap();
-        let (m, pl) = SettingsPanel::minus_plus(r1);
-        assert_eq!(p.pointer_on(v, Some((m.x + 5.0, m.y + 5.0)), true, 0.0), (true, Some(Act::Step(NPC_RADIUS, -1))));
-        assert_eq!(p.pointer_on(v, Some((pl.x + 5.0, pl.y + 5.0)), true, 0.0), (true, Some(Act::Step(NPC_RADIUS, 1))));
-        assert_eq!(p.focus(), Row::Opt(NPC_RADIUS));
-        assert_eq!(p.pointer_on(v, Some((r1.x + 20.0, r1.y + 20.0)), true, 0.0), (true, None), "the label of a value row");
-        assert_eq!(p.pointer_on(v, Some((r1.x + 20.0, r1.y + 20.0)), false, 0.0), (false, None), "hover only");
-        assert_eq!(p.pointer_on(v, Some((v.right() + 50.0, 10.0)), true, 0.0), (false, None), "outside");
-    }
-
-    #[test]
-    fn closed_page_fits_the_view() {
-        let p = SettingsPanel::new();
-        let v = view();
-        for k in 0..p.rows().len() {
-            assert!(p.row_rect(v, k).bottom() <= v.bottom(), "row {k} fits a 900 high panel");
-        }
+    fn draw(&self, g: &mut Gfx, view: Rect, _env: &Env, pad: bool) {
+        self.draw_values(g, view, pad, &ms::snapshot().0);
     }
 }

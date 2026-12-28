@@ -5,12 +5,28 @@ use pengvin_linux::input::pad::{self, Found};
 
 pub fn run() -> Result<()> {
     let pads = pad::scan(Path::new("/dev"), Path::new("/sys"));
-    if pads.is_empty() {
+    let held: Vec<_> = pad::steam_clients(Path::new("/dev"), Path::new("/sys"))
+        .into_iter()
+        .filter(|client| {
+            !pads
+                .iter()
+                .any(|found| found.hidraw.as_ref() == Some(&client.node))
+        })
+        .collect();
+    if pads.is_empty() && held.is_empty() {
         println!("no pads: none of /sys/class/input's event nodes is a gamepad or a Sony pad");
         return Ok(());
     }
     for found in &pads {
         describe(found);
+    }
+    for client in &held {
+        println!("Steam Controller (2026)");
+        println!(
+            "  event:   none (another program has it open, or no controller is on this receiver slot)"
+        );
+        println!("  hidraw:  {}", client.node.display());
+        println!("  bus:     {}", bus_name(client.bus));
     }
     Ok(())
 }
@@ -35,7 +51,7 @@ fn describe(found: &Found) {
             "no"
         }
     );
-    if found.keyboard_joystick {
+    if found.idle_joystick() {
         println!("  left out: the joystick of a device that is also a keyboard, not a pad");
     }
     match &found.hidraw {

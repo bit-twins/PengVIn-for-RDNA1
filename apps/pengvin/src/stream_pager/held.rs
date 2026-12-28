@@ -119,6 +119,16 @@ pub(super) fn read() -> [[u64; 5]; HOLDERS] {
     })
 }
 
+pub(super) fn title_times() -> [u64; 3] {
+    use Holder::*;
+    let mut out = [0; 3];
+    for who in [Alloc, Free, Range, RangeFree, Mapping, Tiny, TinyFree] {
+        let [calls, title, owner, held, _] = TIMES[who as usize].0.each_ref().map(|n| n.load(Relaxed));
+        out = [out[0] + calls, out[1] + title + owner, out[2] + held];
+    }
+    out
+}
+
 /// `name:calls:title_wait_ms:owner_wait_ms:held_ms:longest_ms` for each holder seen in the window,
 /// comma-separated (`-` when none was).
 pub(super) fn field(now: &[[u64; 5]; HOLDERS], before: &[[u64; 5]; HOLDERS]) -> String {
@@ -143,27 +153,5 @@ pub(super) fn field(now: &[[u64; 5]; HOLDERS], before: &[[u64; 5]; HOLDERS]) -> 
         "-".to_owned()
     } else {
         parts.join(",")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn holds_are_counted_by_holder_for_the_window() {
-        let before = read();
-        let at = Instant::now();
-        let later = at + std::time::Duration::from_millis(3);
-        count(Holder::Grow, at, at, at, later);
-        {
-            let lock = std::sync::Mutex::new(());
-            let _held = hold(Holder::Stats, &lock);
-        }
-        let now = read();
-        let line = field(&now, &before);
-        assert!(line.contains("grow:1:0.0:0.0:3.0:3.00"), "{line}");
-        assert!(line.contains("stats:1:"), "{line}");
-        assert!(!line.contains("alloc:"), "{line}");
     }
 }

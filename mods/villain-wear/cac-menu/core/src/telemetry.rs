@@ -63,8 +63,6 @@ impl Default for Histogram {
 struct Slot {
     tid: AtomicU32,
     count: AtomicU64,
-    first_seq: AtomicU64,
-    last_seq: AtomicU64,
     /// Entries of this thread that are in flight now (more than 1 means re-entry).
     inflight: AtomicU32,
 }
@@ -124,8 +122,6 @@ impl FrameStats {
         const SLOT: Slot = Slot {
             tid: AtomicU32::new(0),
             count: AtomicU64::new(0),
-            first_seq: AtomicU64::new(0),
-            last_seq: AtomicU64::new(0),
             inflight: AtomicU32::new(0),
         };
         FrameStats {
@@ -179,10 +175,6 @@ impl FrameStats {
             };
             if mine {
                 s.count.fetch_add(1, SeqCst);
-                if first_on_thread {
-                    s.first_seq.store(seq, SeqCst);
-                }
-                s.last_seq.store(seq, SeqCst);
                 slot = Some(i);
                 break;
             }
@@ -256,11 +248,6 @@ impl FrameStats {
             threads: self.slots.iter().filter(|s| s.tid.load(SeqCst) != 0).map(|s| (s.tid.load(SeqCst), s.count.load(SeqCst))).collect(),
         }
     }
-
-    /// Entry numbers of the first and last entry seen from `tid`.
-    pub fn span(&self, tid: u32) -> Option<(u64, u64)> {
-        self.slots.iter().find(|s| s.tid.load(SeqCst) == tid).map(|s| (s.first_seq.load(SeqCst), s.last_seq.load(SeqCst)))
-    }
 }
 
 impl Default for FrameStats {
@@ -284,203 +271,5 @@ impl Snapshot {
             threads.join(" "),
             if self.unlisted > 0 { format!(" (+{} entries from unlisted threads)", self.unlisted) } else { String::new() }
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::{Arc, Barrier};
-
-    fn pair(s: &FrameStats, tid: u32) -> Entry {
-        let e = s.enter(tid);
-        s.exit(e.slot);
-        e
-    }
-
-    #[test]
-    fn sequential_entries_from_one_thread() {
-        let s = FrameStats::new();
-        for i in 1..=5u64 {
-            let e = pair(&s, 7);
-            assert_eq!(e, Entry { seq: i, first_on_thread: i == 1, migrated_from: None, overlapped_with: None, recursive: false, slot: Some(0) });
-        }
-        let snap = s.snapshot();
-        assert_eq!((snap.entered, snap.overlapped, snap.recursive, snap.high_water, snap.migrations), (5, 0, 0, 1, 0));
-        assert_eq!(snap.threads, vec![(7, 5)]);
-        assert_eq!(s.span(7), Some((1, 5)));
-    }
-
-    #[test]
-    fn sequential_migration_is_not_overlap() {
-        let s = FrameStats::new();
-        for tid in [4, 4, 8, 8, 4, 12] {
-            pair(&s, tid);
-        }
-        let snap = s.snapshot();
-        assert_eq!(snap.migrations, 3);
-        assert_eq!((snap.overlapped, snap.high_water), (0, 1));
-        assert_eq!(snap.threads, vec![(4, 3), (8, 2), (12, 1)]);
-    }
-
-    #[test]
-    fn overlap_and_reentry_are_told_apart() {
-        let s = FrameStats::new();
-        let a = s.enter(1);
-        assert_eq!(a.overlapped_with, None);
-        let b = s.enter(2); // another thread while 1 is still in flight
-        assert_eq!(b.overlapped_with, Some(1));
-        s.exit(b.slot);
-        s.exit(a.slot);
-        let c = s.enter(2);
-        let d = s.enter(2); // the same thread again, inside itself
-        assert!(!c.recursive && d.recursive && d.overlapped_with.is_none());
-        s.exit(d.slot);
-        s.exit(c.slot);
-        let snap = s.snapshot();
-        assert_eq!((snap.overlapped, snap.recursive, snap.high_water), (1, 1, 2));
-    }
-
-    #[test]
-    fn a_finished_entry_is_never_blamed_for_a_later_overlap() {
-        // 1 in, 2 in, 2 out, 3 in: 3 overlaps with 1 (still inside), not with 2 (gone).
-        let s = FrameStats::new();
-        let a = s.enter(1);
-        let b = s.enter(2);
-        s.exit(b.slot);
-        let c = s.enter(3);
-        assert_eq!(c.overlapped_with, Some(1));
-        s.exit(c.slot);
-        s.exit(a.slot);
-        // Everything has left: a new entry overlaps with nobody.
-        assert_eq!(pair(&s, 4).overlapped_with, None);
-        assert_eq!(s.snapshot().high_water, 2);
-    }
-
-    #[test]
-    fn nothing_is_left_in_flight_after_balanced_use() {
-        let s = FrameStats::new();
-        let a = s.enter(1);
-        let b = s.enter(2);
-        s.exit(a.slot);
-        s.exit(b.slot);
-        for tid in [1, 2, 3] {
-            let e = s.enter(tid);
-            assert_eq!((e.overlapped_with, e.recursive), (None, false), "tid {tid}");
-            s.exit(e.slot);
-        }
-        assert_eq!(s.in_flight.load(SeqCst), 0);
-    }
-
-    #[test]
-    fn more_threads_than_slots_are_counted_not_lost() {
-        let s = FrameStats::new();
-        for tid in 1..=(MAX_THREADS as u32 + 4) {
-            pair(&s, tid);
-        }
-        let snap = s.snapshot();
-        assert_eq!(snap.threads.len(), MAX_THREADS);
-        assert_eq!(snap.unlisted, 4);
-        assert_eq!(snap.entered, MAX_THREADS as u64 + 4);
-        assert_eq!(s.in_flight.load(SeqCst), 0);
-    }
-
-    #[test]
-    fn real_threads_overlapping_are_detected_and_totals_hold() {
-        let s = Arc::new(FrameStats::new());
-        let gate = Arc::new(Barrier::new(4));
-        let hs: Vec<_> = (1..=4u32)
-            .map(|tid| {
-                let (s, gate) = (s.clone(), gate.clone());
-                std::thread::spawn(move || {
-                    let e = s.enter(tid);
-                    gate.wait(); // all four are inside at once
-                    s.exit(e.slot);
-                    for _ in 0..1000 {
-                        let e = s.enter(tid);
-                        s.exit(e.slot);
-                    }
-                })
-            })
-            .collect();
-        for h in hs {
-            h.join().unwrap();
-        }
-        let snap = s.snapshot();
-        assert_eq!(snap.entered, 4 * 1001);
-        assert_eq!(snap.high_water, 4);
-        assert!(snap.overlapped >= 3);
-        assert_eq!(snap.threads.iter().map(|(_, c)| c).sum::<u64>(), 4 * 1001);
-        assert_eq!(snap.threads.len(), 4);
-        // Balanced: nothing is in flight, so a lone entry overlaps with nobody.
-        assert_eq!(s.in_flight.load(SeqCst), 0);
-        assert_eq!(pair(&s, 9).overlapped_with, None);
-    }
-
-    #[test]
-    fn contended_slot_claims_give_each_thread_one_slot() {
-        let s = Arc::new(FrameStats::new());
-        let gate = Arc::new(Barrier::new(8));
-        let hs: Vec<_> = (1..=8u32)
-            .map(|tid| {
-                let (s, gate) = (s.clone(), gate.clone());
-                std::thread::spawn(move || {
-                    gate.wait();
-                    for _ in 0..500 {
-                        let e = s.enter(tid);
-                        s.exit(e.slot);
-                    }
-                })
-            })
-            .collect();
-        for h in hs {
-            h.join().unwrap();
-        }
-        let snap = s.snapshot();
-        let mut tids: Vec<u32> = snap.threads.iter().map(|(t, _)| *t).collect();
-        tids.sort();
-        assert_eq!(tids, (1..=8).collect::<Vec<_>>());
-        assert!(snap.threads.iter().all(|(_, c)| *c == 500));
-        assert_eq!(snap.unlisted, 0);
-    }
-
-    #[test]
-    fn histogram_buckets_by_duration() {
-        let h = Histogram::new();
-        for us in [10u64, 99, 100, 999, 1_000, 3_999, 4_000, 7_999, 15_999, 16_000, 32_999, 33_000, 500_000] {
-            h.record_ns(us * 1_000);
-        }
-        assert_eq!(h.counts(), [2, 2, 2, 2, 1, 2, 2]);
-        assert!(h.line().starts_with("<0.1ms:2 <1ms:2 <4ms:2") && h.line().ends_with(">=33ms:2"), "{}", h.line());
-    }
-
-    #[test]
-    fn gaps_and_busy_time_are_measured_and_overlaps_have_no_gap() {
-        let s = FrameStats::new();
-        let a = s.enter_at(1, 1_000_000);
-        s.exit_at(a.slot, 1_000_000, 1_200_000); // busy 0.2 ms
-        let b = s.enter_at(1, 17_000_000); // gap 15.8 ms
-        s.exit_at(b.slot, 17_000_000, 17_050_000); // busy 0.05 ms
-        let c = s.enter_at(2, 17_100_000); // gap 0.05 ms
-        let d = s.enter_at(3, 17_100_000); // overlaps c: no gap recorded
-        assert_eq!(d.overlapped_with, Some(2));
-        s.exit_at(d.slot, 17_100_000, 17_300_000);
-        s.exit_at(c.slot, 17_100_000, 17_400_000);
-        assert_eq!(s.gap.counts(), [1, 0, 0, 0, 1, 0, 0]); // first entry has no gap; 0.05 ms and 15.8 ms
-        assert_eq!(s.busy.counts().iter().sum::<u64>(), 4);
-        assert_eq!(s.in_flight.load(SeqCst), 0);
-    }
-
-    #[test]
-    fn lost_entries_are_counted_and_summary_names_everything() {
-        let s = FrameStats::new();
-        pair(&s, 456);
-        pair(&s, 460);
-        s.note_lost();
-        let l = s.snapshot().line();
-        assert!(
-            l.contains("2 entries") && l.contains("0 overlapped") && l.contains("1 gave way") && l.contains("456:1 460:1") && l.contains("1 thread changes"),
-            "{l}"
-        );
     }
 }

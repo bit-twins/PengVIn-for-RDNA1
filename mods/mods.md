@@ -86,7 +86,7 @@ abi = "1.4"                      # optional: the mod interface it needs (ABI_MIN
 
 Unknown fields are rejected, except that a mod whose `abi` is newer than PengVIn's mod interface fails as needing a newer PengVIn. `library` must be a plain filename inside the package folder with no path separators.
 
-For the mods PengVIn builds itself, `version` is what tells players about an update: the **Mods** tab offers to build one again when its source declares a later version than the build in the folder carries (Kerosene's is `KEROSENE_VERSION_STRING` in `kerosene/upstream/src/version.h`). Raise it when a change should reach them. Versions compare part by part as numbers (`1.10.0` is after `1.9.0`), and a release is after its pre-releases (`0.13.1` is after `0.13.1-alpha`).
+For the mods PengVIn builds itself, `version` is what tells players about an update: the **Mods** tab offers to build one again when its source declares a later version than the build in the folder carries. Raise it when a change should reach them. Versions compare part by part as numbers (`1.10.0` is after `1.9.0`), and a release is after its pre-releases (`0.13.1` is after `0.13.1-alpha`).
 
 ### Icon, README and pictures
 
@@ -99,6 +99,8 @@ What the Launcher's **Mods** tab shows of a package, all optional, beside its `m
 - **`images/`:** up to six PNG or JPEG pictures of the mod, in file-name order, beside the README on a wide window or above it on a narrow one. A click shows one larger.
 
 A mod in the Mod Browser's catalog (`catalog.json` on the `mods` branch) can show its icon before it is installed: the catalog entry's `icon` holds the text of its `icon.svg` (up to 64 KiB). PNG icons show once the mod is installed.
+
+A catalog can list a mod that lives in its own repository without copying its code. Its entry goes in the top-level `linked` list, not `mods` (launchers from before this refuse a catalog whose `mods` holds one, and skip `linked`), and instead of `path`, its `source` is a link to the mod's folder, pinned to a full commit, in any form the Sources panel takes (for example `https://github.com/<owner>/<repo>/tree/<40-digit commit>/<folder>`). The folder needs the same `mod.toml` and `Cargo.toml` as one added in the Sources panel. The launcher fetches that commit and builds it with the `release` profile; set `cxx` when it needs a C++ compiler. Pinning a newer commit offers the update. A link to a branch, or one beside `path` or `workspace`, is refused.
 
 ### Rust Quickstart (`pengvin-mod`)
 
@@ -221,6 +223,9 @@ cc -shared -fPIC -O2 -Icrates/pengvin-mod/include my_mod.c -o libmy_mod.so
 - **Audio (`host.audio()`):** 8-slot clip channels, streaming PCM, 3D spatial voices, and APU PCM taps.
 - **Events (`host.events()`):** Cross-mod pub/sub bus (`EVENT_DEFERRED`, `EVENT_EXCLUDE_SELF`).
 - **World (`host.world()`):** File read watchers (`watch_files`), DirectStorage VFS overrides (`register_vfs_override`), and pre-upscale Vulkan render hooks (`register_pre_upscale`).
+- **Phone (`host.phone()`, ABI v1.7):** Apps on the in-game phone's home screen, added, changed, locked, marked and removed at any time once `add` or `prepare` was called during `pengvin_mod_entry`. An app paints the phone's 512x1024 screen, or 1024x512 with the phone on its side, which the player can turn if the app allows it, and gets the player's presses, draws itself as an overlay, or opens one of the title's apps. The player can put apps in folders, which `tiles` lists too; an app's `key` keeps its place from run to run. `mods/phone-app` is an example.
+- **Files (`host.files()`, ABI v1.8):** The mod's own files in the title's folder, read-only, without touching the folder on disk. `overlay("common.rpf", "common.rpf")` replaces a file of the title's, `overlay("pack", "pack")` joins a folder with the title's, and `overlay("", "files")` lays one over its whole folder; `remove` takes it away. Do it during `pengvin_mod_entry` for files the title opens at its start. Sources are in `mod_dir` or `data_dir`, and are listed once, by `overlay`: a file added later is not shown, and one deleted later is not found, nor is the title's own file it stands for. The first mod to show a file keeps it; a later one is refused, with both named in the log. The title's executable, DLLs, and shader warm-up read the real folder directly; `session.to_host_path` resolves overlaid paths to the mod's file, and file watchers / VFS overrides still match the title's path.
+- **Calls (`host.calls()`, ABI v1.9):** Calls to and from the player on the title's own call screen, with the mod's name and picture. Each needs the phone ready as an app does, and waits while the player has the phone out; `news` tells when it rings, is answered and how it ended. The line is silent: play what is said with `host.audio()`.
 
 ### Thread-Safety & ABI Rules
 
@@ -230,8 +235,15 @@ cc -shared -fPIC -O2 -Icrates/pengvin-mod/include my_mod.c -o libmy_mod.so
 | `tick`, action callbacks, config `on_change` / button callbacks, deferred events | Title script thread | **Only** thread where `natives.invoke` is permitted (`natives.on_script_thread() == true`). |
 | `overlay` | HUD compositing thread | `Overlay` pointer is borrowed only for the callback; leave `overlay = None` (`HAS_OVERLAY = false`) when unused. |
 | `on_key`, `on_mouse`, `on_gamepad` | Input thread | Skipped while a hotkey rebind is being captured or another mod holds exclusive focus. |
+| Call callback (`on_news`) | Title script thread | Return at once; `calls.start` and `calls.end` are for any thread, also from inside it. |
+| Phone app callbacks (`on_chosen`, `on_opened`, `on_press`, `on_wheel`, `on_closed`) | Title script thread | Return at once; `phone.paint` can come later from any thread. |
 | `FileWatcher` (`on_open`, `before_read`, `after_read`, `on_close`) | Title I/O & DirectStorage threads | Can run concurrently across multiple threads. |
+| `files.overlay`, `files.remove` | Any thread | `files.overlay` lists the whole source folder on disk before it returns, so call it during `pengvin_mod_entry` or from a thread of the mod's own. |
 | `shutdown` | Shutdown thread | Stop worker threads and unregister watchers before returning. `HostApi` stays pinned until after `shutdown` returns. |
 
 - **Never unwind across `extern "C"` boundaries:** `declare_mod!` wraps `NativeMod` callbacks in `catch_unwind` automatically; wrap any standalone `extern "C"` callbacks (actions, configs, hooks, events, file watchers) in `catch_unwind` in Rust or `noexcept` / `try { ... } catch (...)` in C++.
 - **No hot-unloading:** Libraries stay mapped (`RTLD_NOW | RTLD_LOCAL`, no `dlclose`); enabling or disabling a mod in the Launcher's **Mods** tab takes effect on the next launch.
+
+### Licensing
+
+PengVIn is licensed under `GPL-3.0-or-later`. These parts, which mods link or include, are under the MIT License instead: `crates/pengvin-mod` (with `include/pengvin_mod.h`), `mods/sdk/include/pengvin_mod.hpp`, and `mods/vise-bridge` (its `sdk/` is from VISE, also MIT; see `mods/vise-bridge/sdk/LICENSE`). The starter templates and examples in `mods/sdk` (`templates/`, `examples/`, and the `src/main.cpp` generated by `pengvin-mod new` / `port`) are under MIT-0. Using these files does not by itself require a mod to be under the GPL; keep the MIT copyright and license notice when redistributing the MIT-licensed crate or headers. This covers only those files: it does not change the license of the rest of PengVIn, and is not legal advice about a particular mod or its distribution.

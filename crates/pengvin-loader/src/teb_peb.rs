@@ -26,6 +26,7 @@ type DllMain = unsafe extern "win64" fn(module: usize, reason: u32, reserved: us
 
 #[derive(Debug, Clone, Copy)]
 struct TlsTemplate {
+    base: usize,
     start: usize,
     len: usize,
     zero_fill: usize,
@@ -45,9 +46,10 @@ struct Module {
 struct Process {
     peb: usize,
     modules: RwLock<Vec<Arc<Module>>>,
-    /// TLS index -> template. Held for reading while a thread makes its blocks, for writing
-    /// while a later image's index is given a block in every live thread.
-    tls: RwLock<Vec<TlsTemplate>>,
+    /// TLS index -> template (`None` after the owning image is unloaded, preserving indices).
+    /// Held for reading while a thread makes its blocks, for writing while a later image's index
+    /// is given a block in every live thread or tombstoned on unload.
+    tls: RwLock<Vec<Option<TlsTemplate>>>,
 }
 
 static PROCESS: OnceLock<Process> = OnceLock::new();
@@ -76,22 +78,29 @@ thread_local! {
 const TLS_SLOTS: usize = 512;
 
 fn tls_block(t: &TlsTemplate) -> Result<(*mut u8, usize)> {
-    let len = (t.len + t.zero_fill).max(1).next_multiple_of(4096);
+    let total = t
+        .len
+        .checked_add(t.zero_fill)
+        .ok_or_else(|| anyhow::anyhow!("TLS template size overflow (len={}, zero_fill={})", t.len, t.zero_fill))?;
+    let len = total
+        .max(1)
+        .checked_next_multiple_of(4096)
+        .ok_or_else(|| anyhow::anyhow!("TLS block size overflow ({total})"))?;
     let block = map(len, "TLS block")?;
-    // SAFETY: the template lies in its image; the block is at least `len` bytes.
-    unsafe { ptr::copy_nonoverlapping(t.start as *const u8, block, t.len) };
+    if t.len > 0 {
+        if t.start == 0 {
+            unmap(block, len);
+            anyhow::bail!("TLS template has non-zero length ({}) with null start", t.len);
+        }
+        // SAFETY: the template lies in its live image; the block is at least `len` bytes.
+        unsafe { ptr::copy_nonoverlapping(t.start as *const u8, block, t.len) };
+    }
     Ok((block, len))
 }
 
 fn map(len: usize, what: &str) -> Result<*mut u8> {
-    // Registered reservations (not bare mmaps) so VirtualQuery reports
-    // these committed: plugin readable() gates scan TLS blocks by
-    // address and reject MEM_FREE outright. Gated on title.mods: without
-    // an ASI root configured, title threads keep the historical bare
-    // mappings and the memory table sees nothing new.
     let len = len.max(1).next_multiple_of(pengvin_linux::mem::PAGE);
-    let asi_enabled = crate::settings::asi_enabled();
-    if asi_enabled {
+    if crate::SERVICES.get().is_some_and(|s| s.register_tls) {
         match pengvin_linux::mem::reserve(
             pengvin_linux::mem::Place::Anywhere,
             len,
@@ -169,6 +178,7 @@ unsafe fn read_tls(base: usize, info: &ImageInfo, index_value: u32) -> (Option<T
         }
         (
             Some(TlsTemplate {
+                base,
                 start,
                 len: end.saturating_sub(start),
                 zero_fill,
@@ -233,7 +243,7 @@ pub unsafe fn set_up_process(images: &[(usize, &ImageInfo)]) -> Result<()> {
         // SAFETY: the caller's contract.
         let (tls, callbacks) = unsafe { read_tls(base, info, templates.len() as u32) };
         if let Some(t) = tls {
-            templates.push(t);
+            templates.push(Some(t));
         }
         let entry = match (i, info.entry_rva) {
             (0, _) | (_, 0) => 0,
@@ -291,7 +301,7 @@ pub unsafe fn add_image(base: usize, info: &ImageInfo) -> Result<()> {
                 unsafe { (thread.tls_array as *mut usize).add(index).write(block as usize) };
                 thread.later.push((block as usize, len));
             }
-            tls.push(t);
+            tls.push(Some(t));
         }
         callbacks
     };
@@ -310,14 +320,36 @@ pub unsafe fn add_image(base: usize, info: &ImageInfo) -> Result<()> {
 }
 
 pub fn forget_image(base: usize) {
+    forget_image_with(base, || {});
+}
+
+fn forget_image_with(base: usize, mut after_lock: impl FnMut()) {
     if let Some(p) = PROCESS.get() {
-        p.modules.write().unwrap_or_else(|e| e.into_inner()).retain(|m| m.base != base);
+        // Hold `p.tls.write()` across `p.modules.write()` (preserving the `tls -> modules`
+        // lock order) so a newly starting thread can never skip a tombstoned TLS slot and
+        // then still observe the module listed in `p.modules` during `notify_thread`.
+        let mut tls = p.tls.write().unwrap_or_else(|e| e.into_inner());
+        after_lock();
+        let mut modules = p.modules.write().unwrap_or_else(|e| e.into_inner());
+        after_lock();
+        modules.retain(|m| m.base != base);
+        for slot in tls.iter_mut() {
+            if slot.is_some_and(|t| t.base == base) {
+                *slot = None;
+            }
+        }
     }
 }
 
 pub fn tls_summary() -> (usize, usize) {
     PROCESS.get().map_or((0, 0), |p| {
-        let tls = p.tls.read().unwrap_or_else(|e| e.into_inner()).len();
+        let tls = p
+            .tls
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|slot| slot.is_some())
+            .count();
         (tls, p.modules().iter().map(|m| m.callbacks.len()).sum())
     })
 }
@@ -394,7 +426,7 @@ fn set_last_error(code: u32) {
 
 /// This thread's stack, low end and high end, from its TEB, if it has one. No lock and no
 /// allocation, so a signal handler may ask.
-pub(crate) fn teb_stack() -> Option<(usize, usize)> {
+pub fn teb_stack() -> Option<(usize, usize)> {
     let teb = TEB.try_with(Cell::get).ok().filter(|&t| t != 0)?;
     // SAFETY: this thread's live TEB.
     let teb = unsafe { &*(teb as *const Teb) };
@@ -406,7 +438,7 @@ pub(crate) fn teb_stack() -> Option<(usize, usize)> {
 ///
 /// # Safety
 /// `[low, high)` must bound the stack active while the swapped TEB bounds remain published.
-pub(crate) unsafe fn swap_teb_stack(low: usize, high: usize) -> Option<(usize, usize)> {
+pub unsafe fn swap_teb_stack(low: usize, high: usize) -> Option<(usize, usize)> {
     let teb = TEB.try_with(Cell::get).ok().filter(|&t| t != 0)?;
     // SAFETY: this thread's live TEB, exclusively owned by this OS thread.
     let teb = unsafe { &mut *(teb as *mut Teb) };
@@ -488,7 +520,10 @@ impl TebPeb {
         let mut tls_blocks = Vec::new();
         // Held until the thread is live, so a later image's index reaches it either way.
         let tls = process.tls.read().unwrap_or_else(|e| e.into_inner());
-        for (index, t) in tls.iter().enumerate() {
+        for (index, slot) in tls.iter().enumerate() {
+            let Some(t) = slot else {
+                continue;
+            };
             let (block, len) = tls_block(t)?;
             // SAFETY: the array holds `TLS_SLOTS` slots.
             unsafe { (tls_array as *mut usize).add(index).write(block as usize) };
@@ -512,7 +547,9 @@ impl TebPeb {
             anyhow::bail!("arch_prctl(ARCH_SET_GS) failed: {}", std::io::Error::last_os_error());
         }
         TEB.with(|t| t.set(teb_base as usize));
-        crate::table_copies::lane_taken(teb_base as usize);
+        if let Some(s) = crate::SERVICES.get() {
+            (s.thread_attached)(teb_base as usize);
+        }
         LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(Live {
             teb: teb_base as usize,
             tls_array: tls_array as usize,
@@ -538,7 +575,9 @@ impl TebPeb {
 impl Drop for TebPeb {
     fn drop(&mut self) {
         TEB.with(|t| t.set(0));
-        crate::table_copies::lane_given(self.teb_base as usize);
+        if let Some(s) = crate::SERVICES.get() {
+            (s.thread_detached)(self.teb_base as usize);
+        }
         let later = {
             let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
             let at = live.iter().position(|l| l.teb == self.teb_base as usize);
@@ -671,24 +710,9 @@ pub(crate) mod tests {
     fn info(entry_rva: u32, tls: Option<TlsInfo>) -> ImageInfo {
         ImageInfo {
             machine: 0x8664,
-            characteristics: 0,
-            timestamp: 0,
-            subsystem: 0,
-            dll_characteristics: 0,
-            image_base: 0,
-            size_of_image: 0,
             entry_rva,
-            stack_reserve: 0,
-            stack_commit: 0,
-            sections: Vec::new(),
-            imports: Vec::new(),
-            delay_imports: Vec::new(),
-            exports: Vec::new(),
             tls,
-            has_relocations: false,
-            has_exception_table: false,
-            has_load_config: false,
-            codeview: None,
+            ..Default::default()
         }
     }
 

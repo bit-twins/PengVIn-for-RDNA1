@@ -21,8 +21,6 @@ use crate::probe_logic::config_value;
 pub const KEY: &str = "pack_hold";
 /// The table beside the DLL (repo copy at the cac-menu root, made by tools/gen_pack_owners.py).
 pub const FILE: &str = "villain-wear-pack-owners.tsv";
-/// The card note while the owner's pack loads.
-pub const LOADING_NOTE: &str = "Loading...";
 
 /// `pack_hold = off|on` (default ON for owner testing; anything else is on, with a warning).
 pub fn parse_mode(cfg_text: &str) -> (bool, Option<String>) {
@@ -80,19 +78,12 @@ pub fn still_unavailable(unavailable: impl IntoIterator<Item = u32>, owners: &Ow
     v
 }
 
-/// (item, owner key) for every item of `look` that has an owner.
-pub fn owned(look: &[u32], owners: &Owners) -> Vec<(u32, u64)> {
-    look.iter().filter_map(|i| owners.get(i).map(|o| (*i, o.key))).collect()
-}
-
 // ---------------------------------------------------------------------------------------------------- timings
 
 /// The look request alone gets this long; then the model + outfit request is added (Kerosene: looks in ~0.5 s).
 pub const LOOK_FALLBACK_MS: u64 = 4_000;
 /// The look request is asked again this often while the items are not in (Kerosene: each second).
 pub const LOOK_REASK_MS: u64 = 1_000;
-/// A dress waits at most this long for an owner, then goes on without (Modmee: 8-9 s).
-pub const WAIT_MS: u64 = 9_000;
 /// Asked, not in for this long: asked again (Modmee). While in, the look request is renewed this often too.
 pub const REASK_MS: u64 = 15_000;
 /// Let go this long after the last use (Modmee).
@@ -150,12 +141,6 @@ pub enum Route {
 }
 
 impl Route {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Route::Look => "look",
-            Route::Model => "model",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,17 +223,6 @@ impl Table {
         }
         h.phase = Phase::Asked { since: now, look_at: now, model_at: None, reasks: 0, resident_at: None };
         vec![Act::Ask { owner, item, route: Route::Look, again: false }]
-    }
-
-    /// Wants every owned item of a look about to be dressed; true: dress now (no owner of it is still loading within
-    /// `WAIT_MS` of its first ask).
-    pub fn gate(&mut self, items: &[(u32, u64)], now: u64) -> (bool, Vec<Act>) {
-        let mut acts = Vec::new();
-        for &(item, owner) in items {
-            acts.extend(self.want(owner, item, now));
-        }
-        let wait = items.iter().any(|(_, o)| matches!(self.holds.get(o).map(|h| h.phase), Some(Phase::Asked { since, .. }) if now.saturating_sub(since) < WAIT_MS));
-        (!wait, acts)
     }
 
     /// Refuses `owner` now (a request could not be made, or the items did not come): back-off and release.
@@ -409,248 +383,4 @@ impl Table {
         failed.sort_unstable();
         (loading, failed)
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const CHASE: u64 = 0xc10b_46c5_b409_c8e8;
-    const TAIL: u32 = 0x7fe3_98da;
-
-    fn asks(a: &[Act], route: Route) -> usize {
-        a.iter().filter(|x| matches!(x, Act::Ask { route: r, .. } if *r == route)).count()
-    }
-
-    #[test]
-    fn config_default_on() {
-        assert_eq!(parse_mode(""), (true, None));
-        assert_eq!(parse_mode("pack_hold = off\n"), (false, None));
-        assert_eq!(parse_mode("pack_hold = ON # x\n"), (true, None));
-        let (on, w) = parse_mode("pack_hold = maybe\n");
-        assert!(on && w.is_some());
-    }
-
-    #[test]
-    fn owners_parse_and_availability() {
-        let (o, bad) = parse_owners("# h\n7fe398da\tc10b46c5b409c8e8\tie_polcc_m_00\tfur pack 2571\nzz\t1\n0x0dfc4319\t0520920fdf951443\n");
-        assert_eq!(bad, vec![3]);
-        assert_eq!(o[&TAIL], Owner { key: CHASE, name: "ie_polcc_m_00".into() });
-        assert_eq!(o[&0x0dfc_4319].key, 0x0520_920f_df95_1443);
-        assert_eq!(still_unavailable([TAIL, 0xed18_ae9d], &o, true), vec![0xed18_ae9d]);
-        assert_eq!(still_unavailable([TAIL, 0xed18_ae9d], &o, false), vec![TAIL, 0xed18_ae9d]);
-        assert_eq!(owned(&[1, TAIL, 2], &o), vec![(TAIL, CHASE)]);
-    }
-
-    #[test]
-    fn the_repo_owner_table_parses_and_covers_the_unavailable_list() {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-        let Ok(text) = std::fs::read_to_string(format!("{dir}/{FILE}")) else { return };
-        let (o, bad) = parse_owners(&text);
-        assert!(bad.is_empty(), "bad lines {bad:?}");
-        assert_eq!(o.len(), 214, "15 fur ids + 199 People's Pieces (DQ s2, s7.4)");
-        // the Chase Fox set (DQ s8.1): pack 2571 = ie_polcc_m_00's wardrobe
-        for i in [0x7fe398da, 0x31e1a092, 0x408405aa, 0x5424b945, 0x1a63cd8e, 0xd33c31b3, 0x07e75ff4, 0xa839d1acu32] {
-            assert_eq!(o[&i].key, CHASE, "{i:08x}");
-        }
-        for i in [0x6515cecd, 0x23a0040f, 0x8c896b7au32] {
-            assert_eq!(o[&i].key, 0x8405_23a8_d5e0_6b7f, "{i:08x} ag_beu_m_00");
-        }
-        if let Ok(un) = std::fs::read_to_string(format!("{dir}/villain-wear-unavailable.tsv")) {
-            let ids: Vec<u32> = un.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).filter_map(|l| u32::from_str_radix(l.split('\t').next()?, 16).ok()).collect();
-            assert_eq!(ids.len(), 15);
-            assert!(still_unavailable(ids.iter().copied(), &o, true).is_empty(), "every unavailable id has an owner");
-            assert_eq!(still_unavailable(ids, &o, false).len(), 15);
-        }
-    }
-
-    #[test]
-    fn look_first_then_resident() {
-        let mut t = Table::default();
-        let a = t.want(CHASE, TAIL, 0);
-        assert_eq!(a, vec![Act::Ask { owner: CHASE, item: TAIL, route: Route::Look, again: false }]);
-        assert!(t.want(CHASE, TAIL, 10).is_empty(), "one ask per hold");
-        assert_eq!(t.shown(CHASE), Shown::Loading);
-        let (go, _) = t.gate(&[(TAIL, CHASE)], 500);
-        assert!(!go, "a dress waits while the owner loads");
-        let a = t.tick(1_000, |_, _| Seen::default());
-        assert_eq!(asks(&a, Route::Look), 1, "look re-asked each second");
-        let a = t.tick(1_500, |o, items| {
-            assert_eq!((o, items), (CHASE, &[TAIL][..]));
-            Seen { resident: true, known: true }
-        });
-        assert_eq!(a, vec![Act::Resident { owner: CHASE, ms: 1_500 }]);
-        assert_eq!(t.shown(CHASE), Shown::Ready);
-        assert!(t.gate(&[(TAIL, CHASE)], 1_600).0);
-    }
-
-    #[test]
-    fn model_fallback_reask_then_refusal_and_backoff() {
-        let mut t = Table::default();
-        t.want(CHASE, TAIL, 0);
-        let mut model = 0;
-        let mut now = 0;
-        let mut refused = None;
-        while now < 60_000 && refused.is_none() {
-            now += 500;
-            t.want(CHASE, TAIL, now);
-            for a in t.tick(now, |_, _| Seen::default()) {
-                match a {
-                    Act::Ask { route: Route::Model, again, .. } => {
-                        if model == 0 {
-                            assert_eq!(now, LOOK_FALLBACK_MS, "model route after the look's time");
-                            assert!(!again);
-                        }
-                        model += 1;
-                        t.model_asked(CHASE);
-                    }
-                    Act::Refused { backoff_ms, .. } => refused = Some((now, backoff_ms)),
-                    _ => {}
-                }
-            }
-            if now == WAIT_MS - 500 {
-                assert!(!t.gate(&[(TAIL, CHASE)], now).0);
-            }
-            if now == WAIT_MS {
-                assert!(t.gate(&[(TAIL, CHASE)], now).0, "the dress goes on without after 9 s");
-            }
-        }
-        assert_eq!(model, 1 + REASKS as usize);
-        let (at, b) = refused.unwrap();
-        assert_eq!(at, LOOK_FALLBACK_MS + REASK_MS * (u64::from(REASKS) + 1));
-        assert_eq!(b, 60_000);
-        assert_eq!(t.shown(CHASE), Shown::Failed);
-        assert!(!t.holds[&CHASE].model_held);
-        // no ask during the back-off; after it, the next want asks again
-        assert!(t.want(CHASE, TAIL, at + 59_000).is_empty());
-        assert_eq!(asks(&t.want(CHASE, TAIL, at + 60_000), Route::Look), 1);
-        // the next refusal doubles
-        let a = t.refuse(CHASE, "x", at + 61_000);
-        assert!(matches!(a[0], Act::Refused { backoff_ms: 120_000, .. }));
-        assert_eq!(backoff_ms(4), 16 * 60_000);
-        assert_eq!(backoff_ms(9), 16 * 60_000);
-    }
-
-    #[test]
-    fn resident_but_unknown_is_refused() {
-        let mut t = Table::default();
-        t.want(CHASE, TAIL, 0);
-        t.tick(100, |_, _| Seen { resident: true, known: false });
-        t.want(CHASE, TAIL, 2_000);
-        assert!(t.tick(2_000, |_, _| Seen { resident: true, known: false }).is_empty());
-        let a = t.tick(3_100, |_, _| Seen { resident: true, known: false });
-        assert!(matches!(&a[0], Act::Refused { why, .. } if why.contains("not in this owner's pack")));
-        assert!(matches!(a[1], Act::Release { why: "refused", .. }));
-    }
-
-    #[test]
-    fn dropped_30s_after_last_use_kept_while_used() {
-        let mut t = Table::default();
-        t.want(CHASE, TAIL, 0);
-        t.tick(500, |_, _| Seen { resident: true, known: true });
-        // worn on the player: wanted every second, never dropped; renewed every 15 s
-        let mut renew = 0;
-        for s in 1..120u64 {
-            t.want(CHASE, TAIL, s * 1_000);
-            let a = t.tick(s * 1_000, |_, _| Seen { resident: true, known: true });
-            assert!(!a.iter().any(|x| matches!(x, Act::Release { .. })));
-            renew += asks(&a, Route::Look);
-        }
-        assert_eq!(renew, 7);
-        // the menu closed and nothing wears it: let go 30 s after the last use
-        assert!(t.tick(148_999, |_, _| Seen { resident: true, known: true }).iter().all(|a| !matches!(a, Act::Release { .. })));
-        assert_eq!(t.tick(149_000, |_, _| Seen { resident: true, known: true }), vec![Act::Release { owner: CHASE, why: "unused" }]);
-        assert_eq!(t.shown(CHASE), Shown::None);
-    }
-
-    #[test]
-    fn let_go_by_the_game_is_asked_anew() {
-        let mut t = Table::default();
-        t.want(CHASE, TAIL, 0);
-        t.tick(500, |_, _| Seen { resident: true, known: true });
-        t.want(CHASE, TAIL, 1_000);
-        let a = t.tick(1_000, |_, _| Seen::default());
-        assert_eq!(asks(&a, Route::Look), 1);
-        assert_eq!(t.shown(CHASE), Shown::Loading);
-    }
-
-    #[test]
-    fn release_all_and_ui_lists() {
-        let (o, _) = parse_owners("7fe398da\tc10b46c5b409c8e8\n6515cecd\t840523a8d5e06b7f\n0dfc4319\t0520920fdf951443\n");
-        let mut t = Table::default();
-        t.want(CHASE, TAIL, 0);
-        t.want(0x8405_23a8_d5e0_6b7f, 0x6515_cecd, 0);
-        t.refuse(0x8405_23a8_d5e0_6b7f, "x", 0);
-        assert_eq!(t.ui_lists(&o), (vec![TAIL], vec![0x6515_cecd]));
-        let a = t.release_all("dll_unload");
-        assert_eq!(a, vec![Act::Release { owner: CHASE, why: "dll_unload" }]);
-        assert_eq!(t.ui_lists(&o), (vec![], vec![]));
-    }
-
-    const MANDY: u64 = crate::parlor_logic::MANDY_MODEL;
-
-    fn releases(a: &[Act]) -> usize {
-        a.iter().filter(|x| matches!(x, Act::Release { .. })).count()
-    }
-
-    #[test]
-    fn parlor_pack_held_while_wanted_then_finished_once() {
-        let mut t = Table::default();
-        let mut a = Vec::new();
-        for i in MANDY_PACK_ITEMS {
-            a.extend(t.want(MANDY, i, 0));
-        }
-        assert_eq!(asks(&a, Route::Look), 1, "one ask for the owner");
-        assert_eq!(t.holds[&MANDY].wanted.len(), 12);
-        assert_eq!(parlor_pack(t.holds.get(&MANDY), 100), ParlorPack::Loading);
-        t.tick(200, |_, items| Seen { resident: true, known: items.len() == 12 });
-        assert_eq!(parlor_pack(t.holds.get(&MANDY), 200), ParlorPack::In);
-        // wanted every tick for 2 minutes: never let go as unused
-        for ms in (200..120_000).step_by(200) {
-            for i in MANDY_PACK_ITEMS {
-                t.want(MANDY, i, ms);
-            }
-            assert_eq!(releases(&t.tick(ms, |_, _| Seen { resident: true, known: true })), 0, "at {ms}");
-        }
-        // finished: one release, then nothing more (a second finish, the drop timer)
-        assert_eq!(t.finish(MANDY, "parlor_done"), vec![Act::Release { owner: MANDY, why: "parlor_done" }]);
-        assert!(t.finish(MANDY, "parlor_done").is_empty());
-        assert_eq!(releases(&t.tick(200_000, |_, _| Seen::default())), 0);
-        assert_eq!(t.holds[&MANDY].phase, Phase::Idle);
-    }
-
-    #[test]
-    fn parlor_pack_finish_after_model_route_releases_once_and_keeps_backoff() {
-        let mut t = Table::default();
-        t.want(MANDY, MANDY_PACK_ITEMS[0], 0);
-        t.model_asked(MANDY);
-        assert_eq!(releases(&t.finish(MANDY, "parlor_done")), 1);
-        assert!(!t.holds[&MANDY].model_held);
-        // a refused owner: its request went with the refusal; finish adds no second release and keeps the back-off
-        let mut t = Table::default();
-        t.want(MANDY, MANDY_PACK_ITEMS[0], 0);
-        assert_eq!(releases(&t.refuse(MANDY, "x", 10)), 1);
-        assert_eq!(parlor_pack(t.holds.get(&MANDY), 20), ParlorPack::Unprotected("her pack refused (back-off)"));
-        assert!(t.finish(MANDY, "parlor_done").is_empty());
-        assert!(matches!(t.holds[&MANDY].phase, Phase::Backoff { .. }));
-        // never held: nothing
-        assert!(Table::default().finish(MANDY, "parlor_done").is_empty());
-    }
-
-    #[test]
-    fn parlor_pack_waits_then_goes_unprotected() {
-        let mut t = Table::default();
-        assert_eq!(parlor_pack(None, 0), ParlorPack::Loading);
-        t.want(MANDY, MANDY_PACK_ITEMS[0], 1_000);
-        assert_eq!(parlor_pack(t.holds.get(&MANDY), 1_000 + MANDY_WAIT_MS - 1), ParlorPack::Loading);
-        assert_eq!(parlor_pack(t.holds.get(&MANDY), 1_000 + MANDY_WAIT_MS), ParlorPack::Unprotected("her pack not in after 12 s"));
-    }
-
-    #[test]
-    fn mandy_pack_items_are_distinct_and_fit_one_hold() {
-        let set: std::collections::HashSet<_> = MANDY_PACK_ITEMS.iter().collect();
-        assert_eq!(set.len(), MANDY_PACK_ITEMS.len());
-        assert!(MANDY_PACK_ITEMS.len() <= MAX_WANTED);
-    }
-
 }

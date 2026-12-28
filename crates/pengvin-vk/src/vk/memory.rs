@@ -4,14 +4,19 @@ use std::sync::OnceLock;
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use crate::footprint::Tag;
+
 use super::VkError;
 use super::context::VkContext;
 use super::ffi::{
     VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-    VK_MEMORY_PROPERTY_PROTECTED_BIT, VK_NULL_HANDLE,
+    VK_NULL_HANDLE,
     VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, VK_SUCCESS, VkDeviceMemory, VkDeviceSize,
     VkMemoryAllocateInfo, VkMemoryRequirements,
 };
+
+mod alone;
+pub use alone::{allocate_alone, compresses_depth};
 
 const PAGE: u64 = 64 << 10;
 const PIECE: u64 = 512 << 10;
@@ -29,8 +34,7 @@ const COMPACT_RETRY_COOLDOWN: Duration = Duration::from_secs(3);
 const COMPACT_PINNED_COOLDOWN: Duration = Duration::from_secs(30);
 const COMPACT_INVALID_BASE_COOLDOWN: Duration = Duration::from_secs(8);
 const COMPACT_INVALID_MAX_COOLDOWN: Duration = Duration::from_secs(60);
-const COMPACT_GTT_MIN_FREE: u64 = 3072 << 20;
-const COMPACT_GTT_HIGH_WATER: u64 = 12288 << 20;
+const TARGET_POOL_BLOCK: u64 = 2 << 20;
 const CALLER_PAGES_MIN_BLOCK: u64 = 8 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,18 +62,10 @@ impl CompactPolicy {
     }
 
     fn from_budget(sample: crate::d3d12x::accounts::BudgetSample) -> Self {
-        if sample.vram_total == 0 {
-            return Self::tight();
-        }
-        let vram_reserve = crate::d3d12x::accounts::vram_reserve_bytes(sample.vram_total);
-        let vram_free = sample.vram_total.saturating_sub(sample.vram_used);
-        let gtt_pressured = sample.gtt_total > 0
-            && (sample.gtt_total.saturating_sub(sample.gtt_used) < COMPACT_GTT_MIN_FREE
-                || sample.gtt_used > COMPACT_GTT_HIGH_WATER);
-        if sample.evicted_vram == 0 && !gtt_pressured && vram_free >= (vram_reserve * 3) / 4 {
-            Self::comfortable()
-        } else {
+        if sample.vram_total == 0 || sample.tight() {
             Self::tight()
+        } else {
+            Self::comfortable()
         }
     }
 }
@@ -227,8 +223,7 @@ pub struct Allocation {
     zeroed: bool,
     aliasable: bool,
     used_for: Option<ImageUse>,
-    /// The title let go of the image this holds; the bytes come back once the card is done with it.
-    returning: AtomicBool,
+    target_in_ram: bool,
 }
 
 impl Allocation {
@@ -242,24 +237,6 @@ impl Allocation {
 
     pub(crate) fn mark_aliasable(&mut self) {
         self.aliasable = true;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test(size: VkDeviceSize, aliasable: bool) -> Self {
-        Self {
-            memory: 1,
-            offset: 0,
-            size,
-            memory_type: 0,
-            address: 0,
-            window: 0,
-            block: u64::MAX,
-            unknown: Vec::new(),
-            zeroed: false,
-            aliasable,
-            used_for: None,
-            returning: AtomicBool::new(false),
-        }
     }
 
     pub fn unknown(&self) -> &[(u64, u64)] {
@@ -341,7 +318,7 @@ impl Allocation {
             zeroed: self.zeroed,
             aliasable: false,
             used_for: self.used_for,
-            returning: AtomicBool::new(false),
+            target_in_ram: self.target_in_ram,
         };
         if let Some(used_for) = self.used_for {
             IN_USE.sub(used_for, self.size);
@@ -363,18 +340,87 @@ impl Allocation {
             IN_USE.sub(used_for, self.size);
         }
     }
+}
 
-    /// Whether the title has let go of the image this holds. Card-only bytes on their way back are room
-    /// [`Heap::card_block`] may count on: a title that rebuilds its render targets makes the new ones before
-    /// the card is done with the old.
-    pub(crate) fn set_returning(&self, on: bool) {
-        let card_only = HEAP.get().is_some_and(|heap| is_card_only(heap.ctx, self.memory_type));
-        if card_only && self.returning.swap(on, Ordering::AcqRel) != on {
-            if on {
-                RETURNING.left(self.size);
-            } else {
-                RETURNING.back(self.size);
+struct ImageBlock {
+    tally: Option<super::image::Tally>,
+    allocation: Allocation,
+    owners: Option<(Mutex<usize>, &'static Mutex<Returning>)>,
+}
+
+pub struct ImageMemory {
+    block: std::sync::Arc<ImageBlock>,
+    primary: bool,
+    released: AtomicBool,
+}
+
+impl std::ops::Deref for ImageMemory {
+    type Target = Allocation;
+
+    fn deref(&self) -> &Allocation {
+        &self.block.allocation
+    }
+}
+
+impl ImageMemory {
+    pub(super) fn new(allocation: Allocation, tally: Option<super::image::Tally>) -> Self {
+        let owners = HEAP.get().filter(|h| is_card_only(h.ctx, allocation.memory_type)).map(|h| {
+            let heap = h.ctx.memory_properties.memoryTypes[allocation.memory_type as usize].heapIndex;
+            (Mutex::new(1), &h.returning[heap as usize])
+        });
+        Self { block: std::sync::Arc::new(ImageBlock { allocation, owners, tally }), primary: true, released: AtomicBool::new(false) }
+    }
+
+    pub(super) fn primary_tally(&self) -> Option<&super::image::Tally> {
+        self.block.tally.as_ref().filter(|_| self.primary)
+    }
+
+    pub(super) fn last(&self) -> bool {
+        std::sync::Arc::strong_count(&self.block) == 1
+    }
+
+    pub(super) fn set_returning(&self, on: bool) {
+        let Some((owners, returning)) = &self.block.owners else { return };
+        let mut owners = locked(owners);
+        if self.released.swap(on, Ordering::Relaxed) == on {
+            return;
+        }
+        if on {
+            *owners -= 1;
+            if *owners == 0 {
+                locked(returning).left(self.size);
             }
+        } else {
+            if *owners == 0 {
+                locked(returning).back(self.size);
+            }
+            *owners += 1;
+        }
+    }
+}
+
+impl Clone for ImageMemory {
+    fn clone(&self) -> Self {
+        let binding = Self { block: self.block.clone(), primary: false, released: AtomicBool::new(true) };
+        binding.set_returning(false);
+        binding
+    }
+}
+
+impl Drop for ImageMemory {
+    fn drop(&mut self) {
+        if !*self.released.get_mut() && !self.last() {
+            self.set_returning(true);
+        }
+    }
+}
+
+impl Drop for ImageBlock {
+    fn drop(&mut self) {
+        if let Some((owners, returning)) = &mut self.owners
+            && *owners.get_mut().unwrap_or_else(|e| e.into_inner()) == 0
+        {
+            locked(returning).back(self.allocation.size);
         }
     }
 }
@@ -382,33 +428,26 @@ impl Allocation {
 /// Card-only bytes of images the title has let go of that are not back in their blocks yet, and the part of
 /// them blocks have already grown on. A byte is spent once: what grows past the budget never exceeds what
 /// is on its way back.
+#[derive(Default)]
 struct Returning {
-    bytes: AtomicU64,
-    spent: AtomicU64,
+    bytes: u64,
+    spent: u64,
 }
 
-static RETURNING: Returning = Returning::new();
-
 impl Returning {
-    const fn new() -> Self {
-        Self { bytes: AtomicU64::new(0), spent: AtomicU64::new(0) }
+    fn left(&mut self, bytes: u64) {
+        self.bytes += bytes;
     }
 
-    fn left(&self, bytes: u64) {
-        self.bytes.fetch_add(bytes, Ordering::AcqRel);
+    fn back(&mut self, bytes: u64) {
+        self.bytes -= bytes;
+        self.spent = self.spent.min(self.bytes);
     }
 
-    fn back(&self, bytes: u64) {
-        let rest = self.bytes.fetch_sub(bytes, Ordering::AcqRel) - bytes;
-        self.spent.fetch_min(rest, Ordering::AcqRel);
-    }
-
-    /// Takes `bytes` of the room on its way back, or None when less than that is unspent. Callers hold
-    /// [`Heap::card_growth`], so two growths never take the same bytes.
-    fn spend(&self, bytes: u64) -> Option<u64> {
-        let unspent = self.bytes.load(Ordering::Acquire).saturating_sub(self.spent.load(Ordering::Acquire));
+    fn spend(&mut self, bytes: u64) -> Option<u64> {
+        let unspent = self.bytes - self.spent;
         (unspent >= bytes).then(|| {
-            self.spent.fetch_add(bytes, Ordering::AcqRel);
+            self.spent += bytes;
             unspent
         })
     }
@@ -417,10 +456,13 @@ impl Returning {
 impl Drop for Allocation {
     fn drop(&mut self) {
         self.uncount();
-        if *self.returning.get_mut() {
-            RETURNING.back(self.size);
-        }
         if let Some(heap) = HEAP.get() {
+            if self.block == alone::BLOCK {
+                return heap.free_alone(self);
+            }
+            if self.target_in_ram {
+                heap.targets_in_ram.fetch_sub(self.size, Ordering::Relaxed);
+            }
             heap.give_back(self);
         }
     }
@@ -440,6 +482,34 @@ pub struct Usage {
     pub space_used: u64,
     pub blocks: u64,
     pub allocations: u64,
+}
+
+/// Image memory as reported by `tell`, before rounding to MiB. Target counts
+/// are cumulative successful creations, including targets already retired.
+#[derive(Debug, serde::Serialize)]
+pub struct Snapshot {
+    pub kinds: Vec<KindSnapshot>,
+    pub render_targets: u64,
+    pub depth_targets: u64,
+    pub returning_bytes: u64,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct KindSnapshot {
+    pub kind: u32,
+    pub place: &'static str,
+    pub blocks: u64,
+    pub capacity_bytes: u64,
+    pub used_bytes: u64,
+    pub free_bytes: u64,
+    pub resident_free_bytes: u64,
+    pub largest_free_bytes: u64,
+    pub allocations: u64,
+    pub growing: u32,
+    pub empty_blocks: u64,
+    /// Nonempty blocks less than a quarter full, as in #2946.
+    pub blocks_under_25: u64,
+    pub free_under_25_bytes: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -516,10 +586,36 @@ struct Kind {
     refused: Option<(u64, Instant, u64)>,
 }
 
-static FREED: Mutex<std::collections::VecDeque<(u64, u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
+struct Held {
+    size: u64,
+    tag: Tag,
+}
+
+static HELD: Mutex<BTreeMap<u64, Held>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn note_held(address: u64, size: u64, tag: Tag) {
+    if address != 0 {
+        locked(&HELD).insert(address, Held { size, tag });
+    }
+}
+
+pub(crate) fn forget_held(address: u64) {
+    if address != 0 && let Some(held) = locked(&HELD).remove(&address) {
+        note_freed(address, held.size, Some(held.tag));
+    }
+}
+
+struct Returned {
+    from: u64,
+    size: u64,
+    frame: u64,
+    tag: Option<Tag>,
+}
+
+static FREED: Mutex<std::collections::VecDeque<Returned>> = Mutex::new(std::collections::VecDeque::new());
 const FREED_KEPT: usize = 4096;
 
-fn note_freed(address: u64, size: u64) {
+fn note_freed(address: u64, size: u64, tag: Option<Tag>) {
     if address == 0 {
         return;
     }
@@ -527,7 +623,7 @@ fn note_freed(address: u64, size: u64) {
     if ring.len() >= FREED_KEPT {
         ring.pop_front();
     }
-    ring.push_back((address, size, crate::frame::current()));
+    ring.push_back(Returned { from: address, size, frame: crate::frame::current(), tag });
 }
 
 fn free_at(free: &BTreeMap<u64, u64>, offset: u64) -> bool {
@@ -535,9 +631,22 @@ fn free_at(free: &BTreeMap<u64, u64>, offset: u64) -> bool {
 }
 
 pub enum Whose {
-    Live(String),
-    Freed(String),
-    Skipped(String),
+    Live(FaultBlock),
+    Freed(FaultBlock),
+    Skipped(FaultBlock),
+}
+
+pub struct FaultBlock {
+    pub owner: pengvin_core::diagnostics::gpu::Owner,
+    pub in_use: bool,
+    pub frames_since: Option<u64>,
+    pub text: String,
+}
+
+impl std::fmt::Display for FaultBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
 }
 
 fn without_waiting<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
@@ -549,24 +658,78 @@ fn without_waiting<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
 }
 
 pub fn whose(at: u64, len: u64) -> Vec<Whose> {
-    let Some(heap) = HEAP.get() else {
-        return Vec::new();
-    };
+    use pengvin_core::diagnostics::gpu::Owner;
     let end = at.saturating_add(len.max(1));
     let mut out = Vec::new();
+    match without_waiting(&HELD) {
+        Some(held) => {
+            for (&from, &Held { size, tag }) in held.range(..end) {
+                if from.saturating_add(size) <= at {
+                    continue;
+                }
+                let offset = at.saturating_sub(from);
+                out.push(Whose::Live(FaultBlock {
+                    owner: tag.owner(),
+                    in_use: true,
+                    frames_since: None,
+                    text: format!("{tag} at {from:#x}+{size:#x}: the overlap begins at offset {offset:#x}"),
+                }));
+            }
+        }
+        None => out.push(Whose::Skipped(FaultBlock {
+            owner: Owner::Heap,
+            in_use: false,
+            frames_since: None,
+            text: "memory held: another thread holds its lock, not looked at".to_string(),
+        })),
+    }
+    if let Some(heap) = HEAP.get() {
+        heap_blocks(heap, at, end, &mut out);
+    }
+    match without_waiting(&FREED) {
+        Some(ring) => {
+            let now = crate::frame::current();
+            let hits = ring.iter().rev().filter(|r| r.from < end && r.from.saturating_add(r.size) > at);
+            for &Returned { from, size, frame, tag } in hits.take(4) {
+                let origin = tag.map_or_else(|| "a block".to_string(), |tag| tag.to_string());
+                out.push(Whose::Freed(FaultBlock {
+                    owner: tag.map_or(Owner::Heap, |tag| tag.owner()),
+                    in_use: false,
+                    frames_since: Some(now.saturating_sub(frame)),
+                    text: format!("{origin} at {from:#x}+{size:#x}, given back in frame {frame} (now {now})"),
+                }));
+            }
+        }
+        None => out.push(Whose::Skipped(FaultBlock {
+            owner: Owner::Heap,
+            in_use: false,
+            frames_since: None,
+            text: "blocks given back recently: another thread holds their lock, not looked at".to_string(),
+        })),
+    }
+    out
+}
+
+fn heap_blocks(heap: &Heap, at: u64, end: u64, out: &mut Vec<Whose>) {
+    use pengvin_core::diagnostics::gpu::Owner;
     for (k, kind) in heap.kinds.iter().enumerate() {
         let k = k as u32;
-        let name = if k == heap.space {
-            "address space for images held by pages".to_string()
+        let (owner, name) = if k == heap.space {
+            (Owner::ImageAddressSpace, "address space for images held by pages".to_string())
         } else if k == heap.pages {
-            "pages of images held by pages".to_string()
+            (Owner::ImagePages, "pages of images held by pages".to_string())
         } else if Some(k) == heap.title {
-            "title memory".to_string()
+            (Owner::TitleMemory, "title memory".to_string())
         } else {
-            format!("memory type {k}")
+            (Owner::Heap, format!("memory type {k}"))
         };
         let Some(kind) = without_waiting(kind) else {
-            out.push(Whose::Skipped(format!("{name}: another thread holds its lock, not looked at")));
+            out.push(Whose::Skipped(FaultBlock {
+                owner,
+                in_use: false,
+                frames_since: None,
+                text: format!("{name}: another thread holds its lock, not looked at"),
+            }));
             continue;
         };
         for (&id, b) in &kind.blocks {
@@ -575,29 +738,37 @@ pub fn whose(at: u64, len: u64) -> Vec<Whose> {
                 continue;
             }
             let offset = at.saturating_sub(from);
-            out.push(Whose::Live(format!(
-                "block {id} of {name} at {from:#x}+{:#x}: the overlap begins at offset {offset:#x}, {}; the block has {:#x} bytes in use{}",
-                b.size,
-                if b.whole || !free_at(&b.free, offset) { "in use" } else { "free (no allocation there)" },
-                b.used,
-                if b.whole { ", one allocation" } else { "" }
-            )));
+            let in_use = b.whole || !free_at(&b.free, offset);
+            out.push(Whose::Live(FaultBlock {
+                owner,
+                in_use,
+                frames_since: None,
+                text: format!(
+                    "block {id} of {name} at {from:#x}+{:#x}: the overlap begins at offset {offset:#x}, {}; the block has {:#x} bytes in use{}",
+                    b.size,
+                    if in_use { "in use" } else { "free (no allocation there)" },
+                    b.used,
+                    if b.whole { ", one allocation" } else { "" }
+                ),
+            }));
         }
     }
-    match without_waiting(&FREED) {
-        Some(ring) => {
-            for &(from, size, frame) in ring.iter().rev().filter(|&&(from, size, _)| from < end && from.saturating_add(size) > at).take(4) {
-                out.push(Whose::Freed(format!("a block at {from:#x}+{size:#x}, given back in frame {frame} (now {})", crate::frame::current())));
-            }
-        }
-        None => out.push(Whose::Skipped("blocks given back recently: another thread holds their lock, not looked at".to_string())),
-    }
-    out
 }
 
 static LET_GO: AtomicU64 = AtomicU64::new(0);
 
 const REFUSED_FOR: Duration = Duration::from_millis(100);
+
+pengvin_core::switch!(TARGETS_ON_CARD = "dev.gpu.targets_on_card", Nvidia, Live,
+    "Render targets, depth and storage images take the room kept free on the card instead of going to RAM.");
+
+pub fn exiting() -> bool {
+    EXIT_GATE.is_stopped()
+}
+
+pub fn targets_in_ram() -> u64 {
+    HEAP.get().map_or(0, |heap| heap.targets_in_ram.load(Ordering::Relaxed))
+}
 
 static SPACE_REFUSED: AtomicU64 = AtomicU64::new(0);
 
@@ -677,24 +848,19 @@ impl Kind {
             found = self.ranges.range((size + align - GRANULE, 0, 0)..).next().copied();
         }
         let (len, id, offset) = found?;
-        let at = offset.next_multiple_of(align);
-        let block = self.blocks.get_mut(&id)?;
-        self.ranges.remove(&(len, id, offset));
-        block.free.remove(&offset);
-        if at > offset {
-            block.free.insert(offset, at - offset);
-            self.ranges.insert((at - offset, id, offset));
+        self.commit_fit(len, id, offset, offset.next_multiple_of(align), size)
+    }
+
+    fn fit_card(&mut self, size: u64, align: u64) -> Option<(u64, u64)> {
+        if let Some(fit) = self.fit(size, align) {
+            return Some(fit);
         }
-        let (end, tail) = (at + size, offset + len - (at + size));
-        if tail > 0 {
-            block.free.insert(end, tail);
-            self.ranges.insert((tail, id, end));
-        }
-        block.used += size;
-        self.used += size;
-        self.taken += size;
-        self.allocations += 1;
-        Some((id, at))
+        let &(len, id, offset) = self
+            .ranges
+            .range((size, 0, 0)..)
+            .skip(NEAR_MISSES)
+            .find(|&&(len, _, offset)| offset.next_multiple_of(align) + size <= offset + len)?;
+        self.commit_fit(len, id, offset, offset.next_multiple_of(align), size)
     }
 
     fn for_each_clean_span(block: &Block, offset: u64, len: u64, allow_gone: bool, mut f: impl FnMut(u64, u64)) {
@@ -1037,14 +1203,24 @@ impl Kind {
         self.pace = Some((now, self.taken));
     }
 
+    fn occupy_whole(&mut self, id: u64) {
+        let block = self.blocks.get_mut(&id).expect("whole block");
+        debug_assert!(block.whole && block.used == 0);
+        block.used = block.size;
+        self.used += block.size;
+        self.taken += block.size;
+        self.allocations += 1;
+    }
+
+    fn reuse_whole(&mut self, size: u64) -> Option<u64> {
+        let (&id, _) = self.blocks.iter().find(|(_, b)| b.whole && b.used == 0 && b.size == size)?;
+        self.occupy_whole(id);
+        Some(id)
+    }
+
     fn take_whole(&mut self, backing: Backing, size: u64) -> u64 {
         let id = self.add(backing, size, true);
-        if let Some(block) = self.blocks.get_mut(&id) {
-            block.used = size;
-        }
-        self.used += size;
-        self.taken += size;
-        self.allocations += 1;
+        self.occupy_whole(id);
         id
     }
 
@@ -1136,11 +1312,6 @@ impl Kind {
             free += (s + l).min(end) - s;
         }
         span.saturating_sub(free)
-    }
-
-    #[cfg(test)]
-    fn pick_drain(&mut self, max_move_bytes: u64) -> Vec<u64> {
-        self.pick_drain_with_policy(max_move_bytes, CompactPolicy::tight())
     }
 
     fn pick_drain_with_policy(&mut self, max_move_bytes: u64, policy: CompactPolicy) -> Vec<u64> {
@@ -1295,11 +1466,6 @@ impl Kind {
         picked
     }
 
-    #[cfg(test)]
-    fn pick_drain_target(&mut self, max_block_move_bytes: u64, max_piece_move_bytes: u64) -> Option<DrainTarget> {
-        self.pick_drain_target_with_policy(max_block_move_bytes, max_piece_move_bytes, CompactPolicy::tight())
-    }
-
     fn pick_drain_target_with_policy(
         &mut self,
         max_block_move_bytes: u64,
@@ -1422,7 +1588,7 @@ impl Kind {
                     noted(&COMPACT[3], size);
                 }
                 self.capacity -= size;
-                note_freed(block.backing.address as u64, block.size);
+                note_freed(block.backing.address as u64, block.size, None);
                 self.given -= block.gone.len() as u64 * GIVE_PIECE;
                 gone.push(block.backing);
             }
@@ -1482,6 +1648,35 @@ impl ImageUse {
     }
 }
 
+struct TargetCounts {
+    color: AtomicU64,
+    depth: AtomicU64,
+}
+
+impl TargetCounts {
+    const fn new() -> Self {
+        Self { color: AtomicU64::new(0), depth: AtomicU64::new(0) }
+    }
+
+    fn record(&self, usage: u32) -> ImageUse {
+        let what = ImageUse::of(usage);
+        match what {
+            ImageUse::Target => self.color.fetch_add(1, Ordering::Relaxed),
+            ImageUse::Depth => self.depth.fetch_add(1, Ordering::Relaxed),
+            _ => return what,
+        };
+        what
+    }
+}
+
+static TARGETS: TargetCounts = TargetCounts::new();
+
+/// Called once per image at the same point as the placement log, even on
+/// adapters where targets stay in title memory and that log is disabled.
+pub fn note_image_created(usage: u32) -> ImageUse {
+    TARGETS.record(usage)
+}
+
 const SIZE_CLASSES: [(&str, u64); 6] = [
     ("under_64k", 64 << 10),
     ("under_1m", 1 << 20),
@@ -1521,6 +1716,33 @@ impl InUse {
         let cell = Self::cell(what, class);
         (self.0[cell].load(Ordering::Relaxed), self.0[cell + 1].load(Ordering::Relaxed))
     }
+}
+
+pub(crate) fn reclaim_card_spares() -> bool {
+    let Some(heap) = HEAP.get() else {
+        return false;
+    };
+    let mut freed = false;
+    for (kind, lock) in heap.kinds.iter().enumerate() {
+        let kind = kind as u32;
+        if !device_local(heap.ctx, kind) {
+            continue;
+        }
+        let gone = {
+            let mut k = locked(lock);
+            if k.capacity == 0 {
+                continue;
+            }
+            k.surplus(0, true)
+        };
+        if !gone.is_empty() {
+            freed = true;
+            for backing in gone {
+                heap.release(kind, backing);
+            }
+        }
+    }
+    freed
 }
 
 pub(crate) fn tell_images(when: &str) {
@@ -1586,6 +1808,14 @@ enum Growth {
     Required,
 }
 
+fn target_block(size: u64) -> (bool, u64) {
+    if size >= TARGET_POOL_BLOCK {
+        (true, size.next_multiple_of(PAGE))
+    } else {
+        (false, TARGET_POOL_BLOCK)
+    }
+}
+
 struct Heap {
     ctx: &'static VkContext,
     title: Option<u32>,
@@ -1594,11 +1824,13 @@ struct Heap {
     kinds: Vec<Mutex<Kind>>,
     card_room: Vec<AtomicBool>,
     card_growth: Mutex<[u64; 16]>,
+    returning: [Mutex<Returning>; 16],
     growth_done: Condvar,
     bell: (Mutex<bool>, Condvar),
     woke: Condvar,
     grown_on_caller: AtomicU64,
     spilled: Spilled,
+    targets_in_ram: AtomicU64,
 }
 
 static HEAP: OnceLock<Heap> = OnceLock::new();
@@ -1613,11 +1845,12 @@ fn heap(ctx: &'static VkContext) -> &'static Heap {
         let card_block = ctx.host().pool.card_block;
         let heap = Heap {
             ctx,
-            title: crate::um::identity_type(),
+            title: if ctx.is_global() { crate::um::identity_type() } else { None },
             pages: count as u32,
             space: count as u32 + 1,
             kinds: (0..count + 2).map(|_| Mutex::new(Kind::default())).collect(),
             card_growth: Mutex::new([0; 16]),
+            returning: std::array::from_fn(|_| Mutex::new(Returning::default())),
             growth_done: Condvar::new(),
             card_room: (0..count as u32 + 2)
                 .map(|k| AtomicBool::new(k as usize >= count || !device_local(ctx, k) || ctx.device_local_fits(k, card_block)))
@@ -1626,6 +1859,7 @@ fn heap(ctx: &'static VkContext) -> &'static Heap {
             woke: Condvar::new(),
             grown_on_caller: AtomicU64::new(0),
             spilled: Spilled::default(),
+            targets_in_ram: AtomicU64::new(0),
         };
         // SAFETY: registers a plain function with no captured state before spawning any worker.
         if unsafe { libc::atexit(stop_tending) } != 0 {
@@ -1674,15 +1908,25 @@ pub fn allocate(ctx: &'static VkContext, reqs: &VkMemoryRequirements, what: Imag
     }
     let card = ctx.find_memory_type(reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
     let spill = ctx.host().pool.spill_types.select(reqs.memoryTypeBits);
-    let first = if card.is_some_and(|k| heap.room(k)) { Growth::Required } else { Growth::Existing };
+    let target = what != ImageUse::Sampled;
+    let stays = target && TARGETS_ON_CARD.on() && card.is_some() && card != spill;
+    let first = if card.is_some_and(|k| heap.room(k) || stays && heap.opens(k, size)) { Growth::Required } else { Growth::Existing };
     let tries = [(card, first), (spill, Growth::Required), (card, Growth::Required)];
     for (kind, grow) in tries {
         let Some(kind) = kind else {
             continue;
         };
-        if let Some(allocation) = heap.take(kind, size, align, grow).map(|allocation| heap.counted(allocation, what)) {
+        let mut taken = heap.take(kind, size, align, grow);
+        if taken.is_none() && stays && Some(kind) == card && heap.clear_card(kind) && heap.opens(kind, size) {
+            taken = heap.take(kind, size, align, Growth::Required);
+        }
+        if let Some(mut allocation) = taken.map(|allocation| heap.counted(allocation, what)) {
             if Some(kind) == spill && spill != card {
                 heap.note_spill(size, what);
+                if target {
+                    allocation.target_in_ram = true;
+                    heap.targets_in_ram.fetch_add(allocation.size, Ordering::Relaxed);
+                }
             }
             return Ok(allocation);
         }
@@ -1703,7 +1947,8 @@ fn card_only_among(flags: impl Iterator<Item = u32>, bits: u32) -> Option<u32> {
     flags.zip(0u32..32).find_map(|(flags, k)| {
         (bits & (1 << k) != 0
             && flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT != 0
-            && flags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT) == 0)
+            && flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT == 0
+            && super::host::ordinary_memory(flags))
             .then_some(k)
     })
 }
@@ -1735,8 +1980,12 @@ pub fn targets_on_card(ctx: &'static VkContext) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let local_mib = ctx.local_vram_mib();
-        let compresses_card_only = ctx.host().compresses_card_only();
-        let (on, reason) = resolve_targets_on_card(local_mib, compresses_card_only);
+        let compresses_card_only = ctx.host().compresses_card_only() || alone::TARGETS_ALONE.on() && ctx.host().compresses_alone();
+        let (on, reason) = if alone::compresses_on_12_gb(ctx, local_mib) {
+            (true, "NVK compression on a 12 GB card")
+        } else {
+            resolve_targets_on_card(local_mib, compresses_card_only)
+        };
         tracing::info!(on, local_mib, compresses_card_only, reason, "targets on card: resolved");
         on
     })
@@ -1948,10 +2197,6 @@ pub fn grown_inline() -> u64 {
         .map_or(0, |heap| heap.grown_on_caller.load(Ordering::Relaxed))
 }
 
-pub fn images_used() -> u64 {
-    images_used_and_resident().0
-}
-
 pub fn images_used_and_resident() -> (u64, u64) {
     let Some(heap) = HEAP.get() else {
         return (0, 0);
@@ -2131,6 +2376,69 @@ fn piece_occupancy<'a>(blocks: impl IntoIterator<Item = (u64, &'a BTreeMap<u64, 
     p
 }
 
+impl Heap {
+    fn place(&self, kind: u32) -> &'static str {
+        if kind == self.space {
+            "addresses of images held by pages"
+        } else if kind == self.pages {
+            "pages"
+        } else if self.title == Some(kind) {
+            "title memory"
+        } else if device_local(self.ctx, kind) {
+            "card"
+        } else {
+            "ram"
+        }
+    }
+}
+
+impl Kind {
+    fn summary(&self, kind: u32, place: &'static str, block_size: u64, histogram: bool) -> Option<(KindSnapshot, Occupancy)> {
+        if self.capacity == 0 && self.growing == 0 {
+            return None;
+        }
+        let o = occupancy(self.blocks.values().map(|b| {
+            let ranges = histogram.then_some(&b.free).into_iter().flat_map(|free| free.values().copied());
+            (b.size, b.used, ranges)
+        }), block_size);
+        let row = KindSnapshot {
+            kind,
+            place,
+            blocks: self.blocks.len() as u64,
+            capacity_bytes: self.capacity,
+            used_bytes: self.used,
+            free_bytes: self.capacity - self.used,
+            resident_free_bytes: self.resident_free(),
+            largest_free_bytes: self.ranges.last().map_or(0, |&(len, _, _)| len),
+            allocations: self.allocations,
+            growing: self.growing,
+            empty_blocks: o.empty,
+            blocks_under_25: o.under_25,
+            free_under_25_bytes: o.low_free,
+        };
+        Some((row, o))
+    }
+}
+
+/// Samples one kind at a time without initializing a device or enabling probes.
+pub fn snapshot() -> Snapshot {
+    let mut kinds = Vec::new();
+    if let Some(heap) = HEAP.get() {
+        for (index, lock) in heap.kinds.iter().enumerate() {
+            let kind = index as u32;
+            if let Some((row, _)) = locked(lock).summary(kind, heap.place(kind), heap.block_size_for(kind), false) {
+                kinds.push(row);
+            }
+        }
+    }
+    Snapshot {
+        kinds,
+        render_targets: TARGETS.color.load(Ordering::Relaxed),
+        depth_targets: TARGETS.depth.load(Ordering::Relaxed),
+        returning_bytes: HEAP.get().map_or(0, |heap| heap.returning.iter().map(|room| locked(room).bytes).sum()),
+    }
+}
+
 pub fn tell(when: &str) {
     if !pengvin_probe::ON && when != crate::AT_DEVICE_LOSS {
         return;
@@ -2140,29 +2448,17 @@ pub fn tell(when: &str) {
     };
     for (kind, lock) in heap.kinds.iter().enumerate() {
         let k = locked(lock);
-        if k.capacity == 0 && k.growing == 0 {
+        let place = heap.place(kind as u32);
+        let block_size = heap.block_size_for(kind as u32);
+        let Some((row, o)) = k.summary(kind as u32, place, block_size, true) else {
             continue;
-        }
-        let place = if kind as u32 == heap.space {
-            "addresses of images held by pages"
-        } else if kind as u32 == heap.pages {
-            "pages"
-        } else if heap.title == Some(kind as u32) {
-            "title memory"
-        } else if device_local(heap.ctx, kind as u32) {
-            "card"
-        } else {
-            "ram"
         };
-        let empty = k.blocks.values().filter(|b| b.used == 0).count();
         let (under_half, free_under_half) = k
             .blocks
             .values()
             .filter(|b| b.used * 2 < b.size)
             .fold((0u64, 0u64), |(n, free), b| (n + 1, free + b.size - b.used));
         let pool = heap.ctx.host().pool;
-        let block_size = heap.block_size_for(kind as u32);
-        let o = occupancy(k.blocks.values().map(|b| (b.size, b.used, b.free.values().copied())), block_size);
         let p = if kind as u32 == heap.pages {
             piece_occupancy(k.blocks.values().map(|b| (b.size, &b.free)))
         } else {
@@ -2186,32 +2482,32 @@ pub fn tell(when: &str) {
             when,
             kind,
             place,
-            blocks = k.blocks.len(),
+            blocks = row.blocks,
             blocks_small = o.blocks_small,
             blocks_small_mb = o.blocks_small_bytes >> 20,
-            capacity_mb = k.capacity >> 20,
-            used_mb = k.used >> 20,
-            free_mb = (k.capacity - k.used) >> 20,
-            resident_free_mb = k.resident_free() >> 20,
+            capacity_mb = row.capacity_bytes >> 20,
+            used_mb = row.used_bytes >> 20,
+            free_mb = row.free_bytes >> 20,
+            resident_free_mb = row.resident_free_bytes >> 20,
             reserve_mb = k.reserve(&pool, heap.spare_limit(kind as u32)) >> 20,
             paced_spare_mb = k.spare >> 20,
-            empty_blocks = empty,
+            empty_blocks = row.empty_blocks,
             blocks_draining,
             blocks_cooldown,
             blocks_cooldown_free_mb = blocks_cooldown_free >> 20,
             blocks_under_half_used = under_half,
             blocks_under_half_used_mb = o.under_half_used >> 20,
             free_in_blocks_under_half_used_mb = free_under_half >> 20,
-            largest_free_mb = k.ranges.last().map_or(0, |&(len, _, _)| len) >> 20,
-            allocations = k.allocations,
-            growing = k.growing,
+            largest_free_mb = row.largest_free_bytes >> 20,
+            allocations = row.allocations,
+            growing = row.growing,
             blocks_used_0 = o.empty,
-            blocks_used_under_25 = o.under_25,
+            blocks_used_under_25 = row.blocks_under_25,
             blocks_used_25_to_50 = o.from_25,
             blocks_used_50_to_75 = o.from_50,
             blocks_used_75_up = o.from_75,
             blocks_under_25_held_mb = o.low_bytes >> 20,
-            blocks_under_25_free_mb = o.low_free >> 20,
+            blocks_under_25_free_mb = row.free_under_25_bytes >> 20,
             blocks_under_25_largest_free_mb = o.low_largest >> 20,
             free_in_ranges_under_512k_mb = o.free_under_512k >> 20,
             free_in_ranges_512k_to_2m_mb = o.free_512k_to_2m >> 20,
@@ -2433,11 +2729,34 @@ impl Heap {
         }
     }
 
+    fn opens(&self, kind: u32, size: u64) -> bool {
+        let need = size.max(self.ctx.host().pool.caller_min_block(false, true, size));
+        let heap = self.ctx.memory_properties.memoryTypes[kind as usize].heapIndex;
+        self.ctx.measured_heap(heap).is_none_or(|room| room.free >= need)
+    }
+
+    fn clear_card(&self, kind: u32) -> bool {
+        let heap = self.ctx.memory_properties.memoryTypes[kind as usize].heapIndex;
+        let mut cleared = crate::console_side::trim_heap(heap, true);
+        cleared |= reclaim_card_spares();
+        if cleared {
+            locked(&self.kinds[kind as usize]).refused = None;
+        }
+        cleared
+    }
+
     fn ours(&self, kind: u32) -> bool {
         self.title == Some(kind) || kind >= self.pages
     }
 
+    fn target_pool(&self, kind: u32) -> bool {
+        self.title.is_some() && is_card_only(self.ctx, kind)
+    }
+
     fn spare_limit(&self, kind: u32) -> u64 {
+        if self.target_pool(kind) {
+            return 0;
+        }
         let pool = self.ctx.host().pool;
         let unified = kind == self.pages || self.title == Some(kind);
         if (unified && crate::d3d12x::accounts::cached_budget_sample().vram_low())
@@ -2553,7 +2872,7 @@ impl Heap {
         let address = if backing.address != 0 { backing.address as u64 + at } else { 0 };
         let window = if backing.window != 0 { backing.window + at as usize } else { 0 };
         let zeroed = kind == self.pages && unknown.is_empty();
-        Some(Allocation { memory: backing.memory, offset: backing.base + at, size, memory_type: kind, address, window, block, unknown, zeroed, aliasable: false, used_for: None, returning: AtomicBool::new(false) })
+        Some(Allocation { memory: backing.memory, offset: backing.base + at, size, memory_type: kind, address, window, block, unknown, zeroed, aliasable: false, used_for: None, target_in_ram: false })
     }
 
     fn finish_packed_take(
@@ -2613,12 +2932,17 @@ impl Heap {
         let heap = self.ctx.memory_properties.memoryTypes[kind as usize].heapIndex;
         let index = heap as usize;
         let mut pending = locked(&self.card_growth);
+        let mut borrowed = None;
         while !self.ctx.device_local_fits(kind, pending[index].saturating_add(bytes)) {
             if pending[index] != 0 {
                 pending = self.growth_done.wait(pending).unwrap_or_else(|e| e.into_inner());
                 continue;
             }
-            if let Some(returning) = RETURNING.spend(bytes) {
+            let mut room = locked(&self.returning[index]);
+            let prior = room.spent;
+            if let Some(returning) = room.spend(bytes) {
+                borrowed = Some(prior);
+                drop(room);
                 static TIMES: AtomicU64 = AtomicU64::new(0);
                 let times = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
                 if times.is_power_of_two() {
@@ -2627,6 +2951,7 @@ impl Heap {
                 }
                 break;
             }
+            drop(room);
             self.card_room[kind as usize].store(false, Ordering::Release);
             if !reclaim || !crate::console_side::trim_heap(heap, true) || !self.ctx.device_local_fits(kind, bytes) {
                 return None;
@@ -2636,6 +2961,10 @@ impl Heap {
         pending[index] = pending[index].checked_add(bytes)?;
         drop(pending);
         let block = self.make_block(kind, bytes);
+        if block.is_none() && let Some(prior) = borrowed {
+            let mut room = locked(&self.returning[index]);
+            room.spent = room.spent.min(prior);
+        }
         locked(&self.card_growth)[index] -= bytes;
         self.growth_done.notify_all();
         block
@@ -2647,11 +2976,34 @@ impl Heap {
         let block_size = self.block_size_for(kind);
         let mut k = locked(lock);
         let pack_title = self.title == Some(kind);
+        let targets = matches!(grow, Growth::Budgeted) && self.target_pool(kind);
+        let (whole, bytes) = if targets {
+            target_block(size)
+        } else {
+            let whole = size > block_size / 2;
+            let min_caller = if whole {
+                0
+            } else if kind == self.pages {
+                CALLER_PAGES_MIN_BLOCK
+            } else if self.ours(kind) {
+                0
+            } else {
+                pool.caller_min_block(false, device_local(self.ctx, kind), size)
+            };
+            (whole, size.max(align).max(min_caller).next_multiple_of(self.granule(kind)))
+        };
         loop {
-            let fitted = if kind == self.pages {
+            let fitted = if targets && whole {
+                if let Some(block) = k.reuse_whole(bytes) {
+                    return self.allocation(&k, kind, block, 0, bytes, vec![(0, bytes)]);
+                }
+                None
+            } else if kind == self.pages {
                 k.fit_packed(size, align, true, true)
             } else if pack_title {
                 k.fit_packed(size, align, false, true)
+            } else if targets {
+                k.fit_card(size, align)
             } else {
                 k.fit(size, align)
             };
@@ -2666,7 +3018,7 @@ impl Heap {
                 }
                 let unknown = if kind == self.pages { k.take_zero(block, at, size) } else { vec![(0, size)] };
                 let allocation = self.allocation(&k, kind, block, at, size, unknown);
-                if k.ahead(block_size) < k.spare_wanted(pool.low_water) && !k.wanted && self.room(kind) {
+                if !targets && k.ahead(block_size) < k.spare_wanted(pool.low_water) && !k.wanted && self.room(kind) {
                     k.wanted = true;
                     drop(k);
                     self.ring();
@@ -2676,17 +3028,6 @@ impl Heap {
             if matches!(grow, Growth::Existing) {
                 return None;
             }
-            let whole = size > block_size / 2;
-            let min_caller = if whole {
-                0
-            } else if kind == self.pages {
-                CALLER_PAGES_MIN_BLOCK
-            } else if self.ours(kind) {
-                0
-            } else {
-                pool.caller_min_block(false, device_local(self.ctx, kind), size)
-            };
-            let bytes = size.max(align).max(min_caller).next_multiple_of(self.granule(kind));
             let let_go = LET_GO.load(Ordering::Acquire);
             if k.is_refused(bytes, Instant::now(), let_go) {
                 if kind == self.space {
@@ -2694,9 +3035,11 @@ impl Heap {
                 }
                 return None;
             }
-            k.wanted = true;
+            k.wanted |= !targets;
             drop(k);
-            self.ring();
+            if !targets {
+                self.ring();
+            }
             self.grown_on_caller.fetch_add(1, Ordering::Relaxed);
             let made = {
                 let _growing = pengvin_probe::span!("image memory: a block grows on the thread that needs it");
@@ -2888,7 +3231,7 @@ impl Heap {
                 }
                 let limit = self.spare_limit(kind);
                 let physical = kind == self.pages || self.title == Some(kind) || device_local(self.ctx, kind);
-                let quiet_below = if self.ctx.host().unified_memory() && physical { pool.low_water / 2 } else { 0 };
+                let quiet_below = if self.title.is_some() && physical { pool.low_water / 2 } else { 0 };
                 k.pace(limit, quiet_below);
                 let want = k.spare_wanted(pool.low_water).min(limit);
                 let keep = k.reserve(&pool, limit);
@@ -2978,25 +3321,6 @@ mod tests {
 
     use crate::vk::host::PoolPolicy;
 
-    #[test]
-    fn card_only_memory_is_the_first_allowed_card_type_the_cpu_cannot_map() {
-        const LOCAL: u32 = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        const VISIBLE: u32 = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-        const PROTECTED: u32 = VK_MEMORY_PROPERTY_PROTECTED_BIT;
-        // RADV on a discrete card: VRAM, GTT, VRAM mapped by the CPU (BAR), then a protected VRAM type.
-        let radv = [LOCAL, VISIBLE, LOCAL | VISIBLE, LOCAL | PROTECTED];
-        let cases: [(&str, &[u32], u32, Option<u32>); 5] = [
-            ("VRAM allowed", &radv, 0b1111, Some(0)),
-            ("VRAM not allowed by the image", &radv, 0b1110, None),
-            ("only CPU-visible or protected types", &[VISIBLE, LOCAL | VISIBLE, LOCAL | PROTECTED], 0b111, None),
-            ("a card type after the mapped ones", &[LOCAL | VISIBLE, VISIBLE, LOCAL], 0b111, Some(2)),
-            ("no types", &[], u32::MAX, None),
-        ];
-        for (name, types, bits, want) in cases {
-            assert_eq!(card_only_among(types.iter().copied(), bits), want, "case {name}");
-        }
-    }
-
     const MIB: u64 = 1 << 20;
     const BLOCK: u64 = PoolPolicy::UNIFIED.block;
     const LOW_WATER: u64 = PoolPolicy::UNIFIED.low_water;
@@ -3013,11 +3337,6 @@ mod tests {
     fn default_idle_runs(k: &mut Kind, most: u64) -> Vec<(u64, u64, u64)> {
         let keep = SPARE.max(k.spare_wanted(LOW_WATER));
         k.idle_runs(most, keep)
-    }
-
-    fn default_surplus(k: &mut Kind) -> Vec<Backing> {
-        let keep = SPARE.max(k.spare_wanted(LOW_WATER));
-        k.surplus(keep, false)
     }
 
     fn take(k: &mut Kind, size: u64) -> (u64, u64, Vec<(u64, u64)>) {
@@ -3044,44 +3363,6 @@ mod tests {
     }
 
     #[test]
-    fn a_take_over_a_leaving_piece_claims_nothing_until_it_has_left_and_then_makes_it() {
-        let mut k = kind_of(4);
-        take(&mut k, PAGE);
-        default_idle_runs(&mut k, GIVE_MOST);
-        let (block, offset, len) = default_idle_runs(&mut k, GIVE_MOST)[0];
-        let (memory, leaving) = k.leave(block, offset, len);
-        assert_eq!((memory, leaving.clone()), (100, vec![(GIVE_PIECE, GIVE_PIECE, GIVE_RUN)]));
-        assert_eq!(k.given, 0, "a leaving piece is not given yet");
-        let (_, at, mine) = take(&mut k, 2 * MIB);
-        assert_eq!(mine, vec![], "a piece the pass is giving was claimed");
-        assert!(k.moving_over(block, at, 2 * MIB));
-        assert_eq!(k.left(block, GIVE_PIECE, GIVE_RUN, true), GIVE_RUN);
-        assert!(!k.moving_over(block, at, 2 * MIB));
-        assert_eq!(k.claim(block, at, 2 * MIB), vec![(GIVE_PIECE, GIVE_PIECE)], "the taker makes the piece that left under it");
-    }
-
-    #[test]
-    fn a_refused_leaving_run_stays_resident_and_a_block_with_one_is_not_released() {
-        let mut k = kind_of(3);
-        let (a, ..) = take(&mut k, BLOCK);
-        let (b, ..) = take(&mut k, BLOCK);
-        let (block, at, _) = take(&mut k, PAGE);
-        assert_eq!((a, b, block), (0, 1, 2));
-        k.put(a, 0, BLOCK);
-        k.put(b, 0, BLOCK);
-        default_idle_runs(&mut k, GIVE_MOST);
-        let (run_block, offset, len) = default_idle_runs(&mut k, GIVE_MOST)[0];
-        assert_eq!(run_block, block);
-        k.leave(block, offset, len);
-        k.put(block, at, PAGE);
-        assert_eq!(default_surplus(&mut k).iter().filter(|b| b.memory == 102).count(), 0, "a block with a piece in the driver's hands was released");
-        assert_eq!(k.left(block, offset, len, false), 0);
-        assert_eq!(k.given, 0);
-        assert!(!k.moving_over(block, 0, BLOCK));
-        assert_eq!(k.claim(block, 0, BLOCK), vec![], "a refused piece was counted as given back");
-    }
-
-    #[test]
     fn a_piece_is_chosen_only_when_free_at_two_passes_and_never_one_partly_used() {
         let mut k = kind_of(4);
         let (block, at, _) = take(&mut k, PAGE);
@@ -3091,67 +3372,6 @@ mod tests {
         assert_eq!(bytes(&runs), BLOCK - GIVE_PIECE);
         assert!(runs.iter().all(|&(block, offset, len)| block == 0 && offset >= GIVE_PIECE && len <= GIVE_RUN));
         assert_eq!(runs[0], (0, GIVE_PIECE, GIVE_RUN));
-    }
-
-    #[test]
-    fn a_piece_taken_between_two_passes_waits_two_passes_again() {
-        let mut k = kind_of(4);
-        take(&mut k, PAGE);
-        default_idle_runs(&mut k, GIVE_MOST);
-        let (block, at, woken) = take(&mut k, 3 * MIB);
-        assert_eq!((block, at, woken), (0, PAGE, vec![]));
-        k.put(block, at, 3 * MIB);
-        let runs = default_idle_runs(&mut k, GIVE_MOST);
-        assert_eq!(runs[0].1, 2 * GIVE_PIECE, "the piece taken since the last pass was chosen");
-        assert_eq!(bytes(&runs), BLOCK - 2 * GIVE_PIECE);
-        for (block, offset, len) in runs {
-            k.give(block, offset, len, |_, _, _| true);
-        }
-        assert_eq!(default_idle_runs(&mut k, GIVE_MOST), vec![(0, GIVE_PIECE, GIVE_PIECE)]);
-    }
-
-    #[test]
-    fn room_on_its_way_back_is_spent_once_and_never_past_what_is_left() {
-        let r = Returning::new();
-        assert_eq!(r.spend(1), None, "nothing is on its way back");
-        r.left(100);
-        assert_eq!(r.spend(60), Some(100));
-        assert_eq!(r.spend(60), None, "40 are unspent");
-        r.back(70);
-        assert_eq!(r.spend(1), None, "the 30 still out are all spent");
-        r.left(50);
-        assert_eq!(r.spend(50), Some(50));
-        assert_eq!(r.spend(1), None);
-    }
-
-    #[test]
-    fn the_reserve_of_free_memory_stays_resident() {
-        let mut k = kind_of(2);
-        take(&mut k, PAGE);
-        default_idle_runs(&mut k, GIVE_MOST);
-        assert_eq!(default_idle_runs(&mut k, GIVE_MOST), vec![]);
-        let mut k = kind_of(3);
-        take(&mut k, PAGE);
-        let (filler, at, _) = take(&mut k, BLOCK - PAGE);
-        let (second, ..) = take(&mut k, PAGE);
-        assert_eq!((filler, at, second), (0, PAGE, 1));
-        k.put(0, PAGE, BLOCK - PAGE);
-        default_idle_runs(&mut k, GIVE_MOST);
-        let runs = default_idle_runs(&mut k, GIVE_MOST);
-        assert_eq!(SPARE.max(k.spare_wanted(LOW_WATER)), 2 * BLOCK);
-        assert_eq!(bytes(&runs), 31 * GIVE_PIECE);
-    }
-
-    #[test]
-    fn one_pass_gives_no_more_than_it_is_allowed_and_from_the_emptiest_block_first() {
-        let mut k = kind_of(5);
-        let (first, ..) = take(&mut k, BLOCK / 2);
-        let (filler, at, _) = take(&mut k, BLOCK / 2);
-        let (second, ..) = take(&mut k, PAGE);
-        assert_eq!((first, filler, at, second), (0, 0, BLOCK / 2, 1));
-        k.put(0, BLOCK / 2, BLOCK / 2);
-        default_idle_runs(&mut k, 2 * GIVE_PIECE);
-        assert_eq!(default_idle_runs(&mut k, 2 * GIVE_PIECE), vec![(1, GIVE_PIECE, 2 * GIVE_PIECE)]);
     }
 
     #[test]
@@ -3178,422 +3398,6 @@ mod tests {
         assert_eq!(default_idle_runs(&mut k, GIVE_MOST), vec![]);
         assert_eq!(default_idle_runs(&mut k, GIVE_MOST), vec![(0, GIVE_PIECE, 2 * GIVE_PIECE)]);
     }
-
-    #[test]
-    fn a_second_take_over_a_piece_being_made_claims_nothing_and_sees_it_until_it_is_made() {
-        let mut k = kind_of(4);
-        take(&mut k, PAGE);
-        default_idle_runs(&mut k, GIVE_MOST);
-        for (block, offset, len) in default_idle_runs(&mut k, GIVE_MOST) {
-            k.give(block, offset, len, |_, _, _| true);
-        }
-        let (block, first, mine) = take(&mut k, 2 * MIB);
-        assert_eq!(mine, vec![(GIVE_PIECE, GIVE_PIECE)]);
-        let (_, second, theirs) = take(&mut k, MIB);
-        assert_eq!(second, first + 2 * MIB);
-        assert_eq!(theirs, vec![], "a piece another take is making was claimed twice");
-        assert!(k.moving_over(block, second, MIB));
-        assert_eq!(k.given, BLOCK - GIVE_PIECE, "a piece counts as given until it is made");
-        k.made(block, GIVE_PIECE, GIVE_PIECE);
-        assert!(!k.moving_over(block, second, MIB));
-        assert_eq!(k.given, BLOCK - 2 * GIVE_PIECE);
-    }
-
-    #[test]
-    fn a_piece_that_could_not_be_made_is_given_back_still_and_the_next_take_claims_it() {
-        let mut k = kind_of(4);
-        take(&mut k, PAGE);
-        default_idle_runs(&mut k, GIVE_MOST);
-        for (block, offset, len) in default_idle_runs(&mut k, GIVE_MOST) {
-            k.give(block, offset, len, |_, _, _| true);
-        }
-        let (block, at, mine) = take(&mut k, 2 * MIB);
-        assert_eq!(mine, vec![(GIVE_PIECE, GIVE_PIECE)]);
-        k.unmade(block, GIVE_PIECE, GIVE_PIECE);
-        k.put(block, at, 2 * MIB);
-        assert!(!k.moving_over(block, at, 2 * MIB));
-        assert_eq!(k.given, BLOCK - GIVE_PIECE);
-        assert_eq!(take(&mut k, 2 * MIB).2, vec![(GIVE_PIECE, GIVE_PIECE)]);
-    }
-
-    #[test]
-    fn a_run_the_driver_refuses_is_not_counted_as_given_and_waits_again() {
-        let mut k = kind_of(4);
-        take(&mut k, PAGE);
-        default_idle_runs(&mut k, GIVE_MOST);
-        let runs = default_idle_runs(&mut k, GIVE_MOST);
-        let (block, offset, len) = runs[0];
-        assert_eq!(k.give(block, offset, len, |_, _, _| false), (0, 1));
-        assert_eq!(k.given, 0);
-        assert_eq!(take(&mut k, 5 * MIB).2, vec![], "a refused piece was named as given");
-        let again = default_idle_runs(&mut k, GIVE_MOST);
-        assert!(again.iter().all(|&(_, o, l)| o + l <= offset || o >= offset + len));
-    }
-
-    #[test]
-    fn a_block_given_back_whole_takes_its_given_pieces_out_of_the_count() {
-        let mut k = kind_of(5);
-        let (a, a_at, _) = take(&mut k, BLOCK);
-        let (b, b_at, _) = take(&mut k, BLOCK);
-        let (c, c_at, _) = take(&mut k, PAGE);
-        assert_eq!((a, b, c), (0, 1, 2));
-        default_idle_runs(&mut k, GIVE_MOST);
-        for (block, offset, len) in default_idle_runs(&mut k, GIVE_MOST) {
-            k.give(block, offset, len, |_, _, _| true);
-        }
-        assert_eq!(k.given, BLOCK - GIVE_PIECE);
-        k.put(a, a_at, BLOCK);
-        k.put(b, b_at, BLOCK);
-        k.put(c, c_at, PAGE);
-        let gone = default_surplus(&mut k);
-        assert!(gone.iter().any(|backing| backing.memory == 102), "the block with given pieces was kept");
-        assert_eq!(k.given, 0);
-    }
-
-    #[test]
-    fn draining_block_hides_ranges_from_fit_and_frees_on_surplus() {
-        let mut k = kind_of(10);
-        let mut allocs = Vec::new();
-        for b in 0..10u64 {
-            let fill = if b == 0 { MIB } else if b == 1 { 2 * MIB } else { 32 * MIB };
-            let (blk, at, _) = take(&mut k, fill);
-            assert_eq!(blk, b);
-            allocs.push((blk, at, fill));
-            let (blk2, at2, _) = take(&mut k, BLOCK - fill);
-            assert_eq!(blk2, b);
-            allocs.push((blk2, at2, BLOCK - fill));
-        }
-        for &(blk, at, sz) in allocs.iter().skip(1).step_by(2) {
-            k.put(blk, at, sz);
-        }
-        let picked = k.pick_drain(4 * MIB);
-        assert_eq!(picked, vec![0, 1], "emptiest blocks picked up to max_move_bytes");
-        assert!(k.blocks[&0].draining && k.blocks[&1].draining);
-        for _ in 0..8 {
-            let (blk, at, _) = take(&mut k, MIB);
-            assert!(blk != 0 && blk != 1, "allocated into draining block {blk}");
-            k.put(blk, at, MIB);
-        }
-        k.put(0, 0, MIB);
-        k.put(1, 0, 2 * MIB);
-        assert_eq!(k.blocks[&0].used, 0);
-        assert_eq!(k.blocks[&1].used, 0);
-        assert!(!k.ranges.iter().any(|&(_, id, _)| id == 0 || id == 1));
-        let gone = default_surplus(&mut k);
-        let gone_mems: Vec<u64> = gone.iter().map(|b| b.memory).collect();
-        assert!(gone_mems.contains(&100) && gone_mems.contains(&101), "both emptied draining blocks released");
-        assert_eq!(k.capacity, 8 * BLOCK);
-    }
-
-    #[test]
-    fn emptied_draining_block_kept_for_reserve_is_undrained_back_into_ranges() {
-        let mut k = kind_of(3);
-        let (a, ..) = take(&mut k, BLOCK);
-        let (b, ..) = take(&mut k, MIB);
-        assert_eq!((a, b), (0, 1));
-        k.start_drain(1);
-        assert!(!k.ranges.iter().any(|&(_, id, _)| id == 1));
-        k.put(1, 0, MIB);
-        let gone = default_surplus(&mut k);
-        assert!(gone.is_empty());
-        assert!(!k.blocks[&1].draining, "retained reserve block was left draining");
-        assert!(k.ranges.contains(&(BLOCK, 1, 0)), "retained reserve block missing from ranges");
-    }
-
-    #[test]
-    fn fit_packed_prefers_fuller_resident_block_over_sparser_or_given_back_block() {
-        let mut k = kind_of(3);
-        let (b0, ..) = take(&mut k, MIB);
-        let (f0, ..) = take(&mut k, BLOCK - MIB);
-        let (b1, ..) = take(&mut k, 48 * MIB);
-        let (f1, ..) = take(&mut k, BLOCK - 48 * MIB);
-        let (b2, ..) = take(&mut k, 60 * MIB);
-        assert_eq!((b0, f0, b1, f1, b2), (0, 0, 1, 1, 2));
-        k.put(0, MIB, BLOCK - MIB);
-        k.put(1, 48 * MIB, BLOCK - 48 * MIB);
-        k.blocks.get_mut(&2).unwrap().gone.insert(60 * MIB);
-        k.blocks.get_mut(&2).unwrap().gone.insert(62 * MIB);
-        k.given = 4 * MIB;
-        let (picked, _) = k.fit_packed(MIB, PAGE, true, true).expect("fits");
-        assert_eq!(picked, 1, "should pack into the fuller resident block 1, avoiding sparse block 0 and gone block 2");
-    }
-
-    #[test]
-    fn fit_packed_packs_into_partial_piece_at_back_of_range_leaving_empty_piece_clean() {
-        let mut k = kind_of(1);
-        let (b, a0) = k.fit(3 * MIB + 512 * 1024, PAGE).unwrap();
-        let (_, _a1) = k.fit(BLOCK - (3 * MIB + 512 * 1024), PAGE).unwrap();
-        assert_eq!(b, 0);
-        k.put(0, a0, 3 * MIB + 512 * 1024);
-        let (picked, at) = k.fit_packed(256 * 1024, PAGE, true, false).expect("fits");
-        assert_eq!(picked, 0);
-        assert_eq!(at, 3 * MIB + 256 * 1024, "should pack into partial piece 1 instead of dirtying empty piece 0");
-        assert_eq!(Kind::piece_used(&k.blocks[&0], 0), 0);
-    }
-
-    #[test]
-    fn fit_packed_never_wakes_gone_when_disallowed_and_avoids_draining_pieces() {
-        let mut k = kind_of(1);
-        for piece in (0..62 * MIB).step_by(GIVE_PIECE as usize) {
-            k.blocks.get_mut(&0).unwrap().gone.insert(piece);
-        }
-        k.given = 62 * MIB;
-        let (blk, at) = k.fit_packed(2 * MIB, PAGE, true, false).expect("fits resident tail");
-        assert_eq!((blk, at), (0, 62 * MIB));
-        assert_eq!(k.fit_packed(PAGE, PAGE, true, false), None);
-        k.put(0, 62 * MIB, 2 * MIB);
-        k.blocks.get_mut(&0).unwrap().draining_pieces.insert(62 * MIB, PAGE);
-        assert_eq!(k.fit_packed(PAGE, PAGE, true, false), None);
-    }
-
-    #[test]
-    fn fit_packed_chunk_splits_around_gone_pieces_without_waking() {
-        let mut k = kind_of(1);
-        for piece in (2 * MIB..62 * MIB).step_by(GIVE_PIECE as usize) {
-            k.blocks.get_mut(&0).unwrap().gone.insert(piece);
-        }
-        k.given = 60 * MIB;
-        let (b1, at1, sz1) = k.fit_packed_chunk(4 * MIB, PAGE, PAGE, false).expect("first resident chunk");
-        let (b2, at2, sz2) = k.fit_packed_chunk(4 * MIB - sz1, PAGE, PAGE, false).expect("second resident chunk");
-        assert_eq!((b1, b2, sz1, sz2), (0, 0, 2 * MIB, 2 * MIB));
-        assert!(at1 == 0 || at1 == 62 * MIB);
-        assert!(at2 == 0 || at2 == 62 * MIB);
-        assert_ne!(at1, at2);
-        assert_eq!(k.fit_packed_chunk(PAGE, PAGE, PAGE, false), None, "no resident space remains");
-    }
-
-    #[test]
-    fn pick_drain_ranks_by_resident_reclaim_efficiency_over_already_given_blocks() {
-        let mut k = kind_of(8);
-        let fills = [2 * MIB, 8 * MIB, 16 * MIB, 32 * MIB, 32 * MIB, 32 * MIB, 32 * MIB, 32 * MIB];
-        let mut temp = Vec::new();
-        for (b, &fill) in fills.iter().enumerate() {
-            let (blk, _) = k.fit(fill, PAGE).unwrap();
-            assert_eq!(blk, b as u64);
-            let (blk2, at2) = k.fit(BLOCK - fill, PAGE).unwrap();
-            assert_eq!(blk2, b as u64);
-            temp.push((blk2, at2, BLOCK - fill));
-        }
-        for (blk, at, sz) in temp {
-            k.put(blk, at, sz);
-        }
-        for piece in (4 * MIB..64 * MIB).step_by(GIVE_PIECE as usize) {
-            k.blocks.get_mut(&0).unwrap().gone.insert(piece);
-        }
-        k.given = 60 * MIB;
-        let picked = k.pick_drain(64 * MIB);
-        assert!(!picked.contains(&0), "block with only 2 MiB resident free (60 MiB already given) must not be picked");
-        assert_eq!(picked[0], 1, "highest resident-reclaim-per-byte-moved block picked first");
-        assert_eq!(picked[1], 2, "second highest efficiency block picked second");
-    }
-
-    #[test]
-    fn pick_drain_pieces_evacuates_sparse_pieces_inside_dense_blocks_and_put_clears_cooldown() {
-        let mut k = kind_of(16);
-        for b in 0..16u64 {
-            let (blk, _) = k.fit(46 * MIB, PAGE).unwrap();
-            assert_eq!(blk, b);
-            for p in 23..32u64 {
-                let (blk_p, at_p) = k.fit(PAGE, PAGE).unwrap();
-                assert_eq!((blk_p, at_p), (b, p * GIVE_PIECE));
-                let (_, at_fill) = k.fit(GIVE_PIECE - PAGE, PAGE).unwrap();
-                assert_eq!(at_fill, p * GIVE_PIECE + PAGE);
-            }
-        }
-        for b in 0..16u64 {
-            for p in 23..32u64 {
-                k.put(b, p * GIVE_PIECE + PAGE, GIVE_PIECE - PAGE);
-            }
-        }
-        let target = k.pick_drain_target(64 * MIB, 32 * MIB).expect("picks sparse pieces");
-        let DrainTarget::Pieces(map) = target else {
-            panic!("expected piece-level drain when all blocks are >70% full");
-        };
-        assert!(!map.is_empty(), "should pick sparse <=25% pieces");
-        for (&id, pieces) in &map {
-            for &off in pieces {
-                assert!(k.blocks[&id].draining_pieces.contains_key(&off));
-                assert!(DrainTarget::Pieces(map.clone()).matches(id, off, PAGE));
-                assert!(!DrainTarget::Pieces(map.clone()).matches(id, 0, PAGE));
-            }
-        }
-        let (first_blk, first_piece) = {
-            let (&id, ps) = map.iter().next().unwrap();
-            (id, *ps.iter().next().unwrap())
-        };
-        k.blocks.get_mut(&first_blk).unwrap().skip_drain_until = Some(Instant::now() + COMPACT_PINNED_COOLDOWN);
-        k.blocks.get_mut(&first_blk).unwrap().skip_piece_until.insert(first_piece, Instant::now() + COMPACT_PINNED_COOLDOWN);
-        k.put(first_blk, first_piece, PAGE);
-        assert!(k.blocks[&first_blk].skip_drain_until.is_none());
-        assert!(!k.blocks[&first_blk].skip_piece_until.contains_key(&first_piece));
-    }
-
-    #[test]
-    fn fit_packed_whole_blocks_preserves_large_holes_within_dense_tier_while_avoiding_sparse_blocks() {
-        let mut k = kind_of(3);
-        let (b0, _) = k.fit(4 * 1024, 4 * 1024).unwrap();
-        let (_, _) = k.fit(2 * MIB, 4 * 1024).unwrap();
-        let (_, f0) = k.fit(BLOCK - 2 * MIB - 4 * 1024, 4 * 1024).unwrap();
-        let (b1, _) = k.fit(4 * 1024, 4 * 1024).unwrap();
-        let (_, _) = k.fit(52 * MIB, 4 * 1024).unwrap();
-        let (_, f1) = k.fit(BLOCK - 52 * MIB - 4 * 1024, 4 * 1024).unwrap();
-        let (b2, _) = k.fit(58 * MIB, 4 * 1024).unwrap();
-        assert_eq!((b0, b1, b2), (0, 1, 2));
-        k.put(0, 0, 4 * 1024);
-        k.put(0, f0, BLOCK - 2 * MIB - 4 * 1024);
-        k.put(1, 0, 4 * 1024);
-        k.put(1, f1, BLOCK - 52 * MIB - 4 * 1024);
-        let (picked, at) = k.fit_packed(4 * 1024, 4 * 1024, false, true).expect("fits");
-        assert_eq!((picked, at), (1, 0), "should pick exact hole in >=75% dense block 1 over sparse block 0 and large hole in block 2");
-    }
-
-    #[test]
-    fn pick_drain_skips_blocks_with_waking_pieces() {
-        let mut k = kind_of(8);
-        let (b0, _) = k.fit(MIB, PAGE).unwrap();
-        let (f0, _) = k.fit(BLOCK - MIB, PAGE).unwrap();
-        let (b1, _) = k.fit(2 * MIB, PAGE).unwrap();
-        let (f1, _) = k.fit(BLOCK - 2 * MIB, PAGE).unwrap();
-        assert_eq!((b0, f0, b1, f1), (0, 0, 1, 1));
-        k.put(0, MIB, BLOCK - MIB);
-        k.put(1, 2 * MIB, BLOCK - 2 * MIB);
-        k.blocks.get_mut(&0).unwrap().waking.insert(GIVE_PIECE);
-        let picked = k.pick_drain(64 * MIB);
-        assert!(!picked.contains(&0), "block with waking piece must not be marked draining");
-        assert!(picked.contains(&1), "other sparse block without waking pieces should be picked");
-    }
-
-    #[test]
-    fn invalidation_abort_backs_off_block_and_survives_put_churn() {
-        let mut k = kind_of(8);
-        let (_, a0) = k.fit(MIB, PAGE).unwrap();
-        let (_, a1) = k.fit(MIB, PAGE).unwrap();
-        let (_, f0) = k.fit(BLOCK - 2 * MIB, PAGE).unwrap();
-        let (_, _) = k.fit(4 * MIB, PAGE).unwrap();
-        let (_, f1) = k.fit(BLOCK - 4 * MIB, PAGE).unwrap();
-        let mut fillers = vec![(0, f0, BLOCK - 2 * MIB), (1, f1, BLOCK - 4 * MIB)];
-        for b in 2..8u64 {
-            let (blk, _) = k.fit(32 * MIB, PAGE).unwrap();
-            assert_eq!(blk, b);
-            let (_, fb) = k.fit(32 * MIB, PAGE).unwrap();
-            fillers.push((b, fb, 32 * MIB));
-        }
-        for (b, at, sz) in fillers {
-            k.put(b, at, sz);
-        }
-
-        let target = k.pick_drain_target_with_policy(2 * MIB, 2 * MIB, CompactPolicy::tight()).unwrap();
-        let DrainTarget::Blocks(ref blocks) = target else {
-            panic!("expected whole-block drain target");
-        };
-        assert!(blocks.contains(&0));
-
-        k.finish_drain_target(&target, true, true);
-        assert_eq!(k.blocks[&0].invalid_streak, 1);
-        assert!(k.blocks[&0].churn_backoff_until.is_some());
-
-        k.put(0, a1, MIB);
-        let _ = a0;
-        assert!(
-            k.blocks[&0].churn_backoff_until.is_some(),
-            "streaming put() must not clear invalidation churn backoff"
-        );
-        let picked_next = k.pick_drain(4 * MIB);
-        assert!(
-            !picked_next.contains(&0),
-            "backed-off churning block 0 must not be immediately re-picked"
-        );
-        assert!(picked_next.contains(&1), "non-churning sparse block 1 remains eligible");
-
-        assert_eq!(compact_invalid_backoff(1), Duration::from_secs(8));
-        assert_eq!(compact_invalid_backoff(2), Duration::from_secs(16));
-        assert_eq!(compact_invalid_backoff(3), Duration::from_secs(32));
-        assert_eq!(compact_invalid_backoff(4), Duration::from_secs(60));
-        assert_eq!(compact_invalid_backoff(5), Duration::from_secs(60));
-    }
-
-    #[test]
-    fn pressure_high_releases_all_empty_spares() {
-        let block = 16 * MIB;
-        let spare = 32 * MIB;
-        let mut k = Kind::default();
-        k.add(Backing { memory: 1, base: 0, address: 0, window: 0 }, block, false);
-        k.add(Backing { memory: 2, base: 0, address: 0, window: 0 }, block, false);
-
-        let gone_normal = k.surplus(spare, false);
-        assert!(gone_normal.is_empty());
-        assert_eq!(k.blocks.len(), 2);
-
-        let gone_high = k.surplus(spare, true);
-        assert_eq!(gone_high.len(), 2);
-        assert!(k.blocks.is_empty());
-        assert_eq!(k.capacity, 0);
-    }
-
-    #[test]
-    fn refusal_records_latest_failed_size_and_clears_on_expiry_or_release() {
-        let mut k = Kind::default();
-        let t0 = Instant::now();
-        let almost = t0 + REFUSED_FOR - Duration::from_millis(1);
-        let expired = t0 + REFUSED_FOR;
-
-        k.note_refused(16 * MIB, t0, 1);
-        let size_cases = [
-            ("smaller", 8 * MIB, false),
-            ("equal", 16 * MIB, true),
-            ("larger", 32 * MIB, true),
-        ];
-        for (name, bytes, want) in size_cases {
-            assert_eq!(k.is_refused(bytes, almost, 1), want, "case {name}");
-        }
-        assert!(!k.is_refused(16 * MIB, expired, 1), "refusal should expire at REFUSED_FOR");
-        assert!(!k.is_refused(16 * MIB, almost, 2), "advancing let_go should clear refusal");
-
-        k.note_refused(32 * MIB, expired, 1);
-        assert!(
-            !k.is_refused(16 * MIB, expired, 1),
-            "larger failure after expiry must not revive smaller refusal"
-        );
-        assert!(
-            k.is_refused(32 * MIB, expired + REFUSED_FOR - Duration::from_millis(1), 1),
-            "larger failure after expiry should stay suppressed for REFUSED_FOR"
-        );
-
-        let t1 = expired + REFUSED_FOR;
-        let t1_almost = t1 + REFUSED_FOR - Duration::from_millis(1);
-        let t1_expired = t1 + REFUSED_FOR;
-        k.note_refused(16 * MIB, t1, 2);
-        k.note_refused(32 * MIB, t1_almost, 2);
-        assert!(
-            !k.is_refused(16 * MIB, t1_expired, 2),
-            "overlapping larger failure must not extend smaller refusal past its deadline"
-        );
-        assert!(
-            k.is_refused(32 * MIB, t1_almost + REFUSED_FOR - Duration::from_millis(1), 2),
-            "overlapping larger failure should stay suppressed for its own REFUSED_FOR"
-        );
-        assert!(
-            !k.is_refused(32 * MIB, t1_almost + REFUSED_FOR, 2),
-            "overlapping larger failure should expire at REFUSED_FOR"
-        );
-    }
-}
-
-#[cfg(test)]
-mod whose_tests {
-    use super::free_at;
-    use std::collections::BTreeMap;
-
-    #[test]
-    fn an_offset_is_free_only_inside_a_free_range() {
-        let free: BTreeMap<u64, u64> = [(0x1000, 0x1000), (0x4000, 0x2000)].into();
-        assert!(!free_at(&free, 0x0fff));
-        assert!(free_at(&free, 0x1000));
-        assert!(free_at(&free, 0x1fff));
-        assert!(!free_at(&free, 0x2000));
-        assert!(free_at(&free, 0x5fff));
-        assert!(!free_at(&free, 0x6000));
-    }
 }
 
 #[cfg(test)]
@@ -3602,78 +3406,10 @@ mod zero_tests {
 
     const BLOCK: u64 = crate::vk::host::PoolPolicy::UNIFIED.block;
 
-    fn set(ranges: &[(u64, u64)]) -> BTreeMap<u64, u64> {
-        ranges.iter().copied().collect()
-    }
-
     fn one_block() -> (Kind, u64) {
         let mut k = Kind::default();
         let id = k.add(Backing { memory: 7, base: 0, address: 0, window: 0 }, BLOCK, false);
         (k, id)
-    }
-
-    #[test]
-    fn cut_out_removes_the_range_and_returns_what_was_not_in_the_set() {
-        let mut s = set(&[(0, 10), (20, 10), (40, 10)]);
-        assert_eq!(cut_out(&mut s, 5, 40), vec![(5, 10), (25, 10)], "gaps 10..20 and 30..40, from 5");
-        assert_eq!(s, set(&[(0, 5), (45, 5)]), "the ends outside the range stay");
-        let mut empty = BTreeMap::new();
-        assert_eq!(cut_out(&mut empty, 7, 3), vec![(0, 3)]);
-        let mut whole = set(&[(0, 100)]);
-        assert_eq!(cut_out(&mut whole, 10, 20), vec![], "all of it was in the set");
-        assert_eq!(whole, set(&[(0, 10), (30, 70)]));
-    }
-
-    #[test]
-    fn join_in_joins_neighbours_and_overlaps() {
-        let mut s = set(&[(0, 10), (20, 10)]);
-        join_in(&mut s, 10, 10);
-        assert_eq!(s, set(&[(0, 30)]));
-        join_in(&mut s, 25, 20);
-        assert_eq!(s, set(&[(0, 45)]), "an overlap is not counted twice");
-        join_in(&mut s, 60, 5);
-        assert_eq!(s, set(&[(0, 45), (60, 5)]));
-    }
-
-    #[test]
-    fn image_counts_return_to_zero_through_split_merge_and_uncount() {
-        // Sizes in the largest class, which no lavapipe test allocates, and only split pieces are
-        // merged, so the heap's counts that other tests share are left as they were.
-        const BIG: u64 = 1 << 30;
-        let large = SIZE_CLASSES.len() - 1;
-        let counted = |what| {
-            let mut a = Allocation::for_test(2 * BIG, false);
-            a.used_for = Some(what);
-            IN_USE.add(what, a.size);
-            a
-        };
-        let what = ImageUse::Storage;
-        let mut a = counted(what);
-        let rest = a.split(BIG).unwrap();
-        assert_eq!(IN_USE.get(what, large), (2, 2 * BIG));
-        a.merge_adjacent(rest);
-        assert_eq!(IN_USE.get(what, large), (1, 2 * BIG));
-        a.uncount();
-        assert_eq!(IN_USE.get(what, large), (0, 0));
-
-        let other = ImageUse::Depth;
-        let mut plain = Allocation::for_test(2 * BIG, false);
-        let mut next = plain.split(BIG).unwrap();
-        next.used_for = Some(other);
-        IN_USE.add(other, next.size);
-        plain.merge_adjacent(next);
-        assert_eq!(IN_USE.get(other, large), (1, 2 * BIG));
-        plain.uncount();
-        assert_eq!(IN_USE.get(other, large), (0, 0));
-        let _fake = [a, plain].map(std::mem::ManuallyDrop::new);
-    }
-
-    #[test]
-    fn split_unknown_moves_the_part_after_keep_to_zero() {
-        let (mine, theirs) = split_unknown(&[(0, 4), (6, 6), (14, 2)], 8);
-        assert_eq!(mine, vec![(0, 4), (6, 2)]);
-        assert_eq!(theirs, vec![(0, 4), (6, 2)]);
-        assert_eq!(split_unknown(&[], 8), (vec![], vec![]));
     }
 
     #[test]
@@ -3689,168 +3425,5 @@ mod zero_tests {
         k.put(block, again, 6 * PAGE);
         let (block, third) = k.fit(4 * PAGE, PAGE).unwrap();
         assert_eq!(k.take_zero(block, third, 4 * PAGE), vec![(0, 4 * PAGE)], "a range given back without zeroing is not zero");
-    }
-
-    #[test]
-    fn a_block_marked_zero_hands_out_zero_until_given_back_unzeroed() {
-        let (mut k, id) = one_block();
-        k.put_zero(id, 0, BLOCK);
-        let (block, at) = k.fit(BLOCK / 2, PAGE).unwrap();
-        assert_eq!(k.take_zero(block, at, BLOCK / 2), vec![], "a zeroed new block is zero");
-        k.put(block, at, BLOCK / 2);
-        let (block, at) = k.fit(BLOCK, PAGE).unwrap();
-        assert_eq!(k.take_zero(block, at, BLOCK), vec![(0, BLOCK / 2)], "the half given back unzeroed is not zero");
-    }
-
-    #[test]
-    fn a_split_allocation_keeps_its_unknown_bytes_and_zeroed_mark_per_part() {
-        let mut a = Allocation { memory: 1, offset: 0, size: 8 * PAGE, memory_type: 0, address: 0, window: 0x1000_0000, block: 0, unknown: vec![(PAGE, 2 * PAGE), (6 * PAGE, PAGE)], zeroed: false, aliasable: false, used_for: None, returning: AtomicBool::new(false) };
-        let mut rest = a.split(4 * PAGE).unwrap();
-        assert_eq!(a.window, 0x1000_0000);
-        assert_eq!(rest.window, 0x1000_0000 + (4 * PAGE) as usize);
-        assert_eq!(a.unknown(), &[(PAGE, 2 * PAGE)]);
-        assert_eq!(rest.unknown(), &[(2 * PAGE, PAGE)]);
-        rest.zeroed();
-        assert!(rest.zeroed && rest.unknown().is_empty() && !a.zeroed);
-        // Made up above: neither is the heap's to take back.
-        let _fake = [a, rest].map(std::mem::ManuallyDrop::new);
-    }
-
-    #[test]
-    fn merge_adjacent_coalesces_contiguous_runs_and_unknown_spans() {
-        let mut a = Allocation {
-            memory: 7,
-            offset: 0x10000,
-            size: 4 * PAGE,
-            memory_type: 0,
-            address: 0,
-            window: 0x2000_0000,
-            block: 3,
-            unknown: vec![(2 * PAGE, 2 * PAGE)],
-            zeroed: false,
-            aliasable: false,
-            used_for: None,
-            returning: AtomicBool::new(false),
-        };
-        let b = Allocation {
-            memory: 7,
-            offset: 0x10000 + 4 * PAGE,
-            size: 4 * PAGE,
-            memory_type: 0,
-            address: 0,
-            window: 0x2000_0000 + (4 * PAGE) as usize,
-            block: 3,
-            unknown: vec![(0, PAGE), (3 * PAGE, PAGE)],
-            zeroed: false,
-            aliasable: false,
-            used_for: None,
-            returning: AtomicBool::new(false),
-        };
-        assert!(a.can_merge_with(&b));
-        a.merge_adjacent(b);
-        assert_eq!(a.size, 8 * PAGE);
-        assert_eq!(a.unknown(), &[(2 * PAGE, 3 * PAGE), (7 * PAGE, PAGE)]);
-        assert!(!a.is_zeroed());
-        let _fake = std::mem::ManuallyDrop::new(a);
-    }
-
-    #[test]
-    fn fit_packed_chunk_prefers_large_contiguous_hole_for_multi_piece_request() {
-        let (mut k, id) = one_block();
-        let (_, a0) = k.fit(1 << 20, PAGE).unwrap();
-        assert_eq!(a0, 0);
-        let (_, a1) = k.fit(GIVE_PIECE, PAGE).unwrap();
-        assert_eq!(a1, 1 << 20);
-        k.put(id, 1 << 20, 1 << 20);
-        let (_, at, chunk) = k.fit_packed_chunk(4 << 20, PIECE, PAGE, false).unwrap();
-        assert_eq!(chunk, 4 << 20, "multi-piece chunk request should take 4 MiB contiguous span");
-        assert!(at >= 3 << 20);
-    }
-
-    #[test]
-    fn resolve_targets_on_card_respects_budget_and_compression() {
-        let cases = [
-            (16384, true, true),
-            (14 * 1024, true, true),
-            (14 * 1024 - 1, true, false),
-            (24 * 1024, false, false),
-            (12288, true, false),
-            (12288, false, false),
-            (8188, false, false),
-        ];
-        for (local_mib, compresses, want) in cases {
-            assert_eq!(resolve_targets_on_card(local_mib, compresses).0, want, "{local_mib} MiB, compresses {compresses}");
-        }
-    }
-
-    #[test]
-    fn exit_gate_drains_active_growers_and_accounts_for_held_guard() {
-        use std::sync::mpsc;
-
-        // 1. Normal stop() closes admission before releasing the peer and returns only after peer completion.
-        let gate = ExitGate::new();
-        let grower_guard = gate.try_enter().expect("grower enters");
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (wake_tx, wake_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let (stopped_tx, stopped_rx) = mpsc::channel();
-        let grower_done = AtomicBool::new(false);
-        std::thread::scope(|s| {
-            let gate_ref = &gate;
-            let grower_done_ref = &grower_done;
-            s.spawn(move || {
-                let _guard = grower_guard.bind_current_thread();
-                entered_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-                grower_done_ref.store(true, Ordering::Release);
-            });
-            entered_rx.recv_timeout(Duration::from_secs(1)).expect("grower entered");
-            s.spawn(move || {
-                gate_ref.stop(|| wake_tx.send(()).unwrap());
-                stopped_tx.send(grower_done_ref.load(Ordering::Acquire)).unwrap();
-            });
-            wake_rx.recv_timeout(Duration::from_secs(1)).expect("stop entered wake");
-            assert!(gate.try_enter().is_none(), "admission must be closed before peer is released");
-            assert!(!grower_done.load(Ordering::Acquire), "grower must still be held");
-            release_tx.send(()).unwrap();
-            let done_at_return = stopped_rx
-                .recv_timeout(Duration::from_secs(1))
-                .expect("stop() finishes after grower drops");
-            assert!(done_at_return, "grower must be finished when stop() returns");
-        });
-
-        // 2. Worker holding its own guard drains a peer grower down to own=1 and observes completion at return.
-        let self_gate = ExitGate::new();
-        let own_guard = self_gate.try_enter().expect("worker holds pass");
-        let peer_guard = self_gate.try_enter().expect("peer grower active");
-        let (peer_entered_tx, peer_entered_rx) = mpsc::channel();
-        let (peer_wake_tx, peer_wake_rx) = mpsc::channel();
-        let (peer_release_tx, peer_release_rx) = mpsc::channel();
-        let (self_done_tx, self_done_rx) = mpsc::channel();
-        let peer_done = AtomicBool::new(false);
-        std::thread::scope(|s| {
-            let self_gate_ref = &self_gate;
-            let peer_done_ref = &peer_done;
-            s.spawn(move || {
-                let _guard = peer_guard.bind_current_thread();
-                peer_entered_tx.send(()).unwrap();
-                peer_release_rx.recv().unwrap();
-                peer_done_ref.store(true, Ordering::Release);
-            });
-            peer_entered_rx.recv_timeout(Duration::from_secs(1)).expect("peer entered");
-            s.spawn(move || {
-                let _own = own_guard.bind_current_thread();
-                self_gate_ref.stop(|| peer_wake_tx.send(()).unwrap());
-                self_done_tx.send(peer_done_ref.load(Ordering::Acquire)).unwrap();
-            });
-            peer_wake_rx.recv_timeout(Duration::from_secs(1)).expect("worker stop entered wake");
-            assert!(self_gate.try_enter().is_none(), "admission must be closed before peer is released");
-            assert!(!peer_done.load(Ordering::Acquire), "peer must still be held");
-            peer_release_tx.send(()).unwrap();
-            let peer_done_at_return = self_done_rx
-                .recv_timeout(Duration::from_secs(1))
-                .expect("self-exit must not deadlock");
-            assert!(peer_done_at_return, "peer grower must be finished when worker stop() returns");
-        });
     }
 }

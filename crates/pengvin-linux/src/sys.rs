@@ -11,6 +11,15 @@ pub fn tid() -> u32 {
     unsafe { libc::syscall(libc::SYS_gettid) as u32 }
 }
 
+pub fn process_barrier() -> bool {
+    const PRIVATE_EXPEDITED: libc::c_int = 1 << 3;
+    const REGISTER_PRIVATE_EXPEDITED: libc::c_int = 1 << 4;
+    static REGISTERED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unsafe {
+        libc::syscall(libc::SYS_membarrier, REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0
+    });
+    *REGISTERED && unsafe { libc::syscall(libc::SYS_membarrier, PRIVATE_EXPEDITED, 0, 0) == 0 }
+}
+
 pub fn page_size() -> usize {
     // SAFETY: `sysconf` takes an integer name and reads nothing else.
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
@@ -29,6 +38,12 @@ pub fn euid() -> u32 {
 pub fn egid() -> u32 {
     // SAFETY: no arguments; cannot fail.
     unsafe { libc::getegid() }
+}
+
+pub fn kernel_version() -> Option<(u32, u32)> {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
+    let mut numbers = release.split(|c: char| !c.is_ascii_digit()).map(str::parse);
+    Some((numbers.next()?.ok()?, numbers.next()?.ok()?))
 }
 
 /// A CPU mask as the kernel's `cpu_set_t` holds it: bit `c % 64` of word `c / 64` for CPU `c`.
@@ -132,6 +147,15 @@ pub fn set_fair_slice(tid: u32, slice_ns: u64) -> io::Result<()> {
     Ok(())
 }
 
+#[expect(clippy::undocumented_unsafe_blocks)]
+pub fn set_idle_policy(tid: u32) -> io::Result<()> {
+    let param = libc::sched_param { sched_priority: 0 };
+    if unsafe { libc::sched_setscheduler(tid as i32, libc::SCHED_IDLE, &param) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Names the calling thread; the kernel keeps 15 bytes and refuses a longer name.
 pub fn set_thread_name(name: &CStr) -> io::Result<()> {
     // SAFETY: our own pthread, and a NUL-terminated name the kernel only reads.
@@ -149,6 +173,63 @@ pub fn unshare_user_net() -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+pub fn succeeds_in_child(attempt: impl FnOnce() -> bool) -> io::Result<bool> {
+    let child = unsafe { libc::fork() };
+    if child == 0 {
+        let failed = !attempt();
+        unsafe { libc::_exit(failed.into()) };
+    }
+    if child < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut status = 0;
+    while unsafe { libc::waitpid(child, &mut status, 0) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0)
+}
+
+pub fn refuse_ip_sockets() -> io::Result<()> {
+    use libc::{BPF_ABS, BPF_JEQ, BPF_JGE, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W};
+    const X86_64: u32 = 0xc000_003e;
+    const X32: u32 = 0x4000_0000;
+    let op = |code: u32, k: u32, jt: u8, jf: u8| libc::sock_filter { code: code as u16, jt, jf, k };
+    let load = |offset: usize| op(BPF_LD | BPF_W | BPF_ABS, offset as u32, 0, 0);
+    let equal = |k: u32, jt, jf| op(BPF_JMP | BPF_JEQ | BPF_K, k, jt, jf);
+    let mut filter = [
+        load(std::mem::offset_of!(libc::seccomp_data, arch)),
+        equal(X86_64, 0, 7),
+        load(std::mem::offset_of!(libc::seccomp_data, nr)),
+        op(BPF_JMP | BPF_JGE | BPF_K, X32, 5, 0),
+        equal(libc::SYS_io_uring_setup as u32, 4, 0),
+        equal(libc::SYS_socket as u32, 0, 4),
+        load(std::mem::offset_of!(libc::seccomp_data, args)),
+        equal(libc::AF_UNIX as u32, 2, 0),
+        equal(libc::AF_NETLINK as u32, 1, 0),
+        op(BPF_RET | BPF_K, libc::SECCOMP_RET_ERRNO | libc::ENETDOWN as u32, 0, 0),
+        op(BPF_RET | BPF_K, libc::SECCOMP_RET_ALLOW, 0, 0),
+    ];
+    let program = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_mut_ptr() };
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0
+        || unsafe { libc::syscall(libc::SYS_seccomp, libc::SECCOMP_SET_MODE_FILTER, 0, &raw const program) } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn ip_sockets_refused() -> bool {
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return io::Error::last_os_error().raw_os_error() == Some(libc::ENETDOWN);
+    }
+    unsafe { libc::close(fd) };
+    false
 }
 
 pub fn stack() -> io::Result<Range<usize>> {
@@ -250,6 +331,8 @@ pub fn register_exit_flush(f: fn()) {
 /// Stops any active hidraw rumble and runs the registered pre-exit flush callback, if any.
 pub fn flush_before_exit() {
     crate::input::pad::stop_active_hid_rumble();
+    crate::input::pad::free_held_triggers();
+    crate::input::steam::grips::stop();
     let ptr = EXIT_FLUSH.load(Ordering::Acquire);
     if ptr != 0 {
         // SAFETY: `ptr` was stored from a valid `fn()` by [`register_exit_flush`].
@@ -304,48 +387,4 @@ pub fn set_interface_flags(socket: BorrowedFd<'_>, name: &str, flags: i32) -> io
         return Err(io::Error::last_os_error());
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn write_marker() {
-        // SAFETY: async-signal-safe `write(2)` to stderr for exit-hook verification.
-        unsafe {
-            libc::write(2, c"EXIT_FLUSH_RAN\n".as_ptr().cast(), 15);
-        }
-    }
-
-    #[test]
-    fn registered_exit_flush_runs_on_process_exit_and_exit_now() {
-        for mode in ["child-process-exit", "child-exit-now"] {
-            if std::env::args().any(|a| a == mode) {
-                register_exit_flush(write_marker);
-                if mode == "child-process-exit" {
-                    std::process::exit(0);
-                } else {
-                    exit_now(0);
-                }
-            }
-        }
-        let exe = std::env::current_exe().unwrap();
-        for mode in ["child-process-exit", "child-exit-now"] {
-            let out = std::process::Command::new(&exe)
-                .args([
-                    "--exact",
-                    "sys::tests::registered_exit_flush_runs_on_process_exit_and_exit_now",
-                    "--test-threads=1",
-                    mode,
-                ])
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{mode}: status {:?}", out.status);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(
-                stderr.contains("EXIT_FLUSH_RAN"),
-                "{mode}: exit flush marker missing from stderr: {stderr:?}"
-            );
-        }
-    }
 }

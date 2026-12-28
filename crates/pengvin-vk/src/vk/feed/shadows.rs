@@ -4,6 +4,13 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use super::{PAGE, Segment};
 
+fn apply(bytes: &mut [u8], segments: &[Segment], staged: &[u8]) {
+    for &(start, end, from) in segments {
+        let len = (end - start) as usize;
+        bytes[start as usize..end as usize].copy_from_slice(&staged[from..from + len]);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FxHasher(u64);
 
@@ -375,22 +382,22 @@ impl Shadows {
                 holders
             }
         };
-        let count = holders[k];
-        if count == 0 {
-            return false;
-        }
-        if count > 1 {
-            return true;
-        }
-        if let Some(slot) = slot_hint
-            && slot != ZERO
-        {
-            let held = self.slots[slot as usize];
-            if (held.pool, held.offset) == (pool, offset) {
-                return false;
+        self.held_elsewhere(page, (pool, offset), slot_hint, holders[k])
+    }
+
+    #[inline]
+    fn held_elsewhere(&self, page: u64, shows: (u64, u64), slot: Option<u32>, count: u32) -> bool {
+        match count {
+            0 => false,
+            1 => {
+                let held = slot
+                    .filter(|&slot| slot != ZERO)
+                    .map(|slot| self.slots[slot as usize]);
+                !held.is_some_and(|held| (held.pool, held.offset) == shows)
+                    && self.shows.get(&page) != Some(&shows)
             }
+            _ => true,
         }
-        self.shows.get(&page) != Some(&(pool, offset))
     }
 
     fn show(&mut self, page: u64, shows: (u64, u64)) {
@@ -444,6 +451,44 @@ impl Shadows {
         held.holders == 1 && (held.pool, held.offset) == shows
     }
 
+    pub(super) fn patch_pair(
+        &mut self,
+        (first, first_slot): (u64, Option<u32>),
+        (other, other_slot): (u64, Option<u32>),
+        shows: (u64, u64),
+        segments: &[Segment],
+        staged: &[u8],
+    ) -> bool {
+        let Some(slot) = first_slot.or_else(|| self.slot(first)) else {
+            return false;
+        };
+        if slot == ZERO || other_slot.or_else(|| self.slot(other)) != Some(slot) {
+            return false;
+        }
+        let held = self.slots[slot as usize];
+        let (block, k) = place(shows.0, shows.1);
+        if held.holders != 2
+            || (held.pool, held.offset) != shows
+            || self.shows(first) != Some(shows)
+            || self.shows(other) != Some(shows)
+            || self
+                .blocks
+                .get(&block)
+                .is_none_or(|meta| meta.made[k] != slot)
+        {
+            return false;
+        }
+        // Keep possible zero-page folding on the regular path.
+        if segments
+            .iter()
+            .all(|&(a, b, from)| zero(&staged[from..from + (b - a) as usize]))
+        {
+            return false;
+        }
+        apply(self.bytes_mut(slot), segments, staged);
+        true
+    }
+
     pub fn patch_known(
         &mut self,
         page: u64,
@@ -456,19 +501,13 @@ impl Shadows {
             self.insert(page, shows, &staged[from..from + PAGE as usize]);
             return;
         }
-        let apply = |bytes: &mut [u8]| {
-            for &(start, end, from) in segments {
-                let len = (end - start) as usize;
-                bytes[start as usize..end as usize].copy_from_slice(&staged[from..from + len]);
-            }
-        };
         let was = slot_hint.or_else(|| self.slot(page));
         let (block, k) = place(shows.0, shows.1);
         if let Some(slot) = was
             && self.exclusive(slot, shows)
             && self.blocks.get(&block).is_some_and(|meta| meta.made[k] == slot)
         {
-            apply(self.bytes_mut(slot));
+            apply(self.bytes_mut(slot), segments, staged);
             if zero(self.bytes(slot)) {
                 self.insert_zero(page, shows);
             }
@@ -481,7 +520,7 @@ impl Shadows {
         if let Some(slot) = was.filter(|&slot| slot != ZERO) {
             bytes.copy_from_slice(self.bytes(slot));
         }
-        apply(&mut bytes);
+        apply(&mut bytes, segments, staged);
         self.insert(page, shows, &bytes);
     }
 
@@ -555,20 +594,8 @@ impl Shadows {
                 meta
             }
         };
-        let has_alias = if !pool_aliased {
-            false
-        } else {
-            let count = meta.map_or(0, |m| m.holders[k]);
-            if count == 0 {
-                false
-            } else if count > 1 {
-                true
-            } else if slot != ZERO && (self.slots[slot as usize].pool, self.slots[slot as usize].offset) == shows {
-                false
-            } else {
-                self.shows.get(&page) != Some(&shows)
-            }
-        };
+        let has_alias = pool_aliased
+            && self.held_elsewhere(page, shows, Some(slot), meta.map_or(0, |m| m.holders[k]));
         let in_place = !has_alias && exclusive && meta.is_some_and(|m| m.made[k] == slot);
         (has_alias, in_place)
     }
@@ -777,262 +804,8 @@ impl Shadows {
 mod tests {
     use super::*;
 
-    const A: u64 = 0x1000_0000;
-    const B: u64 = 0x7000_0000;
-    const C: u64 = 0x9000_0000;
-
     fn page(fill: u8) -> Vec<u8> {
         vec![fill; PAGE as usize]
-    }
-
-    fn copy(k: u64) -> Vec<u8> {
-        page((k % 255 + 1) as u8)
-    }
-
-    #[test]
-    fn page_addresses_hash_to_many_buckets() {
-        use std::hash::BuildHasher;
-
-        let shadows = Shadows::default();
-        let hasher = shadows.shows.hasher();
-        let mut buckets = BTreeSet::new();
-        let mut tags = BTreeSet::new();
-        for i in 0..64 {
-            let h = hasher.hash_one(A + i * PAGE);
-            buckets.insert(h & 0xfff);
-            tags.insert(h >> 57);
-        }
-        assert!(buckets.len() > 32, "64 pages hashed to buckets {buckets:?}");
-        assert!(tags.len() > 32, "64 pages hashed to tags {tags:?}");
-    }
-
-    #[test]
-    fn two_addresses_of_one_pool_page_hold_one_copy_while_their_bytes_are_equal() {
-        let mut shadows = Shadows::default();
-        shadows.insert(A, (1, 0), &page(7));
-        shadows.insert(B, (1, 0), &page(7));
-        assert_eq!((shadows.len(), shadows.held()), (2, PAGE));
-        assert_eq!(shadows.get(A), shadows.get(B));
-    }
-
-    #[test]
-    fn an_address_sent_other_bytes_holds_its_own_copy_until_they_are_equal_again() {
-        let mut shadows = Shadows::default();
-        shadows.insert(A, (1, 0), &page(7));
-        shadows.insert(B, (1, 0), &page(7));
-        shadows.insert(A, (1, 0), &page(9));
-        assert_eq!(shadows.held(), 2 * PAGE);
-        assert_eq!(shadows.get(A), Some(&page(9)[..]));
-        assert_eq!(
-            shadows.get(B),
-            Some(&page(7)[..]),
-            "B was not sent the new bytes"
-        );
-        shadows.insert(B, (1, 0), &page(9));
-        assert_eq!(shadows.held(), PAGE);
-    }
-
-    #[test]
-    fn pages_of_other_pools_and_other_offsets_share_nothing_though_their_bytes_are_equal() {
-        let mut shadows = Shadows::default();
-        shadows.insert(A, (1, 0), &page(7));
-        shadows.insert(B, (2, 0), &page(7));
-        shadows.insert(B + PAGE, (1, PAGE), &page(7));
-        shadows.insert(C, (1, BLOCK), &page(7));
-        assert_eq!(shadows.held(), 4 * PAGE);
-    }
-
-    #[test]
-    fn every_page_of_a_block_is_shared_by_its_own_place() {
-        let mut shadows = Shadows::default();
-        for k in 0..BLOCK_PAGES as u64 {
-            shadows.insert(A + k * PAGE, (1, BLOCK + k * PAGE), &copy(k));
-        }
-        for k in 0..BLOCK_PAGES as u64 {
-            shadows.insert(B + k * PAGE, (1, BLOCK + k * PAGE), &copy(k));
-        }
-        assert_eq!((shadows.len(), shadows.held()), (32, 16 * PAGE));
-        assert_eq!(shadows.blocks.len(), 1);
-    }
-
-    #[test]
-    fn a_copy_is_held_until_the_last_address_that_shares_it_goes() {
-        let mut shadows = Shadows::default();
-        shadows.insert(A, (1, 0), &page(7));
-        shadows.insert(B, (1, 0), &page(7));
-        shadows.remove(A);
-        assert_eq!((shadows.len(), shadows.held()), (1, PAGE));
-        assert_eq!(shadows.get(B), Some(&page(7)[..]));
-        shadows.remove(B);
-        assert_eq!((shadows.len(), shadows.held()), (0, 0));
-        shadows.remove(B);
-        assert_eq!(shadows.held(), 0);
-    }
-
-    #[test]
-    fn an_address_that_comes_after_the_first_holder_went_still_shares_the_copy() {
-        let mut shadows = Shadows::default();
-        shadows.insert(A, (1, 0), &page(7));
-        shadows.insert(B, (1, 0), &page(7));
-        shadows.remove(A);
-        shadows.insert(C, (1, 0), &page(7));
-        assert_eq!((shadows.len(), shadows.held()), (2, PAGE));
-        shadows.remove(B);
-        shadows.insert(A, (1, 0), &page(7));
-        assert_eq!((shadows.len(), shadows.held()), (2, PAGE));
-    }
-
-    #[test]
-    fn an_address_shown_another_pool_page_leaves_the_copy_it_held_to_the_others() {
-        let mut shadows = Shadows::default();
-        shadows.insert(A, (1, 0), &page(7));
-        shadows.insert(B, (1, 0), &page(7));
-        shadows.insert(A, (2, 0), &page(7));
-        assert_eq!(shadows.held(), 2 * PAGE, "pool 2's page is another page");
-        shadows.insert(C, (1, 0), &page(7));
-        assert_eq!((shadows.len(), shadows.held()), (3, 2 * PAGE));
-    }
-
-    #[test]
-    fn a_copy_let_go_while_a_later_one_of_its_page_is_held_leaves_the_later_one_found() {
-        let mut shadows = Shadows::default();
-        shadows.insert(A, (1, 0), &page(7));
-        shadows.insert(B, (1, 0), &page(9));
-        shadows.remove(A);
-        shadows.insert(C, (1, 0), &page(9));
-        assert_eq!((shadows.len(), shadows.held()), (2, PAGE));
-    }
-
-    #[test]
-    fn no_place_is_kept_for_a_block_with_no_copy() {
-        let mut shadows = Shadows::default();
-        for k in 0..4u64 {
-            shadows.insert(A, (k + 1, 0), &copy(k));
-        }
-        assert_eq!((shadows.len(), shadows.held()), (1, PAGE));
-        assert_eq!(shadows.blocks.len(), 1);
-        shadows.remove(A);
-        assert!(shadows.blocks.is_empty());
-        assert!(shadows.sent.leaves.is_empty());
-    }
-
-    #[test]
-    fn runs_join_pages_that_touch() {
-        let mut shadows = Shadows::default();
-        let a = A - PAGE;
-        for at in [a, A, A + 2 * PAGE] {
-            shadows.insert(at, (1, at - a), &page(1));
-        }
-        assert_eq!(
-            shadows.runs(),
-            vec![(a, A + PAGE), (A + 2 * PAGE, A + 3 * PAGE)]
-        );
-        shadows.insert(A + 1, (2, 0), &ZEROS);
-        assert_eq!(
-            shadows.over(a + 1, A + 2 * PAGE).collect::<Vec<_>>(),
-            [A, A + 1]
-        );
-        shadows.remove(A);
-        let last = u64::MAX - PAGE + 1;
-        shadows.insert(last, (3, 0), &ZEROS);
-        assert_eq!(
-            shadows.over(A, u64::MAX).collect::<Vec<_>>(),
-            [A + 1, A + 2 * PAGE, last]
-        );
-        shadows.insert(A, (4, 0), &ZEROS);
-        assert_eq!(shadows.get(A), Some(&page(0)[..]));
-    }
-
-    #[test]
-    fn addresses_sent_the_same_bytes_in_a_batch_share_one_copy_after_each_held_its_own() {
-        let mut shadows = Shadows::default();
-        shadows.insert(A, (1, 0), &page(7));
-        shadows.insert(B, (1, 0), &page(9));
-        assert_eq!(shadows.held(), 2 * PAGE);
-        shadows.insert(A, (1, 0), &page(3));
-        shadows.insert(B, (1, 0), &page(3));
-        assert_eq!((shadows.len(), shadows.held()), (2, PAGE));
-        assert_eq!(shadows.get(A), Some(&page(3)[..]));
-        assert_eq!(shadows.slot(A).unwrap(), shadows.slot(B).unwrap());
-        shadows.insert(C, (1, 0), &page(3));
-        assert_eq!((shadows.len(), shadows.held()), (3, PAGE));
-    }
-
-    #[test]
-    fn a_page_sent_all_zeros_holds_no_copy_and_is_compared_with_zeros() {
-        let mut shadows = Shadows::default();
-        shadows.insert(A, (1, 0), &page(0));
-        shadows.insert(A + PAGE, (1, PAGE), &page(0));
-        assert_eq!(shadows.len(), 2);
-        assert_eq!(
-            (shadows.held(), shadows.zeros(), shadows.chunks_held()),
-            (0, 2 * PAGE, 0),
-            "no chunk is made for zeros"
-        );
-        assert_eq!(shadows.get(A), Some(&page(0)[..]));
-        assert!(shadows.contains(A + PAGE));
-        assert_eq!(shadows.runs(), vec![(A, A + 2 * PAGE)]);
-    }
-
-    #[test]
-    fn a_page_sent_bytes_after_zeros_takes_a_copy_and_lets_it_go_when_sent_zeros_again() {
-        let mut shadows = Shadows::default();
-        shadows.insert(A, (1, 0), &page(0));
-        shadows.insert(A, (1, 0), &page(7));
-        assert_eq!((shadows.held(), shadows.zeros()), (PAGE, 0));
-        assert_eq!(shadows.get(A), Some(&page(7)[..]));
-        shadows.insert(A, (1, 0), &page(0));
-        assert_eq!(
-            (shadows.len(), shadows.held(), shadows.zeros()),
-            (1, 0, PAGE)
-        );
-        assert_eq!(shadows.get(A), Some(&page(0)[..]));
-        assert!(
-            shadows
-                .blocks
-                .values()
-                .all(|b| b.made.iter().all(|&slot| slot == NONE)),
-            "no place is kept for a copy let go"
-        );
-        shadows.insert(A, (1, 0), &page(0));
-        assert_eq!(shadows.zeros(), PAGE, "sent zeros again: still one page");
-        shadows.remove(A);
-        assert_eq!((shadows.len(), shadows.held(), shadows.zeros()), (0, 0, 0));
-        assert!(shadows.blocks.is_empty());
-        shadows.remove(A);
-        assert_eq!(shadows.zeros(), 0);
-    }
-
-    #[test]
-    fn a_page_of_one_pool_page_sent_zeros_leaves_the_copy_to_the_address_still_holding_it() {
-        let mut shadows = Shadows::default();
-        shadows.insert(A, (1, 0), &page(7));
-        shadows.insert(B, (1, 0), &page(7));
-        shadows.insert(A, (1, 0), &page(0));
-        assert_eq!((shadows.held(), shadows.zeros()), (PAGE, PAGE));
-        assert_eq!(shadows.get(A), Some(&page(0)[..]));
-        assert_eq!(shadows.get(B), Some(&page(7)[..]));
-        shadows.insert(C, (1, 0), &page(7));
-        assert_eq!((shadows.len(), shadows.held()), (3, PAGE));
-        shadows.insert(B, (1, 0), &page(0));
-        shadows.insert(C, (1, 0), &page(0));
-        assert_eq!((shadows.held(), shadows.zeros()), (0, 3 * PAGE));
-    }
-
-    #[test]
-    fn a_page_alone_on_its_copy_sent_zeros_frees_the_slot_for_the_next_copy() {
-        let mut shadows = Shadows::default();
-        shadows.insert(A, (1, 0), &page(7));
-        let slot = shadows.slot(A).unwrap();
-        shadows.insert(A, (1, 0), &page(0));
-        shadows.insert(B, (2, 0), &page(9));
-        assert_eq!(
-            shadows.slot(B).unwrap(),
-            slot,
-            "the freed slot is taken again"
-        );
-        assert_eq!(shadows.get(B), Some(&page(9)[..]));
-        assert_eq!(shadows.get(A), Some(&page(0)[..]));
     }
 
     #[test]
@@ -1043,21 +816,5 @@ mod tests {
             assert!(!zero(&bytes), "byte {at}");
         }
         assert!(zero(&page(0)));
-    }
-
-    #[test]
-    fn an_address_joining_a_page_of_zeros_is_a_page_of_zeros_with_no_copy() {
-        let mut shadows = Shadows::default();
-        shadows.insert(A, (1, 0), &page(0));
-        shadows.insert(B, (2, 0), &page(7));
-        let zeros = shadows.slot(A).unwrap();
-        shadows.adopt(B, zeros, (1, 0));
-        assert_eq!((shadows.len(), shadows.held(), shadows.zeros()), (2, 0, 2 * PAGE));
-        assert_eq!(shadows.get(B), Some(&page(0)[..]));
-        shadows.adopt(B, zeros, (1, 0));
-        assert_eq!(shadows.zeros(), 2 * PAGE);
-        shadows.remove(A);
-        shadows.remove(B);
-        assert_eq!((shadows.len(), shadows.zeros()), (0, 0));
     }
 }

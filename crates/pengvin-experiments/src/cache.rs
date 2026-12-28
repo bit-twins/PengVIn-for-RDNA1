@@ -28,6 +28,10 @@ fn sets() -> impl Iterator<Item = PathBuf> {
         })
 }
 
+fn directory(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|m| m.is_dir())
+}
+
 fn bytes(path: &Path) -> u64 {
     use std::os::unix::fs::MetadataExt;
     let mut pending = vec![path.to_path_buf()];
@@ -54,7 +58,7 @@ fn disposable() -> Result<Vec<PathBuf>> {
         let name = item.file_name();
         let Some(name) = name.to_str() else { continue; };
         let path = item.path();
-        if matches!(name, "builds" | "shader-sets" | "radv")
+        if matches!(name, "builds" | "shader-sets" | "radv" | "nvk")
             || (name.strip_prefix(".tmp").is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
                 && path.join("base.tar").is_file() && path.join("source.diff").is_file())
         {
@@ -90,7 +94,7 @@ pub fn driver_bytes(path: &Path) -> Option<u64> {
         "PengVIn/mesa",
     ] {
         let dir = path.join(name);
-        if dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        if directory(&dir) {
             size = Some(size.unwrap_or(0u64).saturating_add(bytes(&dir)));
         }
     }
@@ -122,7 +126,7 @@ fn evict() {
 fn stamps(source: &Path) -> Vec<(&'static str, [u8; 33])> {
     use std::io::Read;
     let dir = source.join("shader-objects");
-    if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+    if !directory(&dir) {
         return Vec::new();
     }
     ["first-uses.stamp", "precompile-complete.stamp"]
@@ -156,7 +160,7 @@ fn import(
     let mut remaining = 500_000usize;
     while let Some(relative) = pending.pop() {
         let dir = source.join(&relative);
-        if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        if !directory(&dir) {
             complete = false;
             continue;
         }
@@ -466,10 +470,10 @@ impl Locality {
         nvidia: bool,
         completed: usize,
     ) -> Estimate {
-        use crate::model::{Collector, Policy};
+        use crate::model::Policy;
         let study = &offer.experiment.settings;
         let plan = &offer.experiment.plan;
-        let remaining = &plan.sequence()[completed..];
+        let remaining = &plan.order[completed..];
         let snapshots = plan.builds();
         let variants = remaining.iter().copied().collect::<HashSet<_>>();
         let builds = variants
@@ -506,7 +510,7 @@ impl Locality {
         } else {
             passes * prep
         };
-        let drivers = study.radv.as_ref().map_or(0, |r| {
+        let drivers = study.mesa.as_ref().map_or(0, |r| {
             variants
                 .iter()
                 .map(|&i| r.key(i))
@@ -514,7 +518,7 @@ impl Locality {
                 .len() as u64
         });
         let seconds = builds as u64 * t.seconds("build", 120)
-            + drivers * t.seconds("radv", 600)
+            + drivers * t.seconds("driver", 600)
             + match study.scenario {
                 Scenario::Device => passes * t.seconds("device", 20),
                 Scenario::ShaderReplay if !study.timed() => {
@@ -529,7 +533,7 @@ impl Locality {
                 }
                 Scenario::Compilation => preparations,
                 _ => {
-                    let diagnostic = study.collect.contains(&Collector::Allocations);
+                    let diagnostic = study.diagnostic();
                     preparations
                         + remaining
                             .iter()

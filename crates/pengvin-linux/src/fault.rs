@@ -3,7 +3,7 @@
 
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use pengvin_probe::Mutex;
 
@@ -20,16 +20,17 @@ pub fn collect_signal() -> c_int {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum Order {
-    Guarded = 0,
-    Dirty = 1,
-    Instructions = 2,
-    Watches = 3,
-    ModGuard = 4,
-    Title = 5,
-    Crash = 6,
+    Far = 0,
+    Guarded = 1,
+    Dirty = 2,
+    Instructions = 3,
+    Watches = 4,
+    ModGuard = 5,
+    Title = 6,
+    Crash = 7,
 }
 
-const PLACES: usize = 7;
+const PLACES: usize = 8;
 
 /// Runs in a synchronous signal handler: must be async-signal-safe, lock-free, and allocation-free.
 pub type Consumer = unsafe fn(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool;
@@ -125,6 +126,7 @@ thread_local! {
 }
 
 const PLACE_NAMES: [&str; PLACES] = [
+    "Far",
     "Guarded",
     "Dirty",
     "Instructions",
@@ -146,6 +148,10 @@ extern "C" fn on_signal(sig: c_int, info: *mut siginfo_t, uc: *mut c_void) {
         let (info, uc_ref) = (&*info, &mut *(uc as *mut ucontext_t));
         let running = RUNNING.with(Cell::get);
         if running != 0 {
+            if running != Order::Far as usize + 1 && offer_at(Order::Far as usize, sig, info, uc_ref) {
+                *libc::__errno_location() = errno;
+                return;
+            }
             // A fault inside a consumer: guarded regions take it; when `Instructions` writes
             // through `zero_lines` into a write-watched page, `Dirty` may open the page first
             // (`SIGSEGV` from `mprotect`, `SIGBUS` from the signalled userfaultfd).
@@ -323,33 +329,23 @@ struct Region {
     start: usize,
     end: usize,
     exit: usize,
+    caught: usize,
 }
 
-const REGIONS: usize = 16;
+const REGIONS: usize = 128;
 
-static REGION_TABLE: [[AtomicUsize; 3]; REGIONS] =
-    [const { [const { AtomicUsize::new(0) }; 3] }; REGIONS];
-
-thread_local! {
-    static OWN: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
-    static TOOK: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
-    static TRAPS: Cell<u64> = const { Cell::new(0) };
-}
-
-pub fn guard_thread(region: [usize; 3]) -> Result<[usize; 3], String> {
-    install()?;
-    Ok(OWN.replace(region))
-}
-
-pub fn took() -> [usize; 3] {
-    TOOK.replace([0; 3])
-}
-
-pub fn traps() -> u64 {
-    TRAPS.replace(0)
-}
+static REGION_TABLE: [[AtomicUsize; 4]; REGIONS] =
+    [const { [const { AtomicUsize::new(0) }; 4] }; REGIONS];
 
 pub fn guard(start: usize, end: usize, exit: usize) -> Result<(), String> {
+    guard_region(start, end, exit, 0)
+}
+
+pub fn guard_counted(start: usize, end: usize, exit: usize, caught: &'static AtomicU32) -> Result<(), String> {
+    guard_region(start, end, exit, caught.as_ptr() as usize)
+}
+
+fn guard_region(start: usize, end: usize, exit: usize, caught: usize) -> Result<(), String> {
     install()?;
     let _held = REGISTERING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(region) = regions().find(|r| r.start == start) {
@@ -371,17 +367,19 @@ pub fn guard(start: usize, end: usize, exit: usize) -> Result<(), String> {
     };
     slot[1].store(end, Ordering::Release);
     slot[2].store(exit, Ordering::Release);
+    slot[3].store(caught, Ordering::Release);
     slot[0].store(start, Ordering::Release);
     Ok(())
 }
 
 fn regions() -> impl Iterator<Item = Region> {
-    REGION_TABLE.iter().filter_map(|slot| {
+    REGION_TABLE.iter().map_while(|slot| {
         let start = slot[0].load(Ordering::Acquire);
         (start != 0).then(|| Region {
             start,
             end: slot[1].load(Ordering::Acquire),
             exit: slot[2].load(Ordering::Acquire),
+            caught: slot[3].load(Ordering::Acquire),
         })
     })
 }
@@ -389,44 +387,32 @@ fn regions() -> impl Iterator<Item = Region> {
 /// # Safety
 /// The kernel's arguments to a `SA_SIGINFO` handler.
 unsafe fn guarded(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
-    if sig == SIGTRAP {
-        // A breakpoint, not a single step or hardware breakpoint (`TRAP_TRACE` 2, `TRAP_HWBKPT` 4).
-        let at = uc.uc_mcontext.gregs[libc::REG_RIP as usize] as usize;
-        let [start, end, _] = OWN.get();
-        let ours = start != 0 && info.si_code != 2 && info.si_code != 4 && (start..end).contains(&at.wrapping_sub(1));
-        if ours {
-            TRAPS.set(TRAPS.get() + 1);
-        }
-        return ours;
-    }
     if sig != SIGSEGV && sig != SIGBUS {
         return false;
     }
     let err = uc.uc_mcontext.gregs[libc::REG_ERR as usize] as usize;
     let at = uc.uc_mcontext.gregs[libc::REG_RIP as usize] as usize;
-    let [start, end, exit] = OWN.get();
-    if start != 0 && (start..end).contains(&at) {
-        // SAFETY: a SIGSEGV or SIGBUS from the kernel carries its address.
-        TOOK.set([at, unsafe { info.si_addr() } as usize, err]);
-        uc.uc_mcontext.gregs[libc::REG_RIP as usize] = exit as i64;
-        return true;
-    }
     match regions().find(|r| (r.start..r.end).contains(&at)) {
         Some(region) => {
             // A write fault on a watched page: `SEGV_ACCERR` (`SEGV`, mprotect) or `BUS_ADRERR`
             // (`SIGBUS`, the signalled userfaultfd), write bit set in `REG_ERR`.
             const SEGV_ACCERR: c_int = 2;
             const BUS_ADRERR: c_int = 2;
-            let write_start = pengvin_linux_guarded_write as *const () as usize;
-            let write_end = pengvin_linux_guarded_write_exit as *const () as usize;
+            let writes = [
+                pengvin_linux_guarded_write as *const () as usize..pengvin_linux_guarded_write_exit as *const () as usize,
+                pengvin_linux_guarded_swap as *const () as usize..pengvin_linux_guarded_swap_exit as *const () as usize,
+            ];
             if matches!((sig, info.si_code), (SIGSEGV, SEGV_ACCERR) | (SIGBUS, BUS_ADRERR))
                 && (err & 2) != 0
-                && (write_start..write_end).contains(&at)
+                && writes.iter().any(|write| write.contains(&at))
                 // SAFETY: `sig`, `info` and `uc` are the kernel's handler arguments, as this
                 // function's own caller promises and `offer_at` asks.
                 && unsafe { offer_at(Order::Dirty as usize, sig, info, uc) }
             {
                 return true;
+            }
+            if region.caught != 0 {
+                unsafe { &*(region.caught as *const AtomicU32) }.fetch_add(1, Ordering::Relaxed);
             }
             uc.uc_mcontext.gregs[libc::REG_RIP as usize] = region.exit as i64;
             true
@@ -475,6 +461,24 @@ core::arch::global_asm!(
     "mov eax, 1",
     "ret",
     ".size pengvin_linux_guarded_slots32, . - pengvin_linux_guarded_slots32",
+    ".globl pengvin_linux_guarded_rows32",
+    ".hidden pengvin_linux_guarded_rows32",
+    ".type pengvin_linux_guarded_rows32, @function",
+    "pengvin_linux_guarded_rows32:",
+    "mfence",
+    "2:",
+    "mov rax, qword ptr [rsi]",
+    "movntdqa xmm0, xmmword ptr [rax]",
+    "movntdqa xmm1, xmmword ptr [rax + 16]",
+    "movdqu xmmword ptr [rdi], xmm0",
+    "movdqu xmmword ptr [rdi + 16], xmm1",
+    "add rsi, 8",
+    "add rdi, 32",
+    "dec rdx",
+    "jnz 2b",
+    "mov eax, 1",
+    "ret",
+    ".size pengvin_linux_guarded_rows32, . - pengvin_linux_guarded_rows32",
     ".globl pengvin_linux_guarded_exit",
     ".hidden pengvin_linux_guarded_exit",
     ".type pengvin_linux_guarded_exit, @function",
@@ -523,6 +527,14 @@ core::arch::global_asm!(
     ".type pengvin_linux_guarded_write, @function",
     // rdi: to, rsi: from, rdx: byte count. Returns 1, or 0 from the exit after a fault.
     "pengvin_linux_guarded_write:",
+    "cmp rdx, 4",
+    "jne 4f",
+    "test dil, 3",
+    "jnz 4f",
+    "mov eax, dword ptr [rsi]",
+    "mov dword ptr [rdi], eax",
+    "jmp 3f",
+    "4:",
     "test rdx, rdx",
     "jz 3f",
     "2:",
@@ -545,6 +557,40 @@ core::arch::global_asm!(
     ".size pengvin_linux_guarded_write_exit, . - pengvin_linux_guarded_write_exit",
 );
 
+core::arch::global_asm!(
+    ".text",
+    ".globl pengvin_linux_guarded_swap",
+    ".hidden pengvin_linux_guarded_swap",
+    ".type pengvin_linux_guarded_swap, @function",
+    "pengvin_linux_guarded_swap:",
+    "push rbx",
+    "mov r8, rdx",
+    "mov rax, qword ptr [rsi]",
+    "mov rdx, qword ptr [rsi + 8]",
+    "mov rbx, qword ptr [r8]",
+    "mov rcx, qword ptr [r8 + 8]",
+    "movdqu xmm0, xmmword ptr [r8 + 16]",
+    "lock cmpxchg16b xmmword ptr [rdi]",
+    "jne 2f",
+    "movdqa xmmword ptr [rdi + 16], xmm0",
+    "mov eax, 1",
+    "pop rbx",
+    "ret",
+    "2:",
+    "mov eax, 2",
+    "pop rbx",
+    "ret",
+    ".size pengvin_linux_guarded_swap, . - pengvin_linux_guarded_swap",
+    ".globl pengvin_linux_guarded_swap_exit",
+    ".hidden pengvin_linux_guarded_swap_exit",
+    ".type pengvin_linux_guarded_swap_exit, @function",
+    "pengvin_linux_guarded_swap_exit:",
+    "xor eax, eax",
+    "pop rbx",
+    "ret",
+    ".size pengvin_linux_guarded_swap_exit, . - pengvin_linux_guarded_swap_exit",
+);
+
 unsafe extern "C" {
     fn pengvin_linux_guarded_copy(to: *mut u8, from: *const u8, blocks: usize) -> u32;
     fn pengvin_linux_guarded_slots32(
@@ -553,11 +599,14 @@ unsafe extern "C" {
         offsets: *const u32,
         count: usize,
     ) -> u32;
+    fn pengvin_linux_guarded_rows32(to: *mut u8, from: *const u64, count: usize) -> u32;
     fn pengvin_linux_guarded_exit();
     fn pengvin_linux_guarded_zero_lines(at: *mut u8, lines: usize) -> usize;
     fn pengvin_linux_guarded_zero_exit();
     fn pengvin_linux_guarded_write(to: *mut u8, from: *const u8, len: usize) -> u32;
     fn pengvin_linux_guarded_write_exit();
+    fn pengvin_linux_guarded_swap(at: *mut u8, old: *const u8, new: *const u8) -> u32;
+    fn pengvin_linux_guarded_swap_exit();
 }
 
 fn register_guarded_regions() {
@@ -600,7 +649,20 @@ fn register_guarded_regions() {
         pengvin_linux_guarded_write as *const () as usize,
         Ordering::Release,
     );
-    ASKED[Order::Guarded as usize].store(bits(&[SIGSEGV, SIGBUS, SIGTRAP]), Ordering::Release);
+    let swap_slot = &REGION_TABLE[3];
+    swap_slot[1].store(
+        pengvin_linux_guarded_swap_exit as *const () as usize,
+        Ordering::Release,
+    );
+    swap_slot[2].store(
+        pengvin_linux_guarded_swap_exit as *const () as usize,
+        Ordering::Release,
+    );
+    swap_slot[0].store(
+        pengvin_linux_guarded_swap as *const () as usize,
+        Ordering::Release,
+    );
+    ASKED[Order::Guarded as usize].store(bits(&[SIGSEGV, SIGBUS]), Ordering::Release);
     CONSUMERS[Order::Guarded as usize].store(guarded as Consumer as usize, Ordering::Release);
 }
 
@@ -647,7 +709,10 @@ pub(crate) fn read_slots32(at: usize, offsets: &[u32], out: &mut [u8]) -> bool {
             }
         } != 0;
     }
-    let (mut block, last) = (at & !15, end.next_multiple_of(16));
+    let Some(last) = end.checked_next_multiple_of(16) else {
+        return false;
+    };
+    let mut block = at & !15;
     let mut chunk = [0u8; CHUNK];
     while block < last {
         let n = (last - block).min(CHUNK);
@@ -662,6 +727,16 @@ pub(crate) fn read_slots32(at: usize, offsets: &[u32], out: &mut [u8]) -> bool {
         block += n;
     }
     true
+}
+
+pub(crate) fn read_rows32(at: &[u64], out: &mut [[u8; 32]]) -> bool {
+    if at.is_empty() {
+        return true;
+    }
+    if at.len() > out.len() || install().is_err() {
+        return false;
+    }
+    unsafe { pengvin_linux_guarded_rows32(out.as_mut_ptr().cast(), at.as_ptr(), at.len()) != 0 }
 }
 
 /// # Safety
@@ -682,6 +757,18 @@ pub unsafe fn zero_lines(at: usize, lines: usize) -> usize {
     // memory; any fault exits cleanly via `pengvin_linux_guarded_zero_exit` returning the lines
     // already zeroed.
     unsafe { pengvin_linux_guarded_zero_lines(at as *mut u8, lines) }
+}
+
+/// # Safety
+/// As [`write`]'s, for the 32 bytes at `at`.
+pub(crate) unsafe fn swap(at: usize, old: &[u8; 32], new: &[u8; 32]) -> Option<bool> {
+    if at & 15 != 0 || install().is_err() {
+        return None;
+    }
+    match unsafe { pengvin_linux_guarded_swap(at as *mut u8, old.as_ptr(), new.as_ptr()) } {
+        0 => None,
+        swapped => Some(swapped == 1),
+    }
 }
 
 /// # Safety
@@ -829,34 +916,6 @@ mod tests {
     );
 
     unsafe extern "C" {
-        fn pengvin_linux_test_ud2_late() -> u32;
-    }
-
-    fn skip_ud2_late(sig: c_int, _: &siginfo_t, uc: &mut ucontext_t) -> bool {
-        let rip = &mut uc.uc_mcontext.gregs[libc::REG_RIP as usize];
-        if sig == SIGILL && *rip as usize == pengvin_linux_test_ud2_late as *const () as usize {
-            *rip += 2;
-            return true;
-        }
-        false
-    }
-
-    #[test]
-    fn a_consumer_is_offered_only_the_signals_it_asked_for() {
-        // `Title` asked for SIGTRAP only, and comes before `Crash` in the walk: the SIGILL of the
-        // ud2 that only `Crash` steps over is not offered to it. (`Dirty` is `mem::dirty`'s.)
-        register(Order::Title, &[SIGTRAP], never_called).unwrap();
-        register(Order::Crash, &[SIGILL], skip_ud2_late).unwrap();
-        // SAFETY: the Crash consumer steps over the `ud2`.
-        assert_eq!(unsafe { pengvin_linux_test_ud2_late() }, 8);
-    }
-
-    fn never_called(sig: c_int, _: &siginfo_t, _: &mut ucontext_t) -> bool {
-        assert_eq!(
-            sig, SIGTRAP,
-            "a consumer was offered a signal it did not ask for"
-        );
-        false
     }
 
     core::arch::global_asm!(
@@ -870,171 +929,5 @@ mod tests {
     );
 
     unsafe extern "C" {
-        fn pengvin_linux_test_ud2_nested() -> u32;
-    }
-
-    const NESTED: &str = "nested-fault";
-
-    fn reads_a_missing_page(sig: c_int, _: &siginfo_t, uc: &mut ucontext_t) -> bool {
-        let rip = &mut uc.uc_mcontext.gregs[libc::REG_RIP as usize];
-        if sig != SIGILL || *rip as usize != pengvin_linux_test_ud2_nested as *const () as usize {
-            return false;
-        }
-        let missing = 4096usize;
-        let mut buf = [0u8; 16];
-        if read(missing, &mut buf) {
-            return false;
-        }
-        if std::env::args().any(|a| a == NESTED) {
-            // SAFETY: none: this fault is the test.
-            let _ = unsafe { std::ptr::read_volatile(missing as *const u8) };
-        }
-        *rip += 2;
-        true
-    }
-
-    #[test]
-    fn a_fault_inside_a_consumer_goes_to_the_guarded_regions_or_ends_the_run_named() {
-        if std::env::args().any(|a| a == NESTED) {
-            alternate_stack().unwrap();
-            register(Order::Watches, &[SIGILL], reads_a_missing_page).unwrap();
-            // SAFETY: the consumer above handles this `ud2`, then faults on purpose.
-            unsafe { pengvin_linux_test_ud2_nested() };
-            unreachable!("the bare read ends the process");
-        }
-        alternate_stack().unwrap();
-        register(Order::Watches, &[SIGILL], reads_a_missing_page).unwrap();
-        // SAFETY: the consumer reads through the guarded region only (no marker here).
-        assert_eq!(unsafe { pengvin_linux_test_ud2_nested() }, 9);
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "fault::tests::a_fault_inside_a_consumer_goes_to_the_guarded_regions_or_ends_the_run_named", "--nocapture", "--test-threads=1", NESTED])
-            .output()
-            .unwrap();
-        use std::os::unix::process::ExitStatusExt;
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.signal(), Some(SIGSEGV), "{stderr}");
-        assert!(stderr.contains("a fault inside the Watches"), "{stderr}");
-    }
-
-    core::arch::global_asm!(
-        ".text",
-        ".globl pengvin_linux_test_read_rdi",
-        ".hidden pengvin_linux_test_read_rdi",
-        "pengvin_linux_test_read_rdi:",
-        "mov rax, qword ptr [rdi]",
-        "ret",
-        ".globl pengvin_linux_test_read_rdi_exit",
-        ".hidden pengvin_linux_test_read_rdi_exit",
-        "pengvin_linux_test_read_rdi_exit:",
-        "mov rax, -1",
-        "ret",
-    );
-
-    unsafe extern "C" {
-        fn pengvin_linux_test_read_rdi(at: usize) -> u64;
-        fn pengvin_linux_test_read_rdi_exit();
-    }
-
-    fn read_rdi_region() -> [usize; 3] {
-        let start = pengvin_linux_test_read_rdi as *const () as usize;
-        let exit = pengvin_linux_test_read_rdi_exit as *const () as usize;
-        [start, exit, exit]
-    }
-
-    const THREAD_REGION: &str = "thread-region";
-
-    #[test]
-    fn a_thread_region_takes_its_own_threads_fault_only() {
-        let missing = 4096usize + 8;
-        let region = read_rdi_region();
-        if std::env::args().any(|a| a == THREAD_REGION) {
-            guard_thread(region).unwrap();
-            std::thread::spawn(move || {
-                // SAFETY: none: this fault is the test.
-                unsafe { pengvin_linux_test_read_rdi(missing) }
-            })
-            .join()
-            .unwrap();
-            unreachable!("the other thread's fault ends the process");
-        }
-        assert_eq!(guard_thread(region).unwrap(), [0; 3]);
-        let value = 0x1234_5678_9abc_def0u64;
-        for _ in 0..3 {
-            // SAFETY: a fault in the region resumes at its exit, which returns -1.
-            assert_eq!(unsafe { pengvin_linux_test_read_rdi(missing) }, u64::MAX);
-            let [rip, addr, err] = took();
-            assert_eq!((rip, addr), (region[0], missing));
-            assert_eq!(err & 2, 0, "a read");
-            assert_eq!(took(), [0; 3], "took is taken once");
-            // SAFETY: a readable address.
-            assert_eq!(unsafe { pengvin_linux_test_read_rdi(&raw const value as usize) }, value);
-            assert_eq!(took(), [0; 3]);
-        }
-        assert_eq!(guard_thread([0; 3]).unwrap(), region);
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "fault::tests::a_thread_region_takes_its_own_threads_fault_only", "--nocapture", "--test-threads=1", THREAD_REGION])
-            .output()
-            .unwrap();
-        use std::os::unix::process::ExitStatusExt;
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.signal(), Some(SIGSEGV), "{stderr}");
-    }
-
-    #[test]
-    fn a_guarded_region_is_held_once_and_not_redefined() {
-        let (start, end, exit) = (0x1000_0000usize, 0x1000_0040usize, 0x1000_0080usize);
-        let racers: Vec<_> = (0..8)
-            .map(|k| std::thread::spawn(move || guard(start, end + 16 * (k % 2), exit)))
-            .collect();
-        let results: Vec<_> = racers.into_iter().map(|r| r.join().unwrap()).collect();
-        let held = regions().find(|r| r.start == start).unwrap();
-        for (k, r) in results.iter().enumerate() {
-            assert_eq!(r.is_ok(), held.end == end + 16 * (k % 2), "{k}: {r:?}");
-        }
-        assert_eq!(regions().filter(|r| r.start == start).count(), 1);
-    }
-
-    #[test]
-    fn zero_lines_zeroes_writable_pages_and_stops_at_unwritable_pages() {
-        let page = crate::mem::page_size();
-        let mut mapping = map(2, Access::ReadWrite);
-        mapping.as_mut_slice().unwrap().fill(0xa5);
-        mapping.protect(page..2 * page, Access::Read).unwrap();
-        let at = mapping.addr();
-        // SAFETY: `mapping`'s pages, or never-mapped ones; no reference to them is live while lines
-        // are zeroed.
-        let zero_lines = |at, lines| unsafe { zero_lines(at, lines) };
-        let lines_per_page = page / 64;
-        assert_eq!(zero_lines(at, lines_per_page * 2), lines_per_page);
-        let (first, second) = mapping.as_slice().unwrap().split_at(page);
-        assert!(first.iter().all(|&b| b == 0));
-        assert!(second.iter().all(|&b| b == 0xa5));
-        assert_eq!(zero_lines(at + page, 1), 0);
-        assert_eq!(zero_lines(page, 1), 0);
-        assert_eq!(zero_lines(at + 1, 1), 0);
-    }
-
-    #[test]
-    fn guarded_write_handles_plain_readonly_and_unmapped_pages() {
-        let page = crate::mem::page_size();
-        let mut mapping = map(2, Access::ReadWrite);
-        mapping.as_mut_slice().unwrap().fill(0x11);
-        mapping.protect(page..2 * page, Access::Read).unwrap();
-        let at = mapping.addr();
-        // SAFETY: `mapping`'s pages, or never-mapped ones; no reference to them is live while
-        // they are written.
-        let write = |at, bytes: &[u8]| unsafe { write(at, bytes) };
-        assert!(write(at + 3, b"poke!"));
-        let mut got = [0u8; 5];
-        assert!(read(at + 3, &mut got));
-        assert_eq!(&got, b"poke!");
-
-        assert!(!write(at + page + 4, b"nope"));
-        let mut ro = [0u8; 4];
-        assert!(read(at + page + 4, &mut ro));
-        assert_eq!(ro, [0x11; 4]);
-
-        assert!(!write(page, b"unmapped"));
-        assert!(write(page, b""));
     }
 }

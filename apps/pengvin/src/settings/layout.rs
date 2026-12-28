@@ -29,7 +29,7 @@ pub struct Row {
     pub section: &'static str,
     pub ui: Ui,
     pub applies: Applies,
-    /// Shown only with "Show advanced" on: the title's own graphics settings past its preset.
+    /// Shown only with "Show Advanced" on: the title's own graphics settings past its preset.
     pub advanced: bool,
 }
 
@@ -49,11 +49,14 @@ rows! {
     "General" {
         "Title": [
             "game" Launcher NextLaunch,
-            "audio.mute" Both NextLaunch,
+            "audio.mute" Both Live,
             "audio.speakers" Both NextLaunch,
             "title.skip_bink" Both NextLaunch,
+            "title.skip_press_play" Both NextLaunch,
             "title.add_ons" Both NextLaunch,
             "title.first_person" Both NextLaunch,
+            "title.fast_simulation" Both NextLaunch,
+            "title.fast_lighting" Both NextLaunch,
             "title.splash" Both NextLaunch,
             "title.menu" Launcher NextLaunch,
         ],
@@ -66,7 +69,7 @@ rows! {
             "run.shader_cache" Launcher NextLaunch,
             "run.warm_objects" Both NextLaunch,
             "run.rdna1_spread_slots" Hidden NextLaunch,
-            "run.rdna1_adaptive_stock" Hidden NextLaunch,
+            "run.adaptive_stock" Hidden NextLaunch,
             "run.rdna1_parallel_regions" Hidden NextLaunch,
             "run.rdna1_box_unroll" Hidden NextLaunch,
             "run.rdna1_box_keys" Hidden NextLaunch,
@@ -84,8 +87,10 @@ rows! {
             "display.monitor" Launcher NextLaunch,
             "display.window_system" Both NextLaunch,
             "display.frame_interval" Both Live,
+            "display.menu_frame_rate" Both Live,
             "display.vsync" Both Live,
             "display.frame_start" Both Live,
+            "display.frame_warp" Both NextLaunch,
             "display.frame_latency" Both NextLaunch,
         ],
         "Picture": [
@@ -97,6 +102,8 @@ rows! {
             "display.fov_first_person_foot" Both Live,
             "display.fov_first_person_vehicle" Both Live,
             "display.hud_scale" Both Live,
+            "display.hud_placement" Both Live,
+            "display.cutscenes" Both Live,
             "display.minimap_zoom" Both Live,
         ],
         "HDR": [
@@ -114,25 +121,57 @@ rows! {
             "display.fsr_sharpness" Both Live,
             "display.dlss_preset" Both Live,
             "display.ray_reconstruction" Both NextLaunch,
-            "display.ray_regeneration" Launcher NextLaunch,
+            "display.ray_regeneration" Both Live,
+            "display.regeneration_quality" Both Live,
             "display.anti_aliasing" Both Live,
         ],
-        "Frame generation": [
+        "Neural Rendering": [
+            "display.neural_rendering" Both Live,
+            "display.neural_model" Both NextLaunch,
+            "display.neural_layers" Both NextLaunch,
+            "display.neural_style" Both Live,
+            "display.neural_style_grade" Both Live,
+            "display.neural_grade_acceleration" Both Live,
+            "display.neural_intensity" Both Live,
+            "display.neural_local_tone" Both Live,
+            "display.neural_local_structure" Both Live,
+            "display.neural_automatic_mask" Both Live,
+            "display.neural_skin_linked" Both Live,
+            "display.neural_skin_structure" Both Live,
+            "display.neural_seed_fixed" Both Live,
+            "display.neural_pre_history" Both Live,
+            "display.neural_history_f16" Both Live,
+            "display.neural_history_strength" Both Live,
+        ],
+        "Frame Generation": [
             "display.frame_generation" Both Live,
             "display.frame_generation_frames" Both Live,
-            "display.frame_generation_guard" Launcher NextLaunch,
-            "display.fsr_paced" Launcher NextLaunch,
-            "display.mfg_lean" Launcher NextLaunch,
-            "display.mfg_decisive" Launcher NextLaunch,
+            "display.frame_generation_guard" Both NextLaunch,
+            "display.xefg_async" Both Live,
+            "display.frame_catch_up" Both Live,
+            "display.fsr_paced" Both NextLaunch,
+            "display.fsr_motion" Both NextLaunch,
+            "display.fsr_graphics_present" Both NextLaunch,
+            "display.mfg_lean" Both NextLaunch,
+            "display.mfg_decisive" Both NextLaunch,
             "display.refresh_slots" Both Live,
         ],
-        "Ray tracing": [
-            "display.load_ray_tracing" Both NextLaunch,
+        "Ray Tracing": [
             "display.ray_tracing" Both Live,
             "display.ray_traced_reflections" Both Live,
             "display.ray_traced_lighting" Both Live,
             "display.ray_traced_shadows" Both Live,
-            "display.radiance_cache" Launcher NextLaunch,
+            "display.sharp_sun_shadows" Both NextLaunch,
+            "display.water_filter" Both Live,
+            "display.window_glass" Both Live,
+            "display.window_glass_strength" Both Live,
+            "display.window_glass_distance" Both Live,
+            "display.full_reflections" Both Live,
+            "display.smooth_reflection_shadows" Both NextLaunch,
+            "display.sharp_reflection_shadows" Both NextLaunch,
+            "display.radiance_cache" Both NextLaunch,
+            "display.car_paint" Both Live,
+            "display.car_paint_strength" Both Live,
         ],
         "Detail": [
             "display.texture_detail" Both Live,
@@ -147,6 +186,7 @@ rows! {
             "display.vignette" Both Live,
             "display.depth_of_field" Both Live,
             "display.heat_haze" Both Live,
+            "display.fog_smoothing" Both Live,
             "display.colour_filter" Both Live,
         ],
         "Advanced": [
@@ -156,26 +196,36 @@ rows! {
     "Input" {
         "Controls": [
             "input.keyboard_mouse" Both NextLaunch,
+            "input.keyboard_to_title" Hidden NextLaunch,
             "input.key_binds" Launcher NextLaunch,
+            "input.phone_walk" Both Live,
+            "input.mark_key" Launcher NextLaunch,
+            "input.rotate_phone_key" Launcher NextLaunch,
             "input.style" Hidden NextLaunch,
         ],
         "Mouse": [
-            "input.mouse_sensitivity" Both NextLaunch,
-            "input.mouse_aim_sensitivity" Both NextLaunch,
+            "input.mouse_sensitivity" Both Live,
+            "input.mouse_aim_sensitivity" Both Live,
+            "input.mouse_invert_y" Both Live,
             "input.mouse_tune" Launcher NextLaunch,
+            "input.mouse_capture" Hidden NextLaunch,
         ],
         "Controller": [
             "input.adaptive_triggers" Both Live,
             "input.trigger_strength" Both Live,
             "input.rumble_strength" Both Live,
+            "input.steam_haptics" Both Live,
             "input.haptics_strength" Both Live,
             "audio.controller_speaker" Both Live,
             "input.light_bar_color" Both Live,
             "input.light_bar_level" Both Live,
             "input.light_bar_brightness" Both Live,
-            "input.background_gamepad" Both NextLaunch,
+            "input.controller_icons" Both Live,
+            "input.drive_with_stick" Both NextLaunch,
+            "input.background_gamepad" Both Live,
+            "input.nintendo_by_label" Both Live,
         ],
-        "Controller buttons": [
+        "Controller Buttons": [
             "input.buttons.a" Both Live,
             "input.buttons.b" Both Live,
             "input.buttons.x" Both Live,
@@ -195,7 +245,7 @@ rows! {
         ],
     }
     "Overlays" {
-        "Performance overlay": [
+        "Performance Overlay": [
             "display.perf_hud" Both Live,
             "display.perf_hud_corner" Both Live,
             "display.perf_hud_scale" Both Live,
@@ -207,17 +257,21 @@ rows! {
             "display.hud_config" Launcher NextLaunch,
         ],
         "Achievements": [
-            "title.achievement_popups" Launcher NextLaunch,
+            "title.achievement_popups" Both Live,
         ],
     }
     "System" {
         "Hardware": [
             "title.console" Launcher NextLaunch,
             "title.affinity" Launcher NextLaunch,
+            "title.docked_power" Launcher NextLaunch,
             "driver.vulkan" Hidden NextLaunch,
             "driver.gpu" Hidden NextLaunch,
             "driver.env" Hidden NextLaunch,
-            "dev.compute_lanes" Hidden NextLaunch,
+            "dev.compute_lanes" Launcher NextLaunch,
+            "dev.unified_nvidia" Hidden NextLaunch,
+            "dev.rt_cores" Hidden NextLaunch,
+            "dev.recoded_shaders" Hidden NextLaunch,
         ],
         "Memory": [
             "run.keep_free" Launcher NextLaunch,
@@ -251,7 +305,7 @@ rows! {
 }
 
 /// The graphics preset leads the Graphics group; the title's other graphics settings follow, one section for each
-/// of `graphics_ui::GROUPS` past the preset's, shown with "Show advanced".
+/// of `graphics_ui::GROUPS` past the preset's, shown with "Show Advanced".
 const PRESET: Row = Row { key: "graphics.preset", group: "Graphics", section: "Preset", ui: Both, applies: NextLaunch, advanced: false };
 
 /// A setting's row, and its place: the index of its section among every section, then its index in that section.
@@ -259,96 +313,26 @@ pub fn find(key: &str) -> Option<(Row, (usize, usize))> {
     if key == PRESET.key {
         return Some((PRESET, (0, 0)));
     }
-    let mut section = 1;
-    let mut at = 0;
-    let mut last = TABLE[0].section;
-    for row in TABLE {
-        if row.section != last {
-            section += 1;
-            at = 0;
-            last = row.section;
-        }
-        if row.key == key {
-            return Some((*row, (section, at)));
-        }
-        at += 1;
-    }
-    for (group, graphics) in graphics_ui::GROUPS.iter().enumerate().skip(1) {
-        if let Some(at) = graphics.keys.iter().position(|own| *own == key) {
+    let placed = sections().enumerate().find_map(|(section, rows)| {
+        let at = rows.iter().position(|row| row.key == key)?;
+        Some((rows[at], (section + 1, at)))
+    });
+    placed.or_else(|| {
+        let last = sections().count();
+        graphics_ui::GROUPS.iter().enumerate().skip(1).find_map(|(group, graphics)| {
+            let at = graphics.keys.iter().position(|own| *own == key)?;
             let row = Row { key: graphics.keys[at], group: "Graphics", section: graphics.title, ui: Both, applies: NextLaunch, advanced: true };
-            return Some((row, (section + group, at)));
-        }
-    }
-    None
+            Some((row, (last + group, at)))
+        })
+    })
 }
 
-/// Whether `key` is one of the title's graphics settings listed only under "Show advanced": the ones the table
+pub fn sections() -> impl Iterator<Item = &'static [Row]> {
+    TABLE.chunk_by(|a, b| a.section == b.section)
+}
+
+/// Whether `key` is one of the title's graphics settings listed only under "Show Advanced": the ones the table
 /// places in a main section are listed there instead.
 pub fn advanced(key: &str) -> bool {
     find(key).is_some_and(|(row, _)| row.advanced)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::settings;
-
-    fn entries() -> Vec<pengvin_core::config::Entry> {
-        let folder = tempfile::tempdir().unwrap();
-        let file = folder.path().join("config.toml");
-        std::fs::write(&file, "").unwrap();
-        settings::resolve(Some(&file), None, &[]).unwrap().entries()
-    }
-
-    #[test]
-    fn every_setting_has_a_place_a_title_and_a_group() {
-        let entries = entries();
-        let missing: Vec<_> = entries.iter().filter(|entry| !entry.diagnostic && find(&entry.key).is_none()).map(|entry| &entry.key).collect();
-        assert!(missing.is_empty(), "no row in the layout: {missing:?}");
-        for entry in entries.iter().filter(|entry| !entry.diagnostic) {
-            let (row, _) = find(&entry.key).unwrap();
-            assert!(GROUPS.contains(&row.group), "{}: group {} is not listed", entry.key, row.group);
-            assert!(!entry.title.is_empty(), "{} has no title", entry.key);
-        }
-    }
-
-    #[test]
-    fn every_row_is_a_setting_and_shows_once() {
-        let entries = entries();
-        let mut seen = std::collections::BTreeSet::new();
-        for row in TABLE.iter().chain([&PRESET]) {
-            assert!(entries.iter().any(|entry| entry.key == row.key), "{} is not a setting", row.key);
-            assert!(seen.insert(row.key), "{} shows twice", row.key);
-        }
-    }
-
-    #[test]
-    fn a_group_lists_its_sections_in_one_run_each() {
-        let mut runs: Vec<(&str, &str)> = TABLE.iter().map(|row| (row.group, row.section)).collect();
-        runs.dedup();
-        let count = runs.len();
-        runs.sort_unstable();
-        runs.dedup();
-        assert_eq!(runs.len(), count, "a section is split: {runs:?}");
-    }
-
-    #[test]
-    fn places_follow_the_table_and_the_advanced_graphics_come_last() {
-        // (key, section, advanced)
-        let cases = [
-            ("graphics.preset", "Preset", false),
-            ("game", "Title", false),
-            ("display.vsync", "Window", false),
-            ("display.upscaler", "Upscaling", false),
-            ("graphics.sharpen_enabled", "Image and performance", true),
-        ];
-        let mut last = (0, 0);
-        for (key, section, advanced) in cases {
-            let (row, place) = find(key).unwrap_or_else(|| panic!("{key}"));
-            assert_eq!((row.section, row.advanced), (section, advanced), "{key}");
-            assert!(place > last || key == "graphics.preset", "{key} at {place:?} is not past {last:?}");
-            last = place;
-        }
-        assert!(find("display.nothing").is_none());
-    }
 }

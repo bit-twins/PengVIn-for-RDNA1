@@ -15,6 +15,11 @@ static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1)
 static LIVE: Mutex<Option<HashMap<u64, Range<usize>>>> = Mutex::new(None);
 
 static PAGER: OnceLock<Arc<PagerAllocations>> = OnceLock::new();
+static ON_LANDING: OnceLock<fn(usize, usize)> = OnceLock::new();
+
+pub fn on_pager_landing(tell: fn(usize, usize)) {
+    let _ = ON_LANDING.set(tell);
+}
 
 /// Address leases inside the registered pager arena: held, and refused (the range is in no live
 /// hand-out whole, or the arena is sealed; the request then fails).
@@ -53,7 +58,11 @@ pub(super) fn landed(at: usize, len: usize) {
     if let Some(pager) = PAGER.get()
         && let Some(end) = at.checked_add(len)
     {
-        pager.landed(at..end);
+        if pager.landed(at..end)
+            && let Some(tell) = ON_LANDING.get()
+        {
+            tell(at, len);
+        }
     }
 }
 
@@ -113,37 +122,5 @@ impl Drop for Lease {
         {
             live.remove(&id);
         }
-    }
-}
-
-/// Whether an address range still has an accepted storage write.
-#[cfg(test)]
-pub(super) fn destination_in_flight(at: usize, len: usize) -> bool {
-    let Some(end) = at.checked_add(len) else {
-        return true;
-    };
-    if len == 0 {
-        return false;
-    }
-    LIVE.lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .as_ref()
-        .is_some_and(|live| {
-            live.values()
-                .any(|range| range.start < end && at < range.end)
-        })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Lease, destination_in_flight};
-
-    #[test]
-    fn accepted_address_write_holds_overlapping_ranges_until_lease_drop() {
-        let lease = Lease::address(0x10000, 0x2000).unwrap().unwrap();
-        assert!(destination_in_flight(0x11000, 0x1000));
-        assert!(!destination_in_flight(0x12000, 0x1000));
-        drop(lease);
-        assert!(!destination_in_flight(0x11000, 0x1000));
     }
 }

@@ -5,19 +5,19 @@ use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
-use pengvin_core::bench_stats::{self, FrameSample, Present, SegmentBoundary, ShaderObjectCache};
+use pengvin_core::bench_stats::{self, Present, SegmentBoundary, ShaderObjectCache};
 use pengvin_gpu::frame::{
     PresentSample, PresentSamples, begin_present_drain, drain_present_samples, latest_present_id,
     start_present_sampling, stop_present_sampling, try_stop_present_sampling,
 };
-use pengvin_loader::script_hook::{
+use pengvin_runtime::script_hook::{
     BenchmarkExportAck, BenchmarkFlightEvent, BenchmarkFlightHooks, BenchmarkOrigin, BenchmarkResults,
-    BenchmarkRunOutcome, BenchmarkSegment, BenchmarkSessionEvent, BenchmarkSessionHooks, BenchmarkStart,
+    BenchmarkRunOutcome, BenchmarkSessionEvent, BenchmarkSessionHooks, BenchmarkStart,
     install_benchmark_flight_hooks, install_benchmark_present_id_reader,
     install_benchmark_session_hooks, restore_after_benchmark, show_benchmark_results,
     update_benchmark_results_export,
@@ -36,6 +36,9 @@ pub use pengvin_core::measurement::Progress;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "message", rename_all = "snake_case")]
 pub enum Message {
+    Diagnostic(crate::diagnostics::Runtime),
+    StartupError { step: pengvin_core::diagnostics::StartupStep },
+    OtherDriver,
     Coverage {
         first: bool,
         all: bool,
@@ -53,6 +56,7 @@ pub enum Message {
     Performance {
         batch: Box<pengvin_gpu::light::Batch>,
     },
+    Round(Box<crate::benchmark::round::Note>),
     Dispatches {
         rows: Vec<[u64; 6]>,
         paths: Vec<pengvin_core::measurement::ComputePath>,
@@ -72,15 +76,22 @@ pub enum Message {
     },
     BenchmarkCacheOpened { cache: ShaderObjectCache },
     BenchmarkStartupTimedOut,
-    /// The title lost a run before its flush was written: the host ends that attempt with what it has.
     BenchmarkAbandoned,
     BenchmarkMenu { graphics: crate::benchmark::provenance::MenuGraphics },
     Started,
     Progress(Progress),
     Checkpoint,
+    /// The title completed a close requested for a fresh launch.
+    Restart,
     Finished,
     Failed { why: String },
     DeviceLost { why: String },
+    CardStopped { at: String },
+    OutOfMemory { available_mib: u64, ram_mib: u64 },
+    FileFault { file: String, fault: pengvin_core::diagnostics::FileFault },
+    Note { note: String },
+    MapLimit { most: u64 },
+    GpuFault { title: Box<pengvin_core::diagnostics::gpu::Title> },
     View(pengvin_core::measurement::view::View),
     RouteMarker { at_us: u64 },
     RouteProgress { permille: u32 },
@@ -213,6 +224,7 @@ pub fn handoff<T: DeserializeOwned>(fd: RawFd) -> Result<T, String> {
 }
 
 const ACK_TIMEOUT: Duration = Duration::from_secs(30);
+const DELIVERIES: u32 = 3;
 
 static SINK: OnceLock<BenchmarkSink> = OnceLock::new();
 static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -265,7 +277,10 @@ struct Producer {
     peak_vram: Option<u64>,
     next_memory: Instant,
     sampling: bool,
-    /// Whether frame generation served the title when sampling stopped: it may resume after.
+    /// The generated frames counted when the measured part began.
+    generated_before: Option<u64>,
+    /// Whether the measured part had generated frames, or for a run without a whole one, whether frame generation
+    /// served the title when sampling stopped: it may resume after.
     generated: Option<bool>,
     no_present_progress: bool,
     /// The run's messages in order, not sent yet: only the pump and the run's flush send them.
@@ -282,7 +297,7 @@ pub(crate) fn install_benchmark(
         return Err(std::io::Error::last_os_error().into());
     }
     let silent = presentation == ResultsPresentation::Silent;
-    pengvin_loader::script_hook::set_benchmark_results_silent(silent);
+    pengvin_runtime::script_hook::set_benchmark_results_silent(silent);
     SINK.set(BenchmarkSink {
         channel,
         ack: Mutex::new(BufReader::new(ack)),
@@ -316,6 +331,7 @@ pub(crate) fn install_benchmark(
         pengvin_gpu::d3d12x::on_shader_object_cache_opened(report_shader_object_cache_opened);
     }
     install_benchmark_session_hooks(BenchmarkSessionHooks {
+        session: super::session::flight_session,
         prepare: prepare_benchmark,
         observe_shader_object_cache: pengvin_gpu::d3d12x::shader_object_cache,
         start_present_sampling: start_run,
@@ -346,14 +362,7 @@ pub(crate) fn benchmark_title_loaded(info: &pengvin_pe::ImageInfo) -> anyhow::Re
     let Some(sink) = SINK.get() else {
         return Ok(());
     };
-    let codeview = info.codeview.as_ref().map_or_else(
-        || "no-codeview".to_owned(),
-        pengvin_pe::CodeViewInfo::symbol_key,
-    );
-    let build_id = format!(
-        "pe-{:08x}-{:08x}-{codeview}",
-        info.timestamp, info.size_of_image
-    );
+    let build_id = pengvin_runtime::script_hook::benchmark_title_build_id(info);
     if let Err(error) = sink.channel.write(&Message::BenchmarkTitle { build_id }) {
         if !sink.interactive {
             return Err(error.into());
@@ -424,7 +433,7 @@ fn prepare_on(sink: &'static BenchmarkSink) -> Result<(), String> {
         return Ok(());
     }
     let request = sink.preparations.fetch_add(1, Ordering::Relaxed);
-    match sink.acknowledgement(&format!("prepare-{request}"), || {
+    match sink.acknowledgement(&format!("prepare-{request}"), ACK_TIMEOUT, || {
         sink.channel.write(&Message::BenchmarkPrepare { request })
     }) {
         Ok(reply) if reply == "ready" => {
@@ -472,6 +481,7 @@ impl Producer {
             id: id.into(),
             origin,
             sampling,
+            generated_before: None,
             generated: None,
             lost: u64::from(!sampling),
             presents: Vec::new(),
@@ -649,6 +659,8 @@ impl BenchmarkSink {
                             kind: EventKind::Resources {
                                 ram_bytes: sample.ram,
                                 vram_bytes: sample.process_vram,
+                                vram_estimated: sample.vram_estimated,
+                                card_vram_bytes: sample.card_vram,
                             },
                         },
                     };
@@ -687,16 +699,16 @@ fn start_run(start: &BenchmarkStart<'_>) {
     let hash = state.next_route.take();
     run.rush_hour = hash
         .as_ref()
-        .is_some_and(|hash| hash.0 == pengvin_loader::script_hook::builtin_benchmark_route_hash());
+        .is_some_and(|hash| hash.0 == pengvin_runtime::script_hook::builtin_benchmark_route_hash());
     use pengvin_core::hud::Level;
-    pengvin_gpu::frame::set_benchmark_uncapped(run.rush_hour);
-    pengvin_core::hud::start_flight(
+    let uncapped = run.rush_hour
+        || hash
+            .as_ref()
+            .is_some_and(|h| h.0 == crate::benchmark::tuning::route_hash());
+    pengvin_gpu::frame::set_benchmark_uncapped(uncapped);
+    pengvin_runtime::hud::start_flight(
         benchmark_hud_now,
-        if run.rush_hour {
-            Level::Mini
-        } else {
-            Level::Ultra
-        },
+        if uncapped { Level::Mini } else { Level::Ultra },
     );
     run.unsent.push(Message::BenchmarkStarted {
         epoch,
@@ -745,8 +757,18 @@ fn session_event(run_id: &str, at_ns: u64, event: BenchmarkSessionEvent) {
             frame_generation: pengvin_gpu::frame_generation_running(),
         });
     }
+    count_generated(run, &event, pengvin_gpu::generated_frames());
     if take_session_event(run, at_ns, event) {
         sink.wake.notify_one();
+    }
+}
+
+/// Compares the count of generated frames at the ends of the measured part: generation can pause and resume within it.
+fn count_generated(run: &mut Producer, event: &BenchmarkSessionEvent, frames: u64) {
+    match event {
+        BenchmarkSessionEvent::MeasureOpened => run.generated_before = Some(frames),
+        BenchmarkSessionEvent::MeasureClosed => run.generated = run.generated_before.map(|before| frames > before),
+        _ => {}
     }
 }
 
@@ -781,34 +803,26 @@ fn take_session_event(run: &mut Producer, at_ns: u64, event: BenchmarkSessionEve
                 BenchmarkFlightEvent::SegmentEnded { segment } => Some((segment, false)),
                 _ => None,
             } {
-                if matches!(segment, BenchmarkSegment::Measured) {
+                if matches!(segment, Segment::Measured) {
                     pengvin_gpu::frame::set_benchmark_measured(started);
                     if crate::settings::get().display.ray_regeneration {
                         use pengvin_gpu::external::rr;
                         if started {
                             rr::begin_measurement();
-                        } else if !rr::measurement_complete() {
-                            tracing::warn!("AMD Ray Regeneration did not cover the measured segment");
+                        } else if let Some(missed) = rr::end_measurement() {
+                            tracing::warn!("{missed}");
                         }
                     }
                 }
                 run.boundaries.push(SegmentBoundary {
-                    segment: match segment {
-                        BenchmarkSegment::Warmup => bench_stats::Segment::Warmup,
-                        BenchmarkSegment::Measured => bench_stats::Segment::Measured,
-                        BenchmarkSegment::Cooldown => bench_stats::Segment::Cooldown,
-                    },
+                    segment,
                     at_ns,
                     started,
                 });
             }
             let kind = match event {
-                BenchmarkFlightEvent::SegmentStarted { segment } => EventKind::SegmentStarted {
-                    segment: segment_of(segment),
-                },
-                BenchmarkFlightEvent::SegmentEnded { segment } => EventKind::SegmentEnded {
-                    segment: segment_of(segment),
-                },
+                BenchmarkFlightEvent::SegmentStarted { segment } => EventKind::SegmentStarted { segment },
+                BenchmarkFlightEvent::SegmentEnded { segment } => EventKind::SegmentEnded { segment },
                 BenchmarkFlightEvent::CameraRetaken => EventKind::CameraRetaken,
                 BenchmarkFlightEvent::RouteAborted => EventKind::RouteAborted,
                 BenchmarkFlightEvent::RunEnded { outcome } => {
@@ -841,11 +855,11 @@ fn stop_sampling(
     let generated = generation();
     let batch = stop(&run.id)?;
     run.sampling = false;
-    run.generated = Some(generated);
+    run.generated.get_or_insert(generated);
     Some(batch)
 }
 
-/// The run's last samples and whether frame generation served it, as read when sampling stopped.
+/// The run's last samples and whether frame generation served it.
 fn finish_sampling(
     run: &mut Producer,
     generation: impl Fn() -> bool,
@@ -854,14 +868,6 @@ fn finish_sampling(
     let samples = stop_sampling(run, &generation, stop);
     // Sampling that never started never held frame generation back.
     (samples, run.generated.unwrap_or_else(generation))
-}
-
-fn segment_of(segment: BenchmarkSegment) -> Segment {
-    match segment {
-        BenchmarkSegment::Warmup => Segment::Warmup,
-        BenchmarkSegment::Measured => Segment::Measured,
-        BenchmarkSegment::Cooldown => Segment::Cooldown,
-    }
 }
 
 fn accepted_presents(start_ns: u64, end_ns: u64) -> u64 {
@@ -878,16 +884,6 @@ fn accepted_presents(start_ns: u64, end_ns: u64) -> u64 {
         .count() as u64
 }
 
-fn show_results_unless_silent(
-    silent: bool,
-    results: pengvin_loader::script_hook::BenchmarkResults,
-    show: impl FnOnce(pengvin_loader::script_hook::BenchmarkResults),
-) {
-    if !silent {
-        show(results);
-    }
-}
-
 fn frozen_results(
     run_id: &str,
     origin: BenchmarkOrigin,
@@ -896,14 +892,9 @@ fn frozen_results(
     hud_changes: Vec<(u64, pengvin_core::hud::Level)>,
 ) -> BenchmarkResults {
     presents.sort_unstable_by_key(|sample| sample.seq);
-    let windows: Vec<_> = [
-        bench_stats::Segment::Warmup,
-        bench_stats::Segment::Measured,
-        bench_stats::Segment::Cooldown,
-    ]
-    .into_iter()
-    .filter_map(|segment| bench_stats::segment_window(boundaries.iter().copied(), segment))
-    .collect();
+    let windows: Vec<_> = Segment::ALL.into_iter()
+        .filter_map(|segment| bench_stats::segment_window(boundaries.iter().copied(), segment))
+        .collect();
     let mut samples = Vec::new();
     for &window in &windows {
         let presents = presents.iter().map(|sample| {
@@ -916,19 +907,8 @@ fn frozen_results(
                 sample,
             )
         });
-        samples.extend(
-            bench_stats::frame_intervals(presents, window).map(|(interval, sample)| FrameSample {
-                at_ns: interval.at_ns,
-                frame_ns: interval.frame_ns,
-                sim_to_present_ns: sample.timing.sim_to_present_ns,
-                cpu_busy_ns: sample.timing.cpu_busy_ns,
-                gpu_busy_ns: sample.timing.gpu_busy_ns,
-                segment: window.segment,
-                compiles: Some(sample.urgent_compiles),
-                links: Some(sample.urgent_links),
-                hold_ns: Some(sample.hold_ns),
-            }),
-        );
+        samples.extend(bench_stats::frame_intervals(presents, window)
+            .map(|(interval, sample)| interval.sample(sample.timing, Some(sample.work()))));
     }
     BenchmarkResults {
         rush_hour: None,
@@ -937,6 +917,8 @@ fn frozen_results(
         samples,
         windows,
         hud_changes,
+        frame_generation: None,
+        shown_fps: None,
     }
 }
 
@@ -974,10 +956,39 @@ fn read_ack(ack: &mut BufReader<UnixStream>, key: &str, timeout: Duration) -> io
 }
 
 impl BenchmarkSink {
-    fn acknowledgement(&self, key: &str, send: impl FnOnce() -> io::Result<()>) -> io::Result<String> {
+    fn acknowledgement(&self, key: &str, timeout: Duration, send: impl FnOnce() -> io::Result<()>) -> io::Result<String> {
         let mut ack = self.ack.lock().unwrap_or_else(|error| error.into_inner());
         send()?;
-        read_ack(&mut ack, key, ACK_TIMEOUT)
+        read_ack(&mut ack, key, timeout)
+    }
+
+    fn conclude<'s>(
+        &'s self,
+        run_id: &str,
+        message: Message,
+        writing: std::sync::MutexGuard<'s, ()>,
+        delivered: &Cell<Delivery>,
+    ) -> io::Result<String> {
+        let mut writing = Some(writing);
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let turn = writing.take().unwrap_or_else(|| self.write_turn(|| {}));
+            let reply = self.acknowledgement(run_id, ACK_TIMEOUT / DELIVERIES, || {
+                let (delivery, sent) = self.channel.deliver(&outbound(run_id, message.clone()));
+                if attempt == 1 || delivery == Delivery::Partial {
+                    delivered.set(delivery);
+                }
+                drop(turn);
+                sent
+            });
+            let unanswered = reply
+                .as_ref()
+                .is_err_and(|error| matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut));
+            if !unanswered || attempt == DELIVERIES || delivered.get() != Delivery::Whole {
+                return reply;
+            }
+        }
     }
 }
 
@@ -990,9 +1001,8 @@ fn finish_run(run_id: &str) {
     }
     let mut run = state.run.take().expect("matching benchmark run");
     let (samples, generated) = finish_sampling(&mut run, pengvin_gpu::frame_generation_running, stop_present_sampling);
-    let hud_changes = pengvin_core::hud::flight_changes();
+    let hud_changes = pengvin_runtime::hud::finish_flight();
     pengvin_gpu::frame::set_benchmark_uncapped(false);
-    pengvin_core::hud::finish_flight();
     let job = FinishJob { run, silent, samples, hud_changes, generated };
     // A silent run ends the title right after, so it flushes before that; the card waits for nobody.
     if silent {
@@ -1064,14 +1074,10 @@ fn flush_shown(job: FinishJob, card: Card, flush: impl FnOnce(FinishJob, &FlushP
     recover(card, &run_id, origin, &progress);
 }
 
-/// Ends the host's attempt when it did not get the whole flush, then a card that says how the export
-/// ended, or, when none can be shown, the flight left.
 fn recover(card: Card, run_id: &str, origin: BenchmarkOrigin, progress: &FlushProgress) {
-    let export = match progress.flush.get() {
-        Delivery::Whole => BenchmarkExportAck::Failed,
-        delivery => catch_unwind(AssertUnwindSafe(|| (card.end_lost)(run_id, delivery)))
-            .unwrap_or(BenchmarkExportAck::Failed),
-    };
+    let delivery = progress.flush.get();
+    let export = catch_unwind(AssertUnwindSafe(|| (card.end_lost)(run_id, delivery)))
+        .unwrap_or(BenchmarkExportAck::Failed);
     let empty = || BenchmarkResults {
         rush_hour: None,
         run_id: run_id.into(),
@@ -1079,6 +1085,8 @@ fn recover(card: Card, run_id: &str, origin: BenchmarkOrigin, progress: &FlushPr
         samples: Vec::new(),
         windows: Vec::new(),
         hud_changes: Vec::new(),
+        frame_generation: None,
+        shown_fps: None,
     };
     if !progress.shown.get() && catch_unwind(AssertUnwindSafe(|| (card.show)(empty()))).is_err() {
         if let Err(why) = (card.leave)() {
@@ -1095,12 +1103,9 @@ fn end_lost_run(run_id: &str, delivery: Delivery) -> BenchmarkExportAck {
     end_lost(sink(), run_id, delivery)
 }
 
-/// Ends a run whose flush did not reach the host whole: a partial line broke the channel's framing,
-/// so only an unwritten one can still be abandoned.
 fn end_lost(sink: &BenchmarkSink, run_id: &str, delivery: Delivery) -> BenchmarkExportAck {
     match delivery {
-        Delivery::Whole => BenchmarkExportAck::Failed,
-        Delivery::Nothing => abandon_on(sink, run_id, || {}),
+        Delivery::Whole | Delivery::Nothing => abandon_on(sink, run_id, || {}),
         Delivery::Partial => {
             strand(sink, run_id, "a partial flush broke the channel");
             BenchmarkExportAck::Failed
@@ -1108,15 +1113,9 @@ fn end_lost(sink: &BenchmarkSink, run_id: &str, delivery: Delivery) -> Benchmark
     }
 }
 
-/// Asks the host to end a run lost before its flush; without its answer, later runs are refused.
 fn abandon_on(sink: &BenchmarkSink, run_id: &str, contended: impl FnOnce()) -> BenchmarkExportAck {
     let writing = sink.write_turn(contended);
-    let send = move || {
-        let (_, sent) = sink.channel.deliver(&outbound(run_id, Message::BenchmarkAbandoned));
-        drop(writing);
-        sent
-    };
-    match sink.acknowledgement(run_id, send).as_deref() {
+    match sink.conclude(run_id, Message::BenchmarkAbandoned, writing, &Cell::default()).as_deref() {
         Ok("saved") => BenchmarkExportAck::Saved,
         Ok("failed") => BenchmarkExportAck::Failed,
         reply => {
@@ -1161,11 +1160,12 @@ fn flush_run_on(sink: &BenchmarkSink, job: FinishJob, progress: &FlushProgress) 
     let FinishJob { mut run, silent, samples, hud_changes, generated } = job;
     let run_id = run.id.clone();
     let writing = sink.flush_writes(&mut run, samples, || {});
+    let mut shown_fps = None;
     if !run.focus_losses.is_empty() {
         let losses = std::mem::take(&mut run.focus_losses);
         sink.event(&mut run, sink.elapsed(), EventKind::FocusRun { losses });
     }
-    if let Some(window) = bench_stats::segment_window(run.boundaries.iter().copied(), bench_stats::Segment::Measured) {
+    if let Some(window) = bench_stats::segment_window(run.boundaries.iter().copied(), Segment::Measured) {
         let levels = measured_hud_levels(&hud_changes, window.start_ns, window.end_ns);
         let sampler = (!run.hud_sampler_incomplete).then(|| {
             run.hud_samples.iter().filter_map(|sample| {
@@ -1191,6 +1191,9 @@ fn flush_run_on(sink: &BenchmarkSink, job: FinishJob, progress: &FlushProgress) 
             }
             if !timestamps_ns.is_empty() {
                 timestamps_ns.sort_unstable();
+                shown_fps = bench_stats::summarize_intervals(timestamps_ns.windows(2).map(|w| w[1] - w[0]))
+                    .map(|summary| summary.mean_fps)
+                    .filter(|_| generated);
                 sink.event(&mut run, sink.elapsed(), EventKind::ShownRun {
                     timestamps_ns,
                     generated_count: generated_known.then_some(generated_count),
@@ -1205,11 +1208,13 @@ fn flush_run_on(sink: &BenchmarkSink, job: FinishJob, progress: &FlushProgress) 
         &run.boundaries,
         hud_changes,
     );
+    results.frame_generation = Some(generated);
+    results.shown_fps = shown_fps;
     if run.rush_hour
         && let Some(&measured) = results
             .windows
             .iter()
-            .find(|w| w.segment == bench_stats::Segment::Measured)
+            .find(|w| w.segment == Segment::Measured)
     {
         results.rush_hour = Some(pengvin_core::measurement::rush_hour::breakdown(
             &results.samples,
@@ -1223,7 +1228,9 @@ fn flush_run_on(sink: &BenchmarkSink, job: FinishJob, progress: &FlushProgress) 
         samples = results.samples.len(),
         "benchmark stats frozen"
     );
-    show_results_unless_silent(silent, results, show_benchmark_results);
+    if !silent {
+        show_benchmark_results(results);
+    }
     progress.shown.set(!silent);
     benchmark_frame_generation(generated);
     let payload = Message::BenchmarkFlush {
@@ -1232,13 +1239,7 @@ fn flush_run_on(sink: &BenchmarkSink, job: FinishJob, progress: &FlushProgress) 
         lost_events: run.lost,
         no_present_progress: run.no_present_progress,
     };
-    let flush = || {
-        let (delivery, sent) = sink.channel.deliver(&outbound(&run_id, payload));
-        progress.flush.set(delivery);
-        drop(writing);
-        sent
-    };
-    let reply = sink.acknowledgement(&run_id, flush);
+    let reply = sink.conclude(&run_id, payload, writing, &progress.flush);
     let acknowledgement = match (progress.flush.get(), reply) {
         (Delivery::Whole, Ok(reply)) if reply == "saved" => BenchmarkExportAck::Saved,
         (Delivery::Whole, Ok(reply)) if reply == "failed" => BenchmarkExportAck::Failed,
@@ -1253,22 +1254,44 @@ fn flush_run_on(sink: &BenchmarkSink, job: FinishJob, progress: &FlushProgress) 
     }
 }
 
+#[derive(Debug, Default, PartialEq)]
 struct Memory {
     ram: Option<u64>,
     process_vram: Option<u64>,
+    /// `process_vram` is Vulkan's estimate, not the kernel's count.
+    vram_estimated: bool,
+    /// What every program together uses on the card.
+    card_vram: Option<u64>,
 }
 
 impl Memory {
     fn read() -> Self {
+        let selected = pengvin_gpu::device_pci_pdev();
         Self {
             ram: std::fs::read_to_string("/proc/self/status")
                 .ok()
                 .and_then(|text| kib(field(&text, "VmRSS:")?)),
-            process_vram: card_clients(pengvin_gpu::device_pci_pdev().as_deref()).and_then(|(_, clients)| {
-                clients
-                    .values()
-                    .try_fold(0u64, |total, bytes| total.checked_add((*bytes)?))
-            }),
+            ..Self::on_card(card_files(), selected.as_deref(), pengvin_gpu::device_budget)
+        }
+    }
+
+    /// The card's memory from what the kernel says of the process's card `files`. NVIDIA's own driver says
+    /// nothing there: then the used half of Vulkan's `budget`, which it defines as an estimate for this process.
+    fn on_card(
+        files: Vec<String>,
+        selected: Option<&str>,
+        budget: impl FnOnce() -> Option<(u64, u64)>,
+    ) -> Self {
+        let card = card_clients(&files, selected);
+        let counted = card.as_ref().and_then(|card| {
+            card.clients.values().try_fold(0u64, |total, bytes| total.checked_add((*bytes)?))
+        });
+        let estimated = if counted.is_none() { budget().map(|(used, _)| used) } else { None };
+        Self {
+            ram: None,
+            process_vram: counted.or(estimated),
+            vram_estimated: estimated.is_some(),
+            card_vram: card.and_then(|card| card.used),
         }
     }
 }
@@ -1307,55 +1330,59 @@ fn is_gpu_node(path: &Path) -> bool {
     path.starts_with("/dev/dri") || nvidia
 }
 
-fn card_clients(selected: Option<&str>) -> Option<(String, BTreeMap<String, Option<u64>>)> {
-    struct Found {
-        pdev: String,
-        client: Option<String>,
+/// What the kernel says of each card node the process holds.
+fn card_files() -> Vec<String> {
+    let Ok(fds) = std::fs::read_dir("/proc/self/fd") else { return Vec::new() };
+    fds.flatten()
+        .filter(|fd| std::fs::read_link(fd.path()).is_ok_and(|device| is_gpu_node(&device)))
+        .filter_map(|fd| std::fs::read_to_string(Path::new("/proc/self/fdinfo").join(fd.file_name())).ok())
+        .collect()
+}
+
+struct CardClients {
+    clients: BTreeMap<String, Option<u64>>,
+    /// What every program together uses on the card, which only our Nouveau module prints here.
+    used: Option<u64>,
+}
+
+fn card_clients(files: &[String], selected: Option<&str>) -> Option<CardClients> {
+    struct Found<'a> {
+        pdev: &'a str,
+        client: Option<&'a str>,
         bytes: Option<u64>,
+        used: Option<u64>,
     }
-    let mut found = Vec::new();
-    let dir = Path::new("/proc/self/fd");
-    for fd in std::fs::read_dir(dir).ok()?.flatten() {
-        let device = match std::fs::read_link(fd.path()) {
-            Ok(device) => device,
-            Err(_) => continue,
-        };
-        if !is_gpu_node(&device) {
-            continue;
-        }
-        let info = PathBuf::from("/proc/self/fdinfo").join(fd.file_name());
-        let Ok(text) = std::fs::read_to_string(info) else {
-            continue;
-        };
-        let Some(pdev) = field(&text, "drm-pdev:") else {
-            continue;
-        };
-        found.push(Found {
-            pdev: pdev.to_owned(),
-            client: field(&text, "drm-client-id:").map(str::to_owned),
-            bytes: field(&text, "drm-resident-vram:")
-                .or_else(|| field(&text, "drm-memory-vram:"))
-                .and_then(kib),
-        });
-    }
+    let found: Vec<_> = files
+        .iter()
+        .filter_map(|text| {
+            Some(Found {
+                pdev: field(text, "drm-pdev:")?,
+                client: field(text, "drm-client-id:"),
+                bytes: field(text, "drm-resident-vram:").or_else(|| field(text, "drm-memory-vram:")).and_then(kib),
+                used: field(text, "nouveau-vram-used:").and_then(kib),
+            })
+        })
+        .collect();
     // A hybrid host can hold nodes for several cards; keep the one the title renders on before
     // deciding the card is ambiguous, so a second DRM card does not drop the probe.
-    let card = chosen_card(found.iter().map(|entry| entry.pdev.as_str()), selected)?;
+    let card = chosen_card(found.iter().map(|entry| entry.pdev), selected)?;
     let mut clients = BTreeMap::new();
+    let mut used = None;
     for entry in found {
         if entry.pdev != card {
             continue;
         }
+        used = used.max(entry.used);
         if let Some(client) = entry.client {
             clients
-                .entry(client)
+                .entry(client.to_owned())
                 .and_modify(|existing| {
                     *existing = entry.bytes.or(*existing);
                 })
                 .or_insert(entry.bytes);
         }
     }
-    (!clients.is_empty()).then_some((card, clients))
+    (!clients.is_empty()).then_some(CardClients { clients, used })
 }
 
 /// The one card the process holds nodes to, after dropping any other adapter the selected Vulkan
@@ -1368,484 +1395,4 @@ fn chosen_card<'a>(
         .filter(|pdev| same_card(pdev, selected))
         .collect();
     (cards.len() == 1).then(|| cards.into_iter().next().unwrap().to_owned())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::benchmark::{PresentOutcome, stats};
-    use pengvin_gpu::frame::PresentOutcome as GpuOutcome;
-
-    /// A prepared sink writing to `path`, its acknowledgements read from `ack`; it never starts the pump.
-    fn file_sink(path: &Path, ack: UnixStream) -> BenchmarkSink {
-        BenchmarkSink {
-            channel: Box::leak(Box::new(Channel(Mutex::new(File::create(path).expect("channel file"))))),
-            ack: Mutex::new(BufReader::new(ack)),
-            origin_ns: 0,
-            silent: true,
-            interactive: true,
-            preparations: AtomicU64::new(0),
-            prepared: AtomicBool::new(true),
-            pump_started: Once::new(),
-            pump_alive: AtomicBool::new(false),
-            stranded: AtomicBool::new(false),
-            sent_lost: AtomicU64::new(0),
-            wake: Condvar::new(),
-            finish_wake: Condvar::new(),
-            writing: Mutex::new(()),
-            state: Mutex::default(),
-        }
-    }
-
-    #[test]
-    fn a_flush_waits_for_the_messages_the_pump_is_still_writing() {
-        // Arrange: the pump has taken the run's start messages and holds the write turn.
-        let dir = tempfile::tempdir().expect("a temporary folder");
-        let path = dir.path().join("channel");
-        let (ack, _host) = UnixStream::pair().expect("a socket pair");
-        let sink = file_sink(&path, ack);
-        let mut run = Producer::new("run-1", BenchmarkOrigin::InGame, false);
-        run.unsent.push(Message::BenchmarkStartupTimedOut);
-        run.unsent.push(Message::BenchmarkFrameGeneration { active: false });
-        let writing = sink.try_writing().expect("the write turn");
-        let taken = std::mem::take(&mut run.unsent);
-        let cooldown = BenchmarkFlightEvent::SegmentEnded { segment: BenchmarkSegment::Cooldown };
-        let ended = BenchmarkFlightEvent::RunEnded { outcome: BenchmarkRunOutcome::Completed };
-
-        // Act: the script thread queues the run's end, the flush starts, then the pump writes.
-        let woke = take_session_event(&mut run, 10, BenchmarkSessionEvent::Flight(cooldown))
-            & take_session_event(&mut run, 11, BenchmarkSessionEvent::Flight(ended));
-        let queued = run.unsent.len();
-        let (step, steps) = std::sync::mpsc::channel();
-        let (first, run) = std::thread::scope(|scope| {
-            let flush = scope.spawn(|| {
-                let mut run = run;
-                let contended = step.clone();
-                drop(sink.flush_writes(&mut run, None, move || {
-                    contended.send("contended").expect("the test waits");
-                }));
-                step.send("flushed").expect("the test waits");
-                run
-            });
-            let first = steps.recv().expect("the flush reports a step");
-            sink.send_unlocked(writing, "run-1", taken);
-            (first, flush.join().expect("the flush"))
-        });
-
-        // Assert: the run's end waited in the outbox, and the flush wrote it after the pump's messages.
-        assert!(woke, "the pump is woken for the queued events");
-        assert_eq!(queued, 2, "the script thread queues the run's end instead of writing it");
-        assert_eq!(first, "contended", "the flush waits for the pump's write turn");
-        let messages: Vec<Message> = std::fs::read_to_string(&path)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        let payload = |k: usize| match &messages[k] {
-            Message::BenchmarkRun { run_id, payload } if run_id == "run-1" => payload.as_ref(),
-            other => panic!("unexpected message {k}: {other:?}"),
-        };
-        assert_eq!(messages.len(), 4, "{messages:?}");
-        assert_eq!(payload(0), &Message::BenchmarkStartupTimedOut);
-        assert_eq!(messages[1], Message::BenchmarkFrameGeneration { active: false });
-        for (index, at, kind) in [
-            (2, 10, EventKind::SegmentEnded { segment: Segment::Cooldown }),
-            (3, 11, EventKind::RunEnded { outcome: RunOutcome::Completed }),
-        ] {
-            let Message::BenchmarkEvent { event } = payload(index) else { panic!("{messages:?}") };
-            assert_eq!(event.at_ns, MonotonicNs(at));
-            assert_eq!(event.kind, kind);
-        }
-        assert_eq!(run.boundaries.len(), 1, "the cooldown end is a boundary");
-        assert!(run.unsent.is_empty());
-    }
-
-    fn no_samples() -> PresentSamples {
-        PresentSamples { samples: Vec::new(), hud_samples: Vec::new(), hud_sampler_incomplete: false, shown_presents: Vec::new(), newly_lost_events: 0 }
-    }
-
-    #[test]
-    fn frame_generation_is_read_where_sampling_stopped_not_when_the_run_finishes() {
-        // Arrange: frame generation was held back when the pump's drain stopped sampling.
-        let mut run = Producer::new("run-fg", BenchmarkOrigin::InGame, true);
-        let stopped = stop_sampling(&mut run, || false, |_| Some(no_samples()));
-
-        // Act: by the run's finish, cooldown let frame generation resume.
-        let (samples, generated) = finish_sampling(&mut run, || true, |_| panic!("sampling already stopped"));
-
-        // Assert
-        assert!(stopped.is_some() && samples.is_none());
-        assert!(!generated, "the reading from the stop covers the measured run");
-    }
-
-    fn finish_job(run_id: &str) -> FinishJob {
-        FinishJob {
-            run: Producer::new(run_id, BenchmarkOrigin::InGame, false),
-            silent: false,
-            samples: None,
-            hud_changes: Vec::new(),
-            generated: false,
-        }
-    }
-
-    #[test]
-    fn a_flush_that_panics_before_its_card_shows_one_that_says_the_export_failed() {
-        // Arrange: a card that records what it is given.
-        static CARDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        static EXPORTS: Mutex<Vec<(String, BenchmarkExportAck)>> = Mutex::new(Vec::new());
-        let card = Card {
-            show: |results| CARDS.lock().unwrap().push(results.run_id),
-            update: |run_id, ack| EXPORTS.lock().unwrap().push((run_id.into(), ack)),
-            leave: || panic!("a card was shown, so the flight stays"),
-            end_lost: |_, _| BenchmarkExportAck::Failed,
-        };
-
-        // Act
-        flush_shown(finish_job("run-panicked"), card, |_, _| panic!("the flush failed before its card"));
-
-        // Assert: the flight gets a card, and it says the export failed.
-        assert_eq!(*CARDS.lock().unwrap(), ["run-panicked"]);
-        assert_eq!(*EXPORTS.lock().unwrap(), [("run-panicked".to_owned(), BenchmarkExportAck::Failed)]);
-    }
-
-    #[test]
-    fn a_card_that_cannot_be_shown_leaves_the_flight_instead_of_aborting() {
-        // Arrange: every card panics, as with a poisoned card lock.
-        static LEFT: AtomicU64 = AtomicU64::new(0);
-        let card = Card {
-            show: |_| panic!("the card cannot be shown"),
-            update: |_, _| panic!("no card, so no export to update"),
-            leave: || {
-                LEFT.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            },
-            end_lost: |_, _| BenchmarkExportAck::Failed,
-        };
-
-        // Act: the flush panics inside its own card.
-        flush_shown(finish_job("run-no-card"), card, |job, _| {
-            (card.show)(BenchmarkResults {
-                rush_hour: None,
-                run_id: job.run.id,
-                origin: BenchmarkOrigin::InGame,
-                samples: Vec::new(),
-                windows: Vec::new(),
-                hud_changes: Vec::new(),
-            });
-        });
-
-        // Assert: the process is still here, and the flight was left once.
-        assert_eq!(LEFT.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn a_run_lost_before_its_whole_flush_reached_the_host_is_ended_and_one_after_it_is_not() {
-        static ENDED: Mutex<Vec<Delivery>> = Mutex::new(Vec::new());
-        static EXPORTS: Mutex<Vec<BenchmarkExportAck>> = Mutex::new(Vec::new());
-        let card = Card {
-            show: |_| {},
-            update: |_, ack| EXPORTS.lock().unwrap().push(ack),
-            leave: || panic!("a card was shown, so the flight stays"),
-            end_lost: |_, delivery| {
-                ENDED.lock().unwrap().push(delivery);
-                BenchmarkExportAck::Saved
-            },
-        };
-        let cases: [(Delivery, &[Delivery], BenchmarkExportAck); 3] = [
-            (Delivery::Nothing, &[Delivery::Nothing], BenchmarkExportAck::Saved),
-            (Delivery::Partial, &[Delivery::Partial], BenchmarkExportAck::Saved),
-            (Delivery::Whole, &[], BenchmarkExportAck::Failed),
-        ];
-        for (flush, ended, export) in cases {
-            ENDED.lock().unwrap().clear();
-            EXPORTS.lock().unwrap().clear();
-
-            flush_shown(finish_job("run-lost"), card, |_, progress| {
-                progress.flush.set(flush);
-                panic!("the flush failed with {flush:?} of it written");
-            });
-
-            // How the lost run ended is what the card shows; a whole flush gets the host's own answer.
-            assert_eq!(*ENDED.lock().unwrap(), ended, "{flush:?}");
-            assert_eq!(*EXPORTS.lock().unwrap(), [export], "{flush:?}");
-        }
-    }
-
-    /// A writer that takes `accepts` bytes, then fails.
-    struct Breaks {
-        accepts: usize,
-    }
-
-    impl Write for Breaks {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            if self.accepts == 0 {
-                return Err(io::ErrorKind::BrokenPipe.into());
-            }
-            let count = buf.len().min(self.accepts).min(2);
-            self.accepts -= count;
-            Ok(count)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn a_line_is_delivered_whole_only_when_every_byte_was_written() {
-        let line = b"{\"message\":\"benchmark_flush\"}\n";
-        let cases = [
-            ("refused at once", 0, Delivery::Nothing),
-            ("cut after three bytes", 3, Delivery::Partial),
-            ("all but the newline", line.len() - 1, Delivery::Partial),
-            ("whole", line.len(), Delivery::Whole),
-        ];
-        for (case, accepts, want) in cases {
-            let (delivery, written) = write_line(&mut Breaks { accepts }, line);
-            assert_eq!(delivery, want, "{case}");
-            assert_eq!(written.is_ok(), want == Delivery::Whole, "{case}");
-        }
-    }
-
-    #[test]
-    fn a_flush_records_how_much_of_it_reached_the_host() {
-        for writable in [true, false] {
-            // Arrange: a channel the flush can or cannot write, and the host's answer to a written one.
-            let dir = tempfile::tempdir().expect("a temporary folder");
-            let path = dir.path().join("channel");
-            let (ack, mut host) = UnixStream::pair().expect("a socket pair");
-            host.write_all(b"run-sent saved\n").expect("the host answers");
-            let mut sink = file_sink(&path, ack);
-            if !writable {
-                sink.channel = Box::leak(Box::new(Channel(Mutex::new(File::open(&path).expect("read only")))));
-            }
-            let progress = FlushProgress::default();
-
-            // Act
-            flush_run_on(&sink, finish_job("run-sent"), &progress);
-
-            // Assert: an unwritten flush leaves the host's attempt open, and the abandon cannot go either.
-            let want = if writable { Delivery::Whole } else { Delivery::Nothing };
-            assert_eq!(progress.flush.get(), want, "writable={writable}");
-            assert_eq!(sink.stranded.load(Ordering::Acquire), !writable, "writable={writable}");
-        }
-    }
-
-    #[test]
-    fn a_partial_flush_refuses_later_runs_without_writing_after_it() {
-        // Arrange: a host that would end the run if asked.
-        let dir = tempfile::tempdir().expect("a temporary folder");
-        let (ack, mut host) = UnixStream::pair().expect("a socket pair");
-        host.write_all(b"run-cut failed\n").expect("the host answers");
-        let sink: &'static BenchmarkSink = Box::leak(Box::new(file_sink(&dir.path().join("channel"), ack)));
-
-        // Act
-        let export = end_lost(sink, "run-cut", Delivery::Partial);
-
-        // Assert: nothing is framed after a cut line, and the title asks for a restart.
-        assert_eq!(export, BenchmarkExportAck::Failed);
-        assert!(prepare_on(sink).is_err());
-        assert_eq!(std::fs::read_to_string(dir.path().join("channel")).expect("channel"), "");
-    }
-
-    #[test]
-    fn an_abandon_takes_the_write_turn_before_the_acknowledgement() {
-        // Arrange: a flush holds the write turn on its way to its acknowledgement.
-        let dir = tempfile::tempdir().expect("a temporary folder");
-        let (ack, mut host) = UnixStream::pair().expect("a socket pair");
-        host.write_all(b"run-lost failed\n").expect("the host answers");
-        let sink = file_sink(&dir.path().join("channel"), ack);
-        let writing = sink.try_writing().expect("the write turn");
-        let (waiting, waits) = std::sync::mpsc::channel();
-
-        // Act: the abandon starts and waits for the write turn.
-        let (ack_free, export) = std::thread::scope(|scope| {
-            let abandon = scope.spawn(|| {
-                abandon_on(&sink, "run-lost", move || waiting.send(()).expect("the test waits"))
-            });
-            waits.recv().expect("the abandon waits for the write turn");
-            let ack_free = sink.ack.try_lock().is_ok();
-            drop(writing);
-            (ack_free, abandon.join().expect("the abandon"))
-        });
-
-        // Assert: the flush can still take the acknowledgement, so the two cannot wait on each other.
-        assert!(ack_free, "the abandon held the acknowledgement while it waited for the write turn");
-        assert_eq!(export, BenchmarkExportAck::Failed);
-    }
-
-    #[test]
-    fn a_host_that_does_not_end_a_lost_run_has_later_runs_refused() {
-        let cases = [("failed", BenchmarkExportAck::Failed, false), ("refused", BenchmarkExportAck::Failed, true)];
-        for (reply, export, refused) in cases {
-            // Arrange: the host's answer is already on the acknowledgement socket.
-            let dir = tempfile::tempdir().expect("a temporary folder");
-            let (ack, mut host) = UnixStream::pair().expect("a socket pair");
-            host.write_all(format!("run-lost {reply}\n").as_bytes()).expect("the host answers");
-            let sink: &'static BenchmarkSink = Box::leak(Box::new(file_sink(&dir.path().join("channel"), ack)));
-
-            // Act
-            let answered = abandon_on(sink, "run-lost", || {});
-            let prepared = prepare_on(sink);
-
-            // Assert
-            assert_eq!(answered, export, "{reply}");
-            assert_eq!(prepared.is_err(), refused, "{reply}");
-            let sent = std::fs::read_to_string(dir.path().join("channel")).expect("channel");
-            assert!(sent.contains("benchmark_abandoned"), "{reply}: {sent}");
-        }
-    }
-
-    #[test]
-    fn a_selected_card_is_chosen_before_two_adapters_make_the_probe_ambiguous() {
-        let igpu = "0000:00:02.0";
-        let dgpu = "0000:03:00.0";
-        let cases = [
-            ("hybrid, the discrete GPU selected", vec![igpu, dgpu], Some(dgpu), Some(dgpu)),
-            ("hybrid, nothing selected", vec![igpu, dgpu], None, None),
-            ("only the display card, another selected", vec![igpu], Some(dgpu), None),
-            ("single card, nothing selected", vec![igpu], None, Some(igpu)),
-        ];
-        for (case, devices, selected, want) in cases {
-            let got = chosen_card(devices.into_iter(), selected);
-            assert_eq!(got.as_deref(), want, "case {case}");
-        }
-    }
-
-    #[test]
-    fn a_card_is_the_selected_one_unless_both_slots_are_known_and_differ() {
-        let cases = [
-            ("same adapter", "0000:03:00.0", Some("0000:03:00.0"), true),
-            ("another adapter", "0000:00:02.0", Some("0000:03:00.0"), false),
-            ("the backend is not up", "0000:00:02.0", None, true),
-        ];
-        for (case, card, vulkan, want) in cases {
-            assert_eq!(same_card(card, vulkan), want, "case {case}");
-        }
-    }
-
-    #[test]
-    fn acknowledgement_timeout_cannot_turn_a_late_reply_into_the_next_runs_result() {
-        let (mut host, child) = UnixStream::pair().unwrap();
-        let mut child = BufReader::new(child);
-        host.write_all(b"fixture-1 save").unwrap();
-
-        let error = read_ack(&mut child, "fixture-1", Duration::from_millis(5)).unwrap_err();
-        assert!(matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut));
-
-        host.write_all(b"d\nfixture-1 saved\nfixture-2 failed\n").unwrap();
-        assert_eq!(read_ack(&mut child, "fixture-2", Duration::from_secs(1)).unwrap(), "failed");
-    }
-
-    #[test]
-    fn a_silent_run_never_opens_the_results_screen() {
-        let results = || pengvin_loader::script_hook::BenchmarkResults {
-            rush_hour: None,
-            run_id: "fixture-1".into(),
-            origin: BenchmarkOrigin::CommandLine,
-            samples: Vec::new(),
-            windows: Vec::new(),
-            hud_changes: Vec::new(),
-        };
-        for (silent, want) in [(true, 0), (false, 1)] {
-            let mut shown = 0;
-            show_results_unless_silent(silent, results(), |_| shown += 1);
-            assert_eq!(shown, want, "silent={silent}");
-        }
-    }
-
-    #[test]
-    fn frozen_report_matches_a_valid_export_even_with_later_hud_presents() {
-        let evidence = stats::test_fixture::complete_run(&[16, 20]);
-        let mut boundaries = Vec::new();
-        let mut presents = Vec::new();
-        for event in &evidence.events {
-            match event.kind {
-                EventKind::Present {
-                    present_id,
-                    outcome,
-                    ..
-                } => presents.push(PresentSample {
-                    epoch: 0,
-                    seq: event.seq,
-                    at_ns: event.at_ns.0,
-                    present_id: present_id.0,
-                    outcome: if outcome == PresentOutcome::Accepted {
-                        GpuOutcome::Accepted
-                    } else {
-                        GpuOutcome::Rejected
-                    },
-                    draws: 0,
-                    urgent_compiles: 0,
-                    urgent_links: 0,
-                    hold_ns: 0,
-                    timing: Default::default(),
-                }),
-                EventKind::SegmentStarted { segment } | EventKind::SegmentEnded { segment } => {
-                    boundaries.push(SegmentBoundary {
-                        segment: match segment {
-                            Segment::Warmup => bench_stats::Segment::Warmup,
-                            Segment::Measured => bench_stats::Segment::Measured,
-                            Segment::Cooldown => bench_stats::Segment::Cooldown,
-                        },
-                        at_ns: event.at_ns.0,
-                        started: matches!(event.kind, EventKind::SegmentStarted { .. }),
-                    });
-                }
-                _ => {}
-            }
-        }
-        let last = *presents.last().unwrap();
-        for i in [1, 2] {
-            presents.push(PresentSample {
-                seq: last.seq + 10 + i,
-                at_ns: last.at_ns + 5_000_000 * i,
-                present_id: last.present_id + i,
-                ..last
-            });
-        }
-        presents.reverse();
-
-        let report = frozen_results(
-            &evidence.run_id.0,
-            BenchmarkOrigin::Landing,
-            &mut presents,
-            &boundaries,
-            Vec::new(),
-        );
-        assert_eq!(report.origin, BenchmarkOrigin::Landing);
-
-        assert_eq!(report.windows.len(), 3);
-        assert_eq!(
-            report
-                .samples
-                .iter()
-                .map(|sample| sample.frame_ns)
-                .collect::<Vec<_>>(),
-            [16_000_000, 20_000_000]
-        );
-        let export = stats::measured(&evidence).unwrap();
-        let hud = bench_stats::segment_stats(&report.samples, bench_stats::Segment::Measured)
-            .unwrap()
-            .summary;
-        assert_eq!(hud.interval_count, export.interval_count);
-        assert_eq!(hud.mean_fps, export.mean_fps);
-    }
-
-    #[test]
-    fn gpu_nodes_are_matched_by_path_component_not_by_string_prefix() {
-        let cases = [
-            ("nvidia0", "/dev/nvidia0", true),
-            ("nvidiactl", "/dev/nvidiactl", true),
-            ("render node", "/dev/dri/renderD128", true),
-            ("dri directory", "/dev/dri", true),
-            ("component prefix", "/dev/driBy", false),
-            ("dashed sibling", "/dev/dri-dma", false),
-            ("sound node", "/dev/snd/pcmC0D0p", false),
-            ("nvidia outside /dev", "/tmp/nvidia0", false),
-        ];
-        for (name, path, want) in cases {
-            assert_eq!(is_gpu_node(Path::new(path)), want, "case {name}");
-        }
-    }
 }

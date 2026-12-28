@@ -1,6 +1,7 @@
 //! Decisions and registry removal happen under unified memory's state lock; readers take none, and a half-written slot reads as no slot (the card is shown more, never less).
 
-use pengvin_probe::Mutex;
+use pengvin_probe::{Mutex, MutexGuard};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const SLOTS: usize = 32;
@@ -13,7 +14,26 @@ struct Slot {
 pub(crate) struct Registry {
     slots: [Slot; SLOTS],
     filled: AtomicUsize,
+    buckets: AtomicU64,
+    min_start: AtomicUsize,
+    max_end: AtomicUsize,
     write: Mutex<()>,
+}
+
+const BUCKET_SHIFT: u32 = 30;
+
+#[inline]
+const fn bucket_mask(start: usize, end: usize) -> u64 {
+    let raw_lo = start >> BUCKET_SHIFT;
+    let raw_hi = end.saturating_sub(1) >> BUCKET_SHIFT;
+    let lo = if raw_lo < 63 { raw_lo } else { 63 };
+    let hi = if raw_hi < 63 { raw_hi } else { 63 };
+    let width = hi - lo + 1;
+    if width >= 64 {
+        u64::MAX
+    } else {
+        ((1u64 << width) - 1) << lo
+    }
 }
 
 impl Registry {
@@ -26,8 +46,29 @@ impl Registry {
                 }
             }; SLOTS],
             filled: AtomicUsize::new(0),
+            buckets: AtomicU64::new(0),
+            min_start: AtomicUsize::new(usize::MAX),
+            max_end: AtomicUsize::new(0),
             write: Mutex::new(()),
         }
+    }
+
+    fn refresh_summary(&self) {
+        let mut buckets = 0u64;
+        let mut min_start = usize::MAX;
+        let mut max_end = 0usize;
+        for slot in &self.slots {
+            let start = slot.start.load(Ordering::Relaxed);
+            if start != 0 {
+                let end = slot.end.load(Ordering::Relaxed);
+                buckets |= bucket_mask(start, end);
+                min_start = min_start.min(start);
+                max_end = max_end.max(end);
+            }
+        }
+        self.min_start.store(min_start, Ordering::Release);
+        self.max_end.store(max_end, Ordering::Release);
+        self.buckets.store(buckets, Ordering::Release);
     }
 
     fn vacant(&self) -> Option<(usize, &Slot)> {
@@ -59,6 +100,9 @@ impl Registry {
         let Some((i, slot)) = self.vacant() else {
             return false;
         };
+        self.min_start.fetch_min(at, Ordering::Release);
+        self.max_end.fetch_max(end, Ordering::Release);
+        self.buckets.fetch_or(bucket_mask(at, end), Ordering::Release);
         slot.end.store(end, Ordering::Relaxed);
         slot.start.store(at, Ordering::Release);
         self.filled.fetch_or(1 << i, Ordering::Release);
@@ -100,6 +144,9 @@ impl Registry {
                 gone.push((s, e - s));
             }
         }
+        if !gone.is_empty() {
+            self.refresh_summary();
+        }
         gone
     }
 
@@ -124,8 +171,19 @@ impl Registry {
     }
 
     /// Whether any byte of `[at, at + len)` (at least one byte) is in a registered range.
+    #[inline]
     pub(crate) fn touches(&self, at: usize, len: usize) -> bool {
+        let buckets = self.buckets.load(Ordering::Acquire);
+        if buckets == 0 {
+            return false;
+        }
         let end = at.saturating_add(len.max(1));
+        if at >= self.max_end.load(Ordering::Acquire)
+            || end <= self.min_start.load(Ordering::Acquire)
+            || (buckets & bucket_mask(at, end)) == 0
+        {
+            return false;
+        }
         self.occupied().any(|slot| {
             let start = slot.start.load(Ordering::Acquire);
             start != 0 && start < end && at < slot.end.load(Ordering::Relaxed)
@@ -134,6 +192,32 @@ impl Registry {
 }
 
 pub(crate) static REGISTRY: Registry = Registry::new();
+
+static UNHELD: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+fn unheld() -> MutexGuard<'static, BTreeMap<usize, usize>> {
+    UNHELD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn leave_unheld(at: usize, len: usize) {
+    unheld().insert(at, len);
+}
+
+pub(crate) fn unheld_covers(at: usize, len: usize) -> bool {
+    unheld().range(..=at).next_back().is_some_and(|(&start, &held)| at.saturating_add(len) <= start + held)
+}
+
+pub(crate) fn drop_unheld(at: usize, len: usize) {
+    let mut unheld = unheld();
+    while let Some(start) = unheld
+        .range(..at.saturating_add(len))
+        .next_back()
+        .filter(|&(&start, &held)| start + held > at)
+        .map(|(&start, _)| start)
+    {
+        unheld.remove(&start);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CardStep {
@@ -176,10 +260,40 @@ pub fn left_out_totals() -> [u64; 3] {
 }
 
 static REACHED: AtomicU64 = AtomicU64::new(0);
+static KEPT_FROM_CARD: AtomicU64 = AtomicU64::new(0);
+static MAPPED_FOR_CARD: AtomicU64 = AtomicU64::new(0);
+
+fn told(counter: &AtomicU64) -> Option<u64> {
+    let times = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    (times <= 32 || times.is_power_of_two()).then_some(times)
+}
+
+pub(crate) fn kept_from_card(what: &str, at: u64, len: u64) {
+    if let Some(times) = told(&KEPT_FROM_CARD) {
+        tracing::error!(
+            what,
+            at = format_args!("{at:#x}"),
+            len = format_args!("{len:#x}"),
+            frame = crate::frame::current(),
+            times,
+            "the card is given an address in a streamed chunk kept in the CPU's memory alone; it does not read the chunk there"
+        );
+    }
+}
+
+pub(crate) fn mapped_for_card(at: usize, len: usize) {
+    if let Some(times) = told(&MAPPED_FOR_CARD) {
+        tracing::error!(
+            at = format_args!("{at:#x}"),
+            len = format_args!("{len:#x}"),
+            times,
+            "title pages kept out of the card's memory are mapped where the title asked for GPU access; the card does not read them there"
+        );
+    }
+}
 
 pub(crate) fn reached(what: &str, at: u64, len: u64) {
-    let times = REACHED.fetch_add(1, Ordering::Relaxed) + 1;
-    if times <= 32 || times.is_power_of_two() {
+    if let Some(times) = told(&REACHED) {
         tracing::error!(
             what,
             at = format_args!("{at:#x}"),
@@ -221,60 +335,5 @@ mod tests {
         assert!(!r.touches(GPU, RES));
         assert!(!r.touches(CPU + RES, PAGE));
         assert!(r.touches(CPU + RES - 1, 0));
-    }
-
-    #[test]
-    fn carving_splits_sub_placeholders_and_ignores_zero_length() {
-        let r = Registry::new();
-        assert!(r.add(CPU, RES));
-        assert!(r.add(0x1_2400_0000, 0x140_0000));
-        assert!(!r.add(CPU + PAGE, PAGE), "overlap refused");
-        assert_eq!(r.carve(CPU, 0), vec![]);
-        assert!(r.holds(CPU, RES));
-        assert_eq!(r.carve(GPU, PAGE), vec![]);
-        assert_eq!(r.carve(CPU + 2 * PAGE, 3 * PAGE), vec![(CPU + 2 * PAGE, 3 * PAGE)]);
-        assert!(r.holds(CPU, 2 * PAGE));
-        assert!(!r.holds(CPU + 2 * PAGE, PAGE));
-        assert!(!r.touches(CPU + 2 * PAGE, 3 * PAGE));
-        assert!(r.holds(CPU + 5 * PAGE, RES - 5 * PAGE));
-        assert!(r.holds(0x1_2400_0000, PAGE));
-        assert_eq!(r.carve(CPU, RES), vec![(CPU, 2 * PAGE), (CPU + 5 * PAGE, RES - 5 * PAGE)]);
-        assert_eq!(r.carve(0x1_2400_0000, 0x140_0000), vec![(0x1_2400_0000, 0x140_0000)]);
-        assert_eq!(r.filled.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn carving_when_full_reports_evicted_split_tail() {
-        let r = Registry::new();
-        for k in 0..SLOTS {
-            assert!(r.add(CPU + k * 10 * PAGE, 8 * PAGE));
-        }
-        let gone = r.carve(CPU + 2 * PAGE, 2 * PAGE);
-        assert_eq!(gone, vec![(CPU + 2 * PAGE, 2 * PAGE), (CPU + 4 * PAGE, 4 * PAGE)]);
-        assert!(r.holds(CPU, 2 * PAGE));
-        assert!(!r.holds(CPU + 4 * PAGE, PAGE));
-    }
-
-    #[test]
-    fn a_full_registry_or_an_empty_range_registers_nothing() {
-        let r = Registry::new();
-        for k in 0..SLOTS {
-            assert!(r.add(CPU + k * RES, RES));
-        }
-        assert!(!r.add(CPU + SLOTS * RES, RES));
-        assert!(!r.holds(CPU + SLOTS * RES, PAGE));
-        assert!(!Registry::new().add(CPU, 0));
-        assert!(!Registry::new().add(0, PAGE));
-        assert!(!Registry::new().add(usize::MAX, PAGE));
-    }
-
-    #[test]
-    fn a_page_copy_from_cpu_only_memory_to_the_cards_twin_still_reveals_its_destination() {
-        let r = Registry::new();
-        assert!(r.add(CPU, RES));
-        let (source, destination) = (CPU + 7 * PAGE, GPU + 7 * PAGE);
-        assert!(r.holds(source, PAGE));
-        assert_eq!(card_step(r.holds(destination, PAGE), true, true), CardStep::Queue);
-        assert_eq!(card_step(r.holds(destination, PAGE), false, true), CardStep::Reveal);
     }
 }

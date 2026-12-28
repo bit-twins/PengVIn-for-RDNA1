@@ -8,6 +8,40 @@ use crate::topology::Affinity;
 use crate::vk::hdr_settings::{PeakNits, WhiteNits};
 use crate::vk::host::Portable;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsrPresenter {
+    Amd,
+    PreferPaced,
+    PacedOnly,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FsrMotion {
+    #[default]
+    Off,
+    Standard,
+    Adaptive,
+}
+
+pengvin_core::choices!(FsrMotion {
+    FsrMotion::Off => "Off",
+    FsrMotion::Standard => "Standard",
+    FsrMotion::Adaptive => "Adaptive",
+});
+
+impl FsrPresenter {
+    pub fn paced(self, shown: u32) -> bool {
+        shown >= 3 || self != Self::Amd
+    }
+
+    /// AMD's own presents need a compute queue to themselves. Without one PengVIn's presenter shows the frames.
+    /// `None` before the device is made.
+    pub(crate) fn paced_on(self, amd_queue: Option<bool>, shown: u32) -> bool {
+        amd_queue == Some(false) || self.paced(shown)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub cache: Place,
@@ -17,18 +51,31 @@ pub struct Settings {
     /// `display.refresh_slots` at launch: frame generation presents one frame per refresh, mid-slot, VRR or not (the
     /// menu switches it live, [`crate::vk::dlssg::set_refresh_slots`]).
     pub refresh_slots: bool,
-    /// Frames shown a title frame with AMD's frame generation when driven by PengVIn's presenter
-    /// (3x and up with the MFG shim, or 2x when `display.fsr_paced` is enabled).
+    /// `display.xefg_async` at launch: XeFG runs on the compute queue where it can (the menu switches it live,
+    /// [`crate::vk::dlssg::set_xefg_async`]).
+    pub xefg_async: bool,
+    /// `display.frame_catch_up` at launch: generated frames are spaced evenly when batches run late (the menu
+    /// switches it live, [`crate::vk::dlssg::set_frame_catch_up`]).
+    pub frame_catch_up: bool,
     pub fsr_frames: Option<crate::vk::dlssg::Shown>,
-    /// `display.fsr_paced`: pace FSR 2x through PengVIn's presenter instead of AMD's swapchain.
-    pub fsr_paced: bool,
+    pub fsr_presenter: FsrPresenter,
+    pub fsr_graphics_present: bool,
+    pub fsr_motion: FsrMotion,
     /// `display.fsr_vehicle_disocclusion`: opt-in repair of vehicle disocclusion pixels in the paced FSR 2x generated midpoint (default off).
     pub fsr_vehicle_disocclusion: bool,
+    pub world_mip_bias: f32,
     pub frame_generation_guard: bool,
+    pub frame_warp: bool,
     pub hdr: Hdr,
     pub present_limit: Option<NonZeroU64>,
-    pub kept_mb: KeptMb,
+    pub kept_mb: Option<KeptMb>,
     pub linear_readback: bool,
+    /// `dev.unified_nvidia`: on NVIDIA's driver the card reads the title's memory from RAM, with no copy of its own.
+    pub unified_nvidia: bool,
+    /// `run.keep_free`, in bytes.
+    pub keep_free: u64,
+    /// `dev.rt_cores`: with `unified_nvidia`, rays go through NVIDIA's own structures instead of the title's.
+    pub rt_cores: bool,
     pub portable: Portable,
     pub compute_lanes: bool,
     pub affinity: Affinity,
@@ -40,9 +87,12 @@ pub struct Settings {
     /// The `host_rt::parts` switched off at launch (`display.ray_tracing` Custom), as bits of `Part::bit`.
     pub ray_tracing_parts_off: u32,
     pub radiance_cache: bool,
+    pub fast_lighting: bool,
+    pub coarse_shading: bool,
     /// `display.load_ray_tracing`: off, the title's prebuilt structures are never loaded and rays stay off for the whole run.
     pub load_ray_tracing: bool,
     pub dlss: Dlss,
+    pub ngx: Option<crate::vk::ngx::Libraries>,
     pub apex_nr: Option<crate::vk::dlssg::Asked>,
     pub xefg: Option<crate::vk::dlssg::xefg::Asked>,
     pub dlssg: Option<crate::vk::dlssg::Asked>,
@@ -52,7 +102,8 @@ pub struct Settings {
     pub discard: Discard,
     /// `dev.marks`: per-call GPU breadcrumbs (`VK_AMD_buffer_marker`) and hung-call sampler.
     pub marks: bool,
-    pub fast_shaders: bool,
+    pub fast_shaders: Option<bool>,
+    pub recoded_shaders: bool,
     pub rdna1_spread_slots: bool,
     pub rdna1_parallel_regions: bool,
     pub rdna1_box_unroll: bool,
@@ -62,6 +113,7 @@ pub struct Settings {
     pub rdna1_compact_streams: bool,
     /// `dev.fg_capture`: capture real frame generation inputs (color, depth, motion, camera) for offline replay.
     pub fg_capture: Option<FgCapture>,
+    pub fg_capture_sample: u32,
     /// `dev.upscaler_capture`: capture pre-upscale inputs and reference output into a `.pvup` file.
     pub upscaler_capture: Option<UpscalerCapture>,
     /// `dev.benchmark_allow_fg`: keep frame generation running during benchmark present sampling.
@@ -86,11 +138,14 @@ impl Card {
                 .filter(|gpu| gpu.vendor == card.vendor && gpu.device_id() == Some(card.device))
                 .min_by_key(|gpu| gpu.memory);
         }
-        if cards.iter().any(|gpu| gpu.vendor != 0x1002) {
+        if cards.iter().any(|gpu| gpu.vendor != pengvin_core::gpu::AMD) {
             return None;
         }
         let gpu = cards.iter().max_by_key(|gpu| (gpu.memory, gpu.boot))?;
-        (cards.len() == 1 || crate::vk::host::MenuFacts::discrete_rdna3(gpu.vendor, gpu.device_id()?)).then_some(gpu)
+        use crate::vk::host::{MenuFacts, Rdna};
+        let id = gpu.device_id()?;
+        (cards.len() == 1 || MenuFacts::discrete_rdna3(gpu.vendor, id)
+            || MenuFacts::resolve(gpu.vendor, id, "").rdna == Rdna::Rdna4).then_some(gpu)
     }
 }
 
@@ -113,20 +168,15 @@ impl TryFrom<String> for Card {
 pengvin_core::text!(Card);
 
 #[derive(Debug, Clone)]
-pub struct FgCapture {
+pub struct Capture {
     pub path: Place,
     pub frames: u32,
     pub skip: u32,
     pub on_measured: bool,
 }
 
-#[derive(Debug, Clone)]
-pub struct UpscalerCapture {
-    pub path: Place,
-    pub frames: u32,
-    pub skip: u32,
-    pub on_measured: bool,
-}
+pub type UpscalerCapture = Capture;
+pub type FgCapture = Capture;
 
 /// `display.frame_start`: what holds the beginning of the title's frames, at its pace wait, so that a frame begins as
 /// late as it can and still make its present ([`crate::pacing`]).
@@ -144,6 +194,7 @@ pub enum FrameStart {
     /// AMD Anti-Lag 2 (`VK_AMD_anti_lag`): RADV decides how long the frame waits, by how long the card takes.
     /// Where the device does not offer it, present-timed.
     AntiLag,
+    Reflex,
 }
 
 /// `dev.discard_zero`, `dev.discard_poison`, `dev.discard_tally`: how the title's discarding texture barriers are zeroed.
@@ -254,18 +305,19 @@ pengvin_core::choices!(CardDetail {
     CardDetail::Draws => "Draws",
 });
 
-pengvin_core::choices!(FrameStart {
+pengvin_core::choices!(rows FrameStart {
     FrameStart::Off => "Off",
     FrameStart::PresentTimed => "Present-Timed",
     FrameStart::GpuTimed => "GPU-Timed",
     FrameStart::GpuWait => "GPU Wait",
     FrameStart::AntiLag => "AMD Anti-Lag 2",
+    FrameStart::Reflex => "NVIDIA Reflex",
 });
 
 pengvin_core::choices!(DiscardZero {
-    DiscardZero::Each => "Each range",
+    DiscardZero::Each => "Each Range",
     DiscardZero::Fill => "Fill",
-    DiscardZero::Need => "Where needed",
+    DiscardZero::Need => "Where Needed",
 });
 
 pengvin_core::choices!(open DiscardPoison {
@@ -298,7 +350,7 @@ pub struct Hdr {
 }
 
 pengvin_core::bounded!(
-    pub struct KeptMb(u64) = 0,
+    pub struct KeptMb(u64),
     megabytes if megabytes <= 1 << 20,
     "megabytes up to 1048576 (a terabyte)"
 );
@@ -323,14 +375,23 @@ impl Settings {
             splash: false,
             vsync: false,
             refresh_slots: false,
+            xefg_async: true,
+            frame_catch_up: true,
             fsr_frames: None,
-            fsr_paced: false,
+            fsr_presenter: FsrPresenter::Amd,
+            fsr_graphics_present: false,
+            fsr_motion: FsrMotion::Off,
             fsr_vehicle_disocclusion: false,
+            world_mip_bias: 0.0,
             frame_generation_guard: false,
+            frame_warp: false,
             hdr: Hdr::default(),
             present_limit: None,
-            kept_mb: KeptMb::default(),
+            kept_mb: None,
             linear_readback: false,
+            unified_nvidia: true,
+            keep_free: 8 << 30,
+            rt_cores: true,
             portable: Portable::default(),
             compute_lanes: true,
             affinity: Affinity::default(),
@@ -340,8 +401,11 @@ impl Settings {
             ray_tracing: true,
             ray_tracing_parts_off: 0,
             radiance_cache: false,
+            fast_lighting: false,
+            coarse_shading: false,
             load_ray_tracing: true,
             dlss: Dlss::Off,
+            ngx: None,
             apex_nr: None,
             xefg: None,
             dlssg: None,
@@ -349,7 +413,8 @@ impl Settings {
             frame_latency: FrameLatency::default(),
             discard: Discard::default(),
             marks: false,
-            fast_shaders: true,
+            fast_shaders: Some(true),
+            recoded_shaders: true,
             rdna1_spread_slots: true,
             rdna1_parallel_regions: true,
             rdna1_box_unroll: true,
@@ -358,6 +423,7 @@ impl Settings {
             rdna1_stream_pushes: true,
             rdna1_compact_streams: true,
             fg_capture: None,
+            fg_capture_sample: 0,
             upscaler_capture: None,
             benchmark_allow_fg: false,
             card: None,
@@ -368,6 +434,9 @@ impl Settings {
 static SETTINGS: Installed<Settings> = Installed::new();
 
 pub fn install(settings: Settings) {
+    if settings.frame_warp {
+        pengvin_win32::look::enable();
+    }
     SETTINGS.install(settings);
 }
 

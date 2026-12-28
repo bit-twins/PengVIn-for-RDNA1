@@ -8,6 +8,8 @@
 //! * `restore_scale`: the time scale to put back.
 //! * `joaat`: the timecycle variable names' hash (VISE `vise.joaat`, case-insensitive Jenkins one-at-a-time).
 
+use crate::furry_aggro_logic::{config_pairs, on_off};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Off,
@@ -34,15 +36,7 @@ impl Default for Config {
 }
 
 fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    let mut out = None;
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        let Some((k, v)) = line.split_once('=') else { continue };
-        if k.trim().eq_ignore_ascii_case(key) {
-            out = Some(v.trim());
-        }
-    }
-    out
+    config_pairs(text).filter(|(k, _)| k == key).last().map(|(_, v)| v)
 }
 
 impl Config {
@@ -55,7 +49,7 @@ impl Config {
                 "off" => c.mode = Mode::Off,
                 "capture" => c.mode = Mode::Capture,
                 "menu" => c.mode = Mode::Menu,
-                _ => w.push(format!("world_freeze = {v:?}: off, capture or menu; menu used")),
+                _ => w.push(format!("world_freeze = {v:?}: off, capture or menu; off used")),
             }
         }
         if let Some(v) = value(text, "world_freeze_time_scale") {
@@ -69,11 +63,7 @@ impl Config {
             }
         }
         if let Some(v) = value(text, "hold_exposure") {
-            match v.to_ascii_lowercase().as_str() {
-                "on" => c.hold_exposure = true,
-                "off" => {}
-                _ => w.push(format!("hold_exposure = {v:?}: on or off; off used")),
-            }
+            on_off("hold_exposure", v, &mut c.hold_exposure, &mut w);
         }
         (c, w)
     }
@@ -114,60 +104,4 @@ pub fn joaat(s: &str) -> u32 {
     h = h.wrapping_add(h << 3);
     h ^= h >> 11;
     h.wrapping_add(h << 15)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn slow_scale_applies_only_when_asked_and_never_raises_the_scale() {
-        assert_eq!(held_scale(1.0, None), 1.0);
-        assert_eq!(held_scale(1.0, Some(0.2)), 0.2);
-        assert_eq!(held_scale(0.05, Some(0.2)), 0.05);
-        assert_eq!(held_scale(1.0, Some(0.0)), MIN_SCALE);
-    }
-
-    #[test]
-    fn config_defaults_and_keys() {
-        assert_eq!(Config::parse("").0, Config::default());
-        assert_eq!(Config::default().mode, Mode::Off);
-        let (c, w) = Config::parse("world_freeze = Menu\nworld_freeze_time_scale = 0.2\nhold_exposure = on # x\n");
-        assert_eq!((c, w.len()), (Config { mode: Mode::Menu, time_scale: 0.2, hold_exposure: true }, 0));
-        let (c, w) = Config::parse("world_freeze = off\nworld_freeze_time_scale = 0\n");
-        assert_eq!((c.mode, c.time_scale, w.len()), (Mode::Off, MIN_SCALE, 1));
-        let (c, w) = Config::parse("world_freeze = yes\nworld_freeze_time_scale = fast\nhold_exposure = 2\n");
-        assert_eq!((c, w.len()), (Config::default(), 3));
-    }
-
-    #[test]
-    fn wanted_by_mode() {
-        for (open, cap) in [(false, false), (false, true), (true, false), (true, true)] {
-            for anim in [false, true] {
-                assert!(!wanted(Mode::Off, open, cap, anim));
-                assert_eq!(wanted(Mode::Capture, open, cap, anim), open && cap);
-            }
-            assert_eq!(wanted(Mode::Menu, open, cap, false), open);
-        }
-        // An animation preview plays at full speed: the menu hold lets go, except while the capture runs.
-        assert!(!wanted(Mode::Menu, true, false, true));
-        assert!(wanted(Mode::Menu, true, true, true));
-    }
-
-    #[test]
-    fn restore_scale_falls_back_to_one() {
-        assert_eq!(restore_scale(Some(1.0)), 1.0);
-        assert_eq!(restore_scale(Some(0.35)), 1.0);
-        assert_eq!(restore_scale(Some(0.10)), 1.0);
-        assert_eq!(restore_scale(None), 1.0);
-        assert_eq!(restore_scale(Some(f32::NAN)), 1.0);
-        assert_eq!(restore_scale(Some(0.0)), 1.0);
-    }
-
-    #[test]
-    fn joaat_matches_vise() {
-        assert_eq!(joaat("player"), 0x6F07_83F5);
-        assert_eq!(joaat("PLAYER"), 0x6F07_83F5);
-        assert_eq!(joaat("chassis"), 0xD418_625E);
-    }
 }

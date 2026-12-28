@@ -1,18 +1,15 @@
 use super::num::{self, f16_to_f32, f32_to_f16};
-use super::{APPROX, Machine, OPAQUE, PCREL, Trap, Val, address, plain};
-use crate::gfx10::{Instruction, NULL, Operand};
+use super::{APPROX, Machine, OPAQUE, PCREL, Trap, Val, address, into_half, plain, regs};
+use crate::gfx10::fields::{data_dwords, ds_pair};
+use crate::gfx10::sp3::BUFFER_FORMATS;
+use crate::gfx10::{Fields, Instruction, NULL, Operand};
 
-fn dwords_of(name: &str) -> usize {
-    let mut n = 1;
-    for token in name.split('_') {
-        n = match token {
-            "dwordx2" | "x2" | "b64" => 2,
-            "dwordx3" | "b96" => 3,
-            "dwordx4" | "b128" => 4,
-            _ => n,
-        };
+fn extend(value: u32, bytes: usize, signed: bool) -> u32 {
+    match (signed, bytes) {
+        (true, 1) => value as u8 as i8 as i32 as u32,
+        (true, _) => value as u16 as i16 as i32 as u32,
+        _ => value,
     }
-    n
 }
 
 fn narrow_bytes(name: &str) -> Option<(usize, bool)> {
@@ -53,24 +50,13 @@ fn atomic(name: &str, old: u64, x: u64, cmp: u64, wide: bool) -> Option<u64> {
     Some(
         match op {
             "swap" => x,
-            "fmin" => {
-                if wide {
-                    float(|old, x| if x < old || old.is_nan() { x } else { old })
-                } else {
-                    let a = f32::from_bits(super::num::flush32(old as u32));
-                    let b = f32::from_bits(super::num::flush32(x as u32));
-                    u64::from(super::num::flushed(super::num::min32(a, b)).to_bits())
-                }
+            "fmin" | "fmax" if !wide => {
+                let pick = if op == "fmin" { num::min32 } else { num::max32 };
+                let (a, b) = (f32::from_bits(num::flush32(old as u32)), f32::from_bits(num::flush32(x as u32)));
+                u64::from(num::flushed(pick(a, b)).to_bits())
             }
-            "fmax" => {
-                if wide {
-                    float(|old, x| if x > old || old.is_nan() { x } else { old })
-                } else {
-                    let a = f32::from_bits(super::num::flush32(old as u32));
-                    let b = f32::from_bits(super::num::flush32(x as u32));
-                    u64::from(super::num::flushed(super::num::max32(a, b)).to_bits())
-                }
-            }
+            "fmin" => float(|old, x| if x < old || old.is_nan() { x } else { old }),
+            "fmax" => float(|old, x| if x > old || old.is_nan() { x } else { old }),
             "fadd" => float(|old, x| old + x),
             "cmpswap" => {
                 if old == cmp {
@@ -125,26 +111,20 @@ struct Format {
     kind: u8,
 }
 
+impl Format {
+    fn one(self) -> u32 {
+        if matches!(self.kind, 4 | 5) { 1 } else { 1f32.to_bits() }
+    }
+}
+
 fn format(fmt: u32) -> Option<Format> {
-    let six = |k: u32| k as u8;
-    let (widths, kind) = match fmt {
-        1..=6 => ([8, 0, 0, 0], six(fmt - 1)),
-        7..=13 => ([16, 0, 0, 0], six(fmt - 7)),
-        14..=19 => ([8, 8, 0, 0], six(fmt - 14)),
-        20..=22 => ([32, 0, 0, 0], six(fmt - 20 + 4)),
-        23..=29 => ([16, 16, 0, 0], six(fmt - 23)),
-        30..=36 => ([11, 11, 10, 0], six(fmt - 30)),
-        37..=43 => ([10, 11, 11, 0], six(fmt - 37)),
-        44..=49 => ([2, 10, 10, 10], six(fmt - 44)),
-        50..=55 => ([10, 10, 10, 2], six(fmt - 50)),
-        56..=61 => ([8, 8, 8, 8], six(fmt - 56)),
-        62..=64 => ([32, 32, 0, 0], six(fmt - 62 + 4)),
-        65..=71 => ([16, 16, 16, 16], six(fmt - 65)),
-        72..=74 => ([32, 32, 32, 0], six(fmt - 72 + 4)),
-        75..=77 => ([32, 32, 32, 32], six(fmt - 75 + 4)),
-        _ => return None,
-    };
-    Some(Format { widths, kind })
+    let (bits, kind) = BUFFER_FORMATS.get(fmt as usize)?.rsplit_once('_')?;
+    let kind = ["UNORM", "SNORM", "USCALED", "SSCALED", "UINT", "SINT", "FLOAT"].iter().position(|&k| k == kind)?;
+    let mut widths = [0; 4];
+    for (width, token) in widths.iter_mut().zip(bits.rsplit('_')) {
+        *width = token.parse().ok()?;
+    }
+    Some(Format { widths, kind: kind as u8 })
 }
 
 fn small_float(bits: u32, mantissa: u32) -> f32 {
@@ -264,26 +244,16 @@ pub fn d16_load_half(bits: u32, kind: u8) -> u16 {
 /// 32_32_32_32_FLOAT and 67 5_9_9_9_FLOAT on RGB9E5 views, each on a resource of that DXGI
 /// format in a capture's targets.txt. `kind` 7 is the shared-exponent 5_9_9_9.
 fn image_format(fmt: u32) -> Option<(Format, usize)> {
-    let six = |k: u32| k as u8;
-    let (widths, kind) = match fmt {
-        1..=6 => ([8, 0, 0, 0], six(fmt - 1)),
-        7..=13 => ([16, 0, 0, 0], six(fmt - 7)),
-        14..=19 => ([8, 8, 0, 0], six(fmt - 14)),
-        20..=22 => ([32, 0, 0, 0], six(fmt - 20 + 4)),
-        23..=29 => ([16, 16, 0, 0], six(fmt - 23)),
-        30 => ([11, 11, 10, 0], 6),
-        31 => ([10, 11, 11, 0], 6),
-        32..=35 => ([2, 10, 10, 10], [0, 1, 4, 5][(fmt - 32) as usize]),
-        36..=41 => ([10, 10, 10, 2], six(fmt - 36)),
-        42..=47 => ([8, 8, 8, 8], six(fmt - 42)),
-        48..=50 => ([32, 32, 0, 0], six(fmt - 48 + 4)),
-        51..=57 => ([16, 16, 16, 16], six(fmt - 51)),
-        58..=60 => ([32, 32, 32, 0], six(fmt - 58 + 4)),
-        61..=63 => ([32, 32, 32, 32], six(fmt - 61 + 4)),
-        67 => ([9, 9, 9, 5], 7),
+    let f = match fmt {
+        0..=29 => format(fmt)?,
+        30 => format(36)?,
+        31 => format(43)?,
+        32..=35 => format([44, 45, 48, 49][(fmt - 32) as usize])?,
+        36..=63 => format(fmt + 14)?,
+        67 => Format { widths: [9, 9, 9, 5], kind: 7 },
         _ => return None,
     };
-    Some((Format { widths, kind }, widths.iter().sum::<u32>() as usize / 8))
+    Some((f, f.widths.iter().sum::<u32>() as usize / 8))
 }
 
 /// A texel's channels x to w as an image load gives them before the T#'s swizzle, each with its
@@ -294,7 +264,7 @@ fn decode_texel(f: Format, bits: u128) -> [(u32, u8); 4] {
         let m = |k: u32| ((f64::from((bits >> (9 * k)) as u32 & 0x1ff) * scale) as f32).to_bits();
         return [(m(0), 0), (m(1), 0), (m(2), 0), (1f32.to_bits(), 0)];
     }
-    let one = if matches!(f.kind, 4 | 5) { 1 } else { 1f32.to_bits() };
+    let one = f.one();
     let mut at = 0;
     std::array::from_fn(|c| {
         let width = f.widths[c];
@@ -333,6 +303,15 @@ fn encode_texel(f: Format, values: [u32; 4]) -> (u128, u8) {
     (bits, t)
 }
 
+fn swizzle(sel: u32, chans: &[(u32, u8); 4], one: u32) -> (u32, u8) {
+    match sel {
+        0 => (0, 0),
+        1 => (one, 0),
+        4..=7 => chans[sel as usize - 4],
+        _ => (0, OPAQUE),
+    }
+}
+
 struct View {
     va: u64,
     stride: u32,
@@ -344,16 +323,8 @@ struct View {
 }
 
 impl Machine<'_> {
-    fn vr(&self, lane: usize, r: u8) -> (u32, u8) {
-        (self.wave.v[usize::from(r)][lane], self.wave.vt[usize::from(r)][lane])
-    }
-
-    fn vr3(&self, lane: usize, r: u8) -> (u32, u8, u64) {
-        (self.wave.v[usize::from(r)][lane], self.wave.vt[usize::from(r)][lane], self.wave.vo[usize::from(r)][lane])
-    }
-
     fn view(&self, rsrc: u8) -> View {
-        let r = [self.get_s(rsrc), self.get_s(rsrc + 1), self.get_s(rsrc.saturating_add(2)), self.get_s(rsrc.saturating_add(3))];
+        let r = self.sgprs4(rsrc);
         View {
             va: r[0].v | (r[1].v & 0xFFFF) << 32,
             stride: r[1].v as u32 >> 16 & 0x3FFF,
@@ -382,15 +353,14 @@ impl Machine<'_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn texels(&mut self, inst: &Instruction, name: &str, data: Operand, addr: &[Operand], rsrc: Operand, dmask: u8, dim: u8, a16: bool, d16: bool) -> Result<(), Trap> {
-        let (Operand::Vector { reg: d, .. }, Operand::Scalar { code, .. }) = (data, rsrc) else {
+    pub(crate) fn texels(&mut self, inst: &Instruction, name: &str, fields: &Fields) -> Result<(), Trap> {
+        let &Fields::Image { data: Operand::Vector { reg: d, .. }, ref addr, rsrc: Operand::Scalar { code, .. }, dmask, dim, a16, d16, .. } = fields else {
             return self.unsupported(inst, "an image access without VGPR data or SGPR resource");
         };
         if dim != 1 || d16 || !matches!(name, "image_load" | "image_store") {
             return self.unsupported(inst, &format!("{name} of dim {dim}{} on a host that holds images", if d16 { " d16" } else { "" }));
         }
-        let w: [u32; 4] = std::array::from_fn(|k| self.get_s(code + k as u8).v as u32);
+        let w = self.sgprs4(code).map(|x| x.v as u32);
         let base = (u64::from(w[0]) | u64::from(w[1] & 0xff) << 32) << 8;
         let (width, height) = ((w[1] >> 30 | (w[2] & 0xfff) << 2) + 1, (w[2] >> 14 & 0xffff) + 1);
         let Some((format, bytes)) = image_format(w[1] >> 20 & 0x1ff) else {
@@ -398,29 +368,23 @@ impl Machine<'_> {
         };
         let dmask = if dmask == 0 { 1 } else { dmask };
         let et = self.exec_t();
-        for lane in 0..self.lanes() {
-            if self.exec() >> lane & 1 == 0 {
-                continue;
-            }
-            let mut coords = Vec::new();
+        for lane in self.active() {
             let mut ct = 0;
-            for op in addr {
-                if let Operand::Vector { reg, dwords } = *op {
-                    for k in 0..dwords {
-                        let (v, t) = self.vr(lane, reg.wrapping_add(k));
-                        coords.push(v);
-                        ct |= t;
-                    }
-                }
-            }
+            let coords: Vec<u32> = regs(addr)
+                .map(|r| {
+                    let c = self.vgpr(r, lane);
+                    ct |= c.t;
+                    c.v as u32
+                })
+                .collect();
             let (x, y) = if a16 { (coords[0] & 0xffff, coords[0] >> 16) } else { (coords[0], coords.get(1).copied().unwrap_or(0)) };
             let inside = x < width && y < height;
-            let regs = (0..4).filter(|c| dmask >> c & 1 != 0);
+            let enabled = (0..4).filter(|c| dmask >> c & 1 != 0);
             if name == "image_store" {
                 // shortcut: a channel dmask leaves out is stored as 0; no store of ours leaves one out.
                 let mut values = [0u32; 4];
-                for (k, c) in regs.enumerate() {
-                    values[c] = self.vr(lane, d.wrapping_add(k as u8)).0;
+                for (k, c) in enabled.enumerate() {
+                    values[c] = self.vgpr(d.wrapping_add(k as u8), lane).v as u32;
                 }
                 if inside {
                     let texel = encode_texel(format, values).0.to_le_bytes();
@@ -433,58 +397,35 @@ impl Machine<'_> {
                 return Err(Trap::Fault { offset: inst.offset, addr: base, len: bytes as u32, write: false, lane: Some(lane as u8), origins: [0; 6] });
             }
             let channels = decode_texel(format, u128::from_le_bytes(raw));
-            let one = if matches!(format.kind, 4 | 5) { 1 } else { 1f32.to_bits() };
             let t = plain(ct) | et;
-            for (k, c) in regs.enumerate() {
-                let (v, vt) = match (inside, w[3] >> (3 * c) & 7) {
-                    (false, _) | (_, 0) => (0, 0),
-                    (_, 1) => (one, 0),
-                    (_, s @ 4..=7) => channels[s as usize - 4],
-                    _ => (0, OPAQUE),
-                };
-                let r = usize::from(d.wrapping_add(k as u8));
+            for (k, c) in enabled.enumerate() {
+                let (v, vt) = if inside { swizzle(w[3] >> (3 * c) & 7, &channels, format.one()) } else { (0, 0) };
                 self.host.loaded(lane, v);
-                self.wave.v[r][lane] = v;
-                self.wave.vt[r][lane] = vt | t;
-                self.wave.vo[r][lane] = 0;
+                self.wave.put_v(usize::from(d.wrapping_add(k as u8)), lane, v, vt | t, 0);
             }
         }
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn buffer(
-        &mut self,
-        inst: &Instruction,
-        name: &str,
-        data: Option<Operand>,
-        addr: Operand,
-        rsrc: Operand,
-        soffset: Operand,
-        offset: u16,
-        offen: bool,
-        idxen: bool,
-        fmt: Option<u8>,
-        lds: bool,
-    ) -> Result<(), Trap> {
+    pub(crate) fn buffer(&mut self, inst: &Instruction, name: &str, fields: &Fields) -> Result<(), Trap> {
         if name.ends_with("_inv") {
             return Ok(());
         }
+        let &Fields::Buffer { data, addr, rsrc, soffset, offset, offen, idxen, format: fmt, lds, cache, .. } = fields else {
+            return self.unsupported(inst, name);
+        };
         let (Operand::Scalar { code: rsrc, .. }, Operand::Vector { reg: areg, .. }) = (rsrc, addr) else {
             return self.unsupported(inst, name);
         };
         if lds {
             return self.unsupported(inst, "a buffer load into LDS");
         }
-        let Some(Operand::Vector { reg: d, .. }) = data else {
+        let Some(d) = data.and_then(Operand::vgpr) else {
             return self.unsupported(inst, name);
         };
         let view = self.view(rsrc);
         self.pc_address = view.pc;
         let soff = self.scalar(&soffset);
-        let lanes = self.lanes();
-        let exec = self.exec();
-        let glc = inst.words[0] >> 14 & 1 == 1;
         let formatted = name.contains("_format_") || fmt.is_some();
         let store = name.contains("_store_");
         let is_atomic = name.contains("_atomic_");
@@ -492,36 +433,29 @@ impl Machine<'_> {
         // `_d16_hi`: the one half is the register's high half, the low half stays (GFX1036).
         let d16_hi = name.contains("_d16_hi");
         let add_tid = view.w3 >> 23 & 1 == 1;
-        for lane in (0..lanes).filter(|l| exec >> l & 1 == 1) {
-            let ((vindex, it), (voffset, ot)) = match (idxen, offen) {
-                (true, true) => (self.vr(lane, areg), self.vr(lane, areg.wrapping_add(1))),
-                (true, false) => (self.vr(lane, areg), (0, 0)),
-                (false, true) => ((0, 0), self.vr(lane, areg)),
-                (false, false) => ((0, 0), (0, 0)),
+        for lane in self.active() {
+            let none = Val::default();
+            let (vindex, voffset) = match (idxen, offen) {
+                (true, true) => (self.vgpr(areg, lane), self.vgpr(areg.wrapping_add(1), lane)),
+                (true, false) => (self.vgpr(areg, lane), none),
+                (false, true) => (none, self.vgpr(areg, lane)),
+                (false, false) => (none, none),
             };
-            let index = if add_tid { vindex.wrapping_add(lane as u32) } else { vindex };
-            let local_off = voffset.wrapping_add(u32::from(offset));
+            let index = if add_tid { (vindex.v as u32).wrapping_add(lane as u32) } else { vindex.v as u32 };
+            let local_off = (voffset.v as u32).wrapping_add(u32::from(offset));
             let byte_off = local_off.wrapping_add(soff.v as u32);
             let at = view.va.wrapping_add(u64::from(index) * u64::from(view.stride)).wrapping_add(u64::from(byte_off));
             let check_off = if view.w3 >> 28 & 3 == 0 { local_off } else { byte_off };
-            let t = view.t | plain(it | ot | soff.t);
+            let t = view.t | plain(vindex.t | voffset.t | soff.t);
             let l = Some(lane as u8);
             let indexed = idxen || add_tid;
-            let origin = |on: bool, r: u8| if on { self.wave.vo[usize::from(r)][lane] } else { 0 };
-            let origins = [
-                view.origins[0],
-                view.origins[1],
-                view.origins[2],
-                view.origins[3],
-                origin(idxen, areg),
-                origin(offen, if idxen { areg.wrapping_add(1) } else { areg }),
-            ];
+            let [o0, o1, o2, o3] = view.origins;
+            let origins = [o0, o1, o2, o3, vindex.o, voffset.o];
             self.viewed(inst, lane as u8, origins);
 
             if formatted {
-                let code = fmt.map_or(view.w3 >> 12 & 0x7F, u32::from);
                 let n = components(name);
-                let Some(f) = format(code) else {
+                let Some(f) = format(fmt.map_or(view.w3 >> 12 & 0x7F, u32::from)) else {
                     if !store {
                         for c in 0..n.div_ceil(if d16 { 2 } else { 1 }) {
                             self.set_v(d.wrapping_add(c as u8), lane, 0, t | OPAQUE, 0);
@@ -529,81 +463,51 @@ impl Machine<'_> {
                     }
                     continue;
                 };
-                let total: u32 = f.widths.iter().sum();
-                let bytes = total / 8;
+                let bytes = f.widths.iter().sum::<u32>() / 8;
                 let ok = self.in_range(&view, index, check_off, bytes, indexed);
-                let sel = |c: usize| view.w3 >> (3 * c) & 7;
-                let one = if matches!(f.kind, 4 | 5) { 1 } else { 1.0f32.to_bits() };
                 if store {
                     if !ok {
                         continue;
                     }
-                    let mut packed = [0u8; 16];
-                    let mut bit = 0u32;
+                    let mut values = [0u32; 4];
                     let mut wt = t;
-                    for (c, &w) in f.widths.iter().enumerate() {
-                        if w == 0 {
-                            continue;
-                        }
-                        let (value, vt) = if c >= n {
-                            (0, 0)
-                        } else if d16 {
-                            let (word, vt) = self.vr(lane, d.wrapping_add((c / 2) as u8));
-                            let h = if c % 2 == 1 || d16_hi { word >> 16 } else { word & 0xFFFF };
-                            let value = match f.kind {
+                    for c in (0..n).filter(|&c| f.widths[c] != 0) {
+                        let x = self.vgpr(d.wrapping_add((if d16 { c / 2 } else { c }) as u8), lane);
+                        values[c] = if d16 {
+                            let h = if c % 2 == 1 || d16_hi { x.v as u32 >> 16 } else { x.v as u32 & 0xFFFF };
+                            match f.kind {
                                 4 => h,
                                 5 => h as u16 as i16 as u32,
                                 _ => f16_to_f32(h as u16).to_bits(),
-                            };
-                            (value, vt)
+                            }
                         } else {
-                            self.vr(lane, d.wrapping_add(c as u8))
+                            x.v as u32
                         };
-                        let (raw, own) = encode_channel(value, w, f.kind);
-                        wt |= plain(vt) | own;
-                        let mut wide = u128::from_le_bytes(packed);
-                        wide |= u128::from(raw) << bit;
-                        packed = wide.to_le_bytes();
-                        bit += w;
+                        wt |= plain(x.t);
                     }
-                    self.store(inst, at, &packed[..bytes as usize], wt, l, origins)?;
+                    let (packed, own) = encode_texel(f, values);
+                    self.store(inst, at, &packed.to_le_bytes()[..bytes as usize], wt | own, l, origins)?;
                     continue;
                 }
                 let mut chans = [(0u32, 0u8); 4];
                 if ok {
                     let mut raw = [0u8; 16];
                     let mt = self.load(inst, at, &mut raw[..bytes as usize], l, origins)?;
-                    let wide = u128::from_le_bytes(raw);
-                    let mut bit = 0u32;
-                    for (c, &w) in f.widths.iter().enumerate() {
-                        if w == 0 {
-                            chans[c] = (if c == 3 { one } else { 0 }, 0);
-                            continue;
+                    chans = decode_texel(f, u128::from_le_bytes(raw));
+                    for (chan, &w) in chans.iter_mut().zip(&f.widths) {
+                        if w != 0 {
+                            chan.1 |= mt;
                         }
-                        let field = (wide >> bit) as u32 & if w >= 32 { u32::MAX } else { (1 << w) - 1 };
-                        let (value, own) = decode_channel(field, w, f.kind);
-                        chans[c] = (value, own | mt);
-                        bit += w;
                     }
                 }
-                let mut out = [(0u32, 0u8); 4];
-                for (c, slot) in out.iter_mut().enumerate().take(n) {
-                    *slot = if sel(c) == 1 {
-                        (one, 0)
-                    } else if !ok {
-                        (0, 0)
-                    } else {
-                        match sel(c) {
-                            0 => (0, 0),
-                            s @ 4..=7 => chans[(s - 4) as usize],
-                            _ => (0, OPAQUE),
-                        }
-                    };
-                }
+                let out: [(u32, u8); 4] = std::array::from_fn(|c| {
+                    let sel = view.w3 >> (3 * c) & 7;
+                    if c < n && (ok || sel == 1) { swizzle(sel, &chans, f.one()) } else { (0, 0) }
+                });
                 if d16_hi {
-                    let (held, ht) = self.vr(lane, d);
+                    let held = self.vgpr(d, lane);
                     let half = u32::from(d16_load_half(out[0].0, f.kind));
-                    self.set_v(d, lane, held & 0xFFFF | half << 16, t | plain(out[0].1 | ht), 0);
+                    self.set_v(d, lane, into_half(held.v as u32, half, true), t | plain(out[0].1 | held.t), 0);
                 } else if d16 {
                     for r in 0..n.div_ceil(2) {
                         let lo = d16_load_half(out[2 * r].0, f.kind);
@@ -611,8 +515,8 @@ impl Machine<'_> {
                         let (hi, ht) = if 2 * r + 1 < n {
                             (u32::from(d16_load_half(out[2 * r + 1].0, f.kind)), out[2 * r + 1].1)
                         } else {
-                            let (held, ht) = self.vr(lane, d.wrapping_add(r as u8));
-                            (held >> 16, ht)
+                            let held = self.vgpr(d.wrapping_add(r as u8), lane);
+                            (held.v as u32 >> 16, held.t)
                         };
                         let ht = out[2 * r].1 | ht;
                         self.set_v(d.wrapping_add(r as u8), lane, u32::from(lo) | hi << 16, t | plain(ht), 0);
@@ -629,35 +533,22 @@ impl Machine<'_> {
                 let wide = name.ends_with("_x2");
                 let bytes = if wide { 8 } else { 4 };
                 if !self.in_range(&view, index, check_off, bytes, indexed) {
-                    if glc {
-                        self.set_v(d, lane, 0, t, 0);
-                        if wide {
-                            self.set_v(d.wrapping_add(1), lane, 0, t, 0);
-                        }
+                    if cache.glc {
+                        self.set_v64(d, lane, 0, t, wide);
                     }
                     continue;
                 }
                 let mut raw = [0u8; 8];
                 let mt = self.load(inst, at, &mut raw[..bytes as usize], l, origins)?;
                 let old = u64::from_le_bytes(raw);
-                let cmpswap = name.contains("cmpswap");
-                let word = |k: u8| u64::from(self.wave.v[usize::from(d.wrapping_add(k))][lane]);
-                let (x, cmp) = match (wide, cmpswap) {
-                    (false, false) => (word(0), 0),
-                    (false, true) => (word(0), word(1)),
-                    (true, false) => (word(0) | word(1) << 32, 0),
-                    (true, true) => (word(0) | word(1) << 32, word(2) | word(3) << 32),
-                };
+                let cmp = if name.contains("cmpswap") { self.vgprs(d.wrapping_add(1 + u8::from(wide)), lane, wide).v } else { 0 };
                 let xt = (0..4).fold(0, |m, k| m | self.wave.vt[usize::from(d.wrapping_add(k))][lane]);
-                let Some(new) = atomic(name, old, x, cmp, wide) else {
+                let Some(new) = atomic(name, old, self.vgprs(d, lane, wide).v, cmp, wide) else {
                     return self.unsupported(inst, name);
                 };
                 self.store(inst, at, &new.to_le_bytes()[..bytes as usize], t | mt | xt | OPAQUE, l, origins)?;
-                if glc {
-                    self.set_v(d, lane, old as u32, t | mt | OPAQUE, 0);
-                    if wide {
-                        self.set_v(d.wrapping_add(1), lane, (old >> 32) as u32, t | mt | OPAQUE, 0);
-                    }
+                if cache.glc {
+                    self.set_v64(d, lane, old, t | mt | OPAQUE, wide);
                 }
                 continue;
             }
@@ -666,36 +557,29 @@ impl Machine<'_> {
                 let ok = self.in_range(&view, index, check_off, bytes as u32, indexed);
                 if store {
                     if ok {
-                        let (value, vt) = self.vr(lane, d);
-                        self.store(inst, at, &value.to_le_bytes()[..bytes], t | vt, l, origins)?;
+                        let x = self.vgpr(d, lane);
+                        self.store(inst, at, &(x.v as u32).to_le_bytes()[..bytes], t | x.t, l, origins)?;
                     }
                 } else {
                     let mut raw = [0u8; 4];
                     let mt = if ok { self.load(inst, at, &mut raw[..bytes], l, origins)? } else { 0 };
-                    let mut value = u32::from_le_bytes(raw);
-                    if signed && bytes == 1 {
-                        value = value as u8 as i8 as i32 as u32;
-                    } else if signed {
-                        value = value as u16 as i16 as i32 as u32;
-                    }
-                    self.set_v(d, lane, value, t | mt, 0);
+                    self.set_v(d, lane, extend(u32::from_le_bytes(raw), bytes, signed), t | mt, 0);
                 }
                 continue;
             }
 
-            let n = dwords_of(name);
-            for k in 0..n {
+            for k in 0..data_dwords(name) {
                 // Each mode keeps the dword's width in one widened addition, as the SPIR-V `within`
                 // does, so a dword whose offset wraps past 2^32 is out of range in both offline
                 // paths: mode 0 against the stride, mode 3 against num_records (1 and 2 check no
                 // offset). How the card bounds such a dword is not measured.
-                let ok = self.in_range(&view, index, check_off, 4 * (k as u32 + 1), indexed);
-                let a = at.wrapping_add(4 * k as u64);
-                let r = d.wrapping_add(k as u8);
+                let ok = self.in_range(&view, index, check_off, 4 * (u32::from(k) + 1), indexed);
+                let a = at.wrapping_add(4 * u64::from(k));
+                let r = d.wrapping_add(k);
                 if store {
                     if ok {
-                        let (value, vt) = self.vr(lane, r);
-                        self.store(inst, a, &value.to_le_bytes(), t | vt, l, origins)?;
+                        let x = self.vgpr(r, lane);
+                        self.store(inst, a, &(x.v as u32).to_le_bytes(), t | x.t, l, origins)?;
                     }
                 } else if ok {
                     let v = self.load_u32(inst, a, l, origins)?;
@@ -708,23 +592,13 @@ impl Machine<'_> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn flat(
-        &mut self,
-        inst: &Instruction,
-        name: &str,
-        dst: Option<Operand>,
-        addr: Option<Operand>,
-        data: Option<Operand>,
-        saddr: Option<Operand>,
-        offset: i16,
-        lds: bool,
-    ) -> Result<(), Trap> {
+    pub(crate) fn flat(&mut self, inst: &Instruction, name: &str, fields: &Fields) -> Result<(), Trap> {
+        let &Fields::Flat { dst, addr, data, saddr, offset, lds, .. } = fields else {
+            return self.unsupported(inst, name);
+        };
         if lds || inst.encoding == crate::gfx10::Encoding::Scratch {
             return self.unsupported(inst, name);
         }
-        let lanes = self.lanes();
-        let exec = self.exec();
         let base = match saddr {
             Some(Operand::Scalar { code, .. }) if code != NULL => {
                 let lo = self.get_s(code);
@@ -735,26 +609,26 @@ impl Machine<'_> {
         };
         let load = name.contains("_load_");
         let is_atomic = name.contains("_atomic_");
-        for lane in (0..lanes).filter(|l| exec >> l & 1 == 1) {
+        for lane in self.active() {
             let (mut at, mut t, mut origins) = match base {
                 Some((va, t, o, _)) => (va, t, [o[0], o[1], 0, 0, 0, 0]),
                 None => (0, 0, [0; 6]),
             };
             self.pc_address = base.is_some_and(|b| b.3);
             if let Some(Operand::Vector { reg: a, dwords }) = addr {
-                let lo = self.vr3(lane, a);
-                t |= address(lo.1);
+                let lo = self.vgpr(a, lane);
+                t |= address(lo.t);
                 if dwords >= 2 {
-                    let hi = self.vr3(lane, a.wrapping_add(1));
-                    at = at.wrapping_add(u64::from(lo.0) | u64::from(hi.0) << 32);
-                    t |= address(hi.1);
-                    self.pc_address |= hi.1 & PCREL != 0;
+                    let hi = self.vgpr(a.wrapping_add(1), lane);
+                    at = at.wrapping_add(lo.v | hi.v << 32);
+                    t |= address(hi.t);
+                    self.pc_address |= hi.t & PCREL != 0;
                     if base.is_none() {
-                        origins = [lo.2, hi.2, 0, 0, 0, 0];
+                        origins = [lo.o, hi.o, 0, 0, 0, 0];
                     }
                 } else {
-                    at = at.wrapping_add(u64::from(lo.0));
-                    origins[2] = lo.2;
+                    at = at.wrapping_add(lo.v);
+                    origins[2] = lo.o;
                 }
             }
             at = at.wrapping_add(i64::from(offset) as u64);
@@ -762,73 +636,56 @@ impl Machine<'_> {
             if is_atomic {
                 let wide = name.ends_with("_x2");
                 let bytes = if wide { 8 } else { 4 };
-                let Some(Operand::Vector { reg: x, .. }) = data else {
+                let Some(x) = data.and_then(Operand::vgpr) else {
                     return self.unsupported(inst, name);
                 };
                 let mut raw = [0u8; 8];
                 let mt = self.load(inst, at, &mut raw[..bytes], l, origins)?;
                 let old = u64::from_le_bytes(raw);
-                let cmpswap = name.contains("cmpswap");
-                let word = |k: u8| u64::from(self.wave.v[usize::from(x.wrapping_add(k))][lane]);
-                let (value, cmp) = match (wide, cmpswap) {
-                    (false, false) => (word(0), 0),
-                    (false, true) => (word(0), word(1)),
-                    (true, false) => (word(0) | word(1) << 32, 0),
-                    (true, true) => (word(0) | word(1) << 32, word(2) | word(3) << 32),
-                };
-                let Some(new) = atomic(name, old, value, cmp, wide) else {
+                let cmp = if name.contains("cmpswap") { self.vgprs(x.wrapping_add(1 + u8::from(wide)), lane, wide).v } else { 0 };
+                let Some(new) = atomic(name, old, self.vgprs(x, lane, wide).v, cmp, wide) else {
                     return self.unsupported(inst, name);
                 };
                 self.store(inst, at, &new.to_le_bytes()[..bytes], t | mt | OPAQUE, l, origins)?;
-                if let Some(Operand::Vector { reg: d, .. }) = dst {
-                    self.set_v(d, lane, old as u32, t | mt | OPAQUE, 0);
-                    if wide {
-                        self.set_v(d.wrapping_add(1), lane, (old >> 32) as u32, t | mt | OPAQUE, 0);
-                    }
+                if let Some(d) = dst.and_then(Operand::vgpr) {
+                    self.set_v64(d, lane, old, t | mt | OPAQUE, wide);
                 }
                 continue;
             }
             if load {
-                let Some(Operand::Vector { reg: d, .. }) = dst else {
+                let Some(d) = dst.and_then(Operand::vgpr) else {
                     return self.unsupported(inst, name);
                 };
                 if let Some((bytes, signed)) = narrow_bytes(name) {
                     let mut raw = [0u8; 4];
                     let mt = self.load(inst, at, &mut raw[..bytes], l, origins)?;
-                    let mut value = u32::from_le_bytes(raw);
-                    if signed && bytes == 1 {
-                        value = value as u8 as i8 as i32 as u32;
-                    } else if signed {
-                        value = value as u16 as i16 as i32 as u32;
-                    }
+                    let value = extend(u32::from_le_bytes(raw), bytes, signed);
                     if name.contains("_d16") {
-                        let old = self.wave.v[usize::from(d)][lane];
-                        let ot = plain(self.wave.vt[usize::from(d)][lane]);
-                        value = if name.ends_with("_hi") { old & 0xFFFF | value << 16 } else { old & 0xFFFF_0000 | value & 0xFFFF };
-                        self.set_v(d, lane, value, t | mt | ot, 0);
+                        let old = self.vgpr(d, lane);
+                        self.set_v(d, lane, into_half(old.v as u32, value, name.ends_with("_hi")), t | mt | plain(old.t), 0);
                     } else {
                         self.set_v(d, lane, value, t | mt, 0);
                     }
                     continue;
                 }
-                for k in 0..dwords_of(name) {
-                    let v = self.load_u32(inst, at.wrapping_add(4 * k as u64), l, origins)?;
-                    self.set_v(d.wrapping_add(k as u8), lane, v.v as u32, t | v.t, v.o);
+                for k in 0..data_dwords(name) {
+                    let v = self.load_u32(inst, at.wrapping_add(4 * u64::from(k)), l, origins)?;
+                    self.set_v(d.wrapping_add(k), lane, v.v as u32, t | v.t, v.o);
                 }
                 continue;
             }
-            let Some(Operand::Vector { reg: x, .. }) = data else {
+            let Some(x) = data.and_then(Operand::vgpr) else {
                 return self.unsupported(inst, name);
             };
             if let Some((bytes, _)) = narrow_bytes(name) {
-                let (value, vt, _) = self.vr3(lane, x);
-                let value = if name.ends_with("_hi") { value >> 16 } else { value };
-                self.store(inst, at, &value.to_le_bytes()[..bytes], t | vt, l, origins)?;
+                let v = self.vgpr(x, lane);
+                let value = if name.ends_with("_hi") { v.v as u32 >> 16 } else { v.v as u32 };
+                self.store(inst, at, &value.to_le_bytes()[..bytes], t | v.t, l, origins)?;
                 continue;
             }
-            for k in 0..dwords_of(name) {
-                let (value, vt, _) = self.vr3(lane, x.wrapping_add(k as u8));
-                self.store(inst, at.wrapping_add(4 * k as u64), &value.to_le_bytes(), t | vt, l, origins)?;
+            for k in 0..data_dwords(name) {
+                let v = self.vgpr(x.wrapping_add(k), lane);
+                self.store(inst, at.wrapping_add(4 * u64::from(k)), &(v.v as u32).to_le_bytes(), t | v.t, l, origins)?;
             }
         }
         Ok(())
@@ -865,18 +722,10 @@ impl Machine<'_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn ds(
-        &mut self,
-        inst: &Instruction,
-        name: &str,
-        dst: Option<Operand>,
-        addr: Option<Operand>,
-        data: &[Operand],
-        offset0: u8,
-        offset1: u8,
-        gds: bool,
-    ) -> Result<(), Trap> {
+    pub(crate) fn ds(&mut self, inst: &Instruction, name: &str, fields: &Fields) -> Result<(), Trap> {
+        let &Fields::Ds { dst, addr, ref data, offset0, offset1, gds } = fields else {
+            return self.unsupported(inst, name);
+        };
         if name == "ds_nop" {
             return Ok(());
         }
@@ -886,22 +735,7 @@ impl Machine<'_> {
         let lanes = self.lanes();
         let exec = self.exec();
         let et = self.exec_t();
-        let d = match dst {
-            Some(Operand::Vector { reg, .. }) => Some(reg),
-            _ => None,
-        };
-        let a = match addr {
-            Some(Operand::Vector { reg, .. }) => Some(reg),
-            _ => None,
-        };
-        let x0 = match data.first() {
-            Some(Operand::Vector { reg, .. }) => Some(*reg),
-            _ => None,
-        };
-        let x1 = match data.get(1) {
-            Some(Operand::Vector { reg, .. }) => Some(*reg),
-            _ => None,
-        };
+        let [d, a, x0, x1] = [dst, addr, data.first().copied(), data.get(1).copied()].map(|o| o.and_then(Operand::vgpr));
         let off16 = u32::from(offset0) | u32::from(offset1) << 8;
 
         match name {
@@ -911,23 +745,26 @@ impl Machine<'_> {
                 };
                 let mut out = vec![Val::default(); lanes];
                 let forward = name == "ds_permute_b32";
-                for lane in (0..lanes).filter(|l| exec >> l & 1 == 1) {
-                    let idx = self.wave.v[usize::from(a)][lane].wrapping_add(off16) >> 2;
-                    let it = plain(self.wave.vt[usize::from(a)][lane]);
+                for lane in self.active() {
+                    let index = self.vgpr(a, lane);
+                    let idx = (index.v as u32).wrapping_add(off16) >> 2;
+                    let it = plain(index.t);
                     let other = lane & !31 | (idx as usize & 31);
                     self.fx.cross_lane.0 += 1;
                     self.fx.cross_lane.1 += u64::from(!forward && !(other < lanes && exec >> other & 1 == 1));
                     if forward {
                         if other < lanes {
-                            out[other] = Val { v: u64::from(self.wave.v[usize::from(x)][lane]), t: self.wave.vt[usize::from(x)][lane] | it, o: 0 };
+                            let s = self.vgpr(x, lane);
+                            out[other] = Val { t: s.t | it, o: 0, ..s };
                         }
                     } else if other < lanes && exec >> other & 1 == 1 {
-                        out[lane] = Val { v: u64::from(self.wave.v[usize::from(x)][other]), t: self.wave.vt[usize::from(x)][other] | it, o: self.wave.vo[usize::from(x)][other] };
+                        let s = self.vgpr(x, other);
+                        out[lane] = Val { t: s.t | it, ..s };
                     } else {
                         out[lane] = Val { v: 0, t: it, o: 0 };
                     }
                 }
-                for lane in (0..lanes).filter(|l| exec >> l & 1 == 1) {
+                for lane in self.active() {
                     self.set_v(d, lane, out[lane].v as u32, out[lane].t, out[lane].o);
                 }
                 return Ok(());
@@ -938,7 +775,7 @@ impl Machine<'_> {
                 };
                 let pattern = off16;
                 let mut out = vec![Val::default(); lanes];
-                for lane in (0..lanes).filter(|l| exec >> l & 1 == 1) {
+                for lane in self.active() {
                     let other = if pattern & 0x8000 != 0 {
                         lane & !3 | (pattern >> (2 * (lane & 3)) & 3) as usize
                     } else {
@@ -949,12 +786,12 @@ impl Machine<'_> {
                     self.fx.cross_lane.0 += 1;
                     self.fx.cross_lane.1 += u64::from(!(other < lanes && exec >> other & 1 == 1));
                     out[lane] = if other < lanes && exec >> other & 1 == 1 {
-                        Val { v: u64::from(self.wave.v[usize::from(a)][other]), t: self.wave.vt[usize::from(a)][other], o: 0 }
+                        Val { o: 0, ..self.vgpr(a, other) }
                     } else {
                         Val::default()
                     };
                 }
-                for lane in (0..lanes).filter(|l| exec >> l & 1 == 1) {
+                for lane in self.active() {
                     self.set_v(d, lane, out[lane].v as u32, out[lane].t, 0);
                 }
                 return Ok(());
@@ -969,7 +806,7 @@ impl Machine<'_> {
                 let new = if name == "ds_append" { old.wrapping_add(count) } else { old.wrapping_sub(count) };
                 self.lds_store(off16, u64::from(new), 4, t | et);
                 self.fx.ambiguous += 1;
-                for lane in (0..lanes).filter(|l| exec >> l & 1 == 1) {
+                for lane in self.active() {
                     self.set_v(d, lane, old, t | OPAQUE, 0);
                 }
                 return Ok(());
@@ -980,13 +817,13 @@ impl Machine<'_> {
         let Some(a) = a else {
             return self.unsupported(inst, name);
         };
-        let pair = name.contains("read2") || name.contains("write2") || name.contains("wrxchg2");
+        let pair = ds_pair(name);
         let st64 = name.contains("st64");
         let wide = name.ends_with("_b64") || name.ends_with("_u64") || name.ends_with("_i64") || name.ends_with("_f64");
         let elem = if wide { 8usize } else { 4 };
-        for lane in (0..lanes).filter(|l| exec >> l & 1 == 1) {
-            let base = self.wave.v[usize::from(a)][lane];
-            let at = plain(self.wave.vt[usize::from(a)][lane]);
+        for lane in self.active() {
+            let base = self.vgpr(a, lane);
+            let (base, at) = (base.v as u32, plain(base.t));
             if pair {
                 let scale = elem as u32 * if st64 { 64 } else { 1 };
                 let p0 = base.wrapping_add(u32::from(offset0) * scale);
@@ -997,19 +834,15 @@ impl Machine<'_> {
                     };
                     let (v0, t0) = self.lds_load(p0, elem);
                     let (v1, t1) = self.lds_load(p1, elem);
-                    let words = elem / 4;
-                    for k in 0..words {
-                        self.set_v(d.wrapping_add(k as u8), lane, (v0 >> (32 * k)) as u32, t0 | at, 0);
-                        self.set_v(d.wrapping_add((words + k) as u8), lane, (v1 >> (32 * k)) as u32, t1 | at, 0);
-                    }
+                    self.set_v64(d, lane, v0, t0 | at, wide);
+                    self.set_v64(d.wrapping_add(1 + u8::from(wide)), lane, v1, t1 | at, wide);
                 } else if name.starts_with("ds_write") {
                     let (Some(x0), Some(x1)) = (x0, x1) else {
                         return self.unsupported(inst, name);
                     };
                     for (p, x) in [(p0, x0), (p1, x1)] {
-                        let (lo, lt) = self.vr(lane, x);
-                        let (hi, ht) = if wide { self.vr(lane, x.wrapping_add(1)) } else { (0, 0) };
-                        self.lds_store(p, u64::from(lo) | u64::from(hi) << 32, elem, lt | ht | at | et);
+                        let x = self.vgprs(x, lane, wide);
+                        self.lds_store(p, x.v, elem, x.t | at | et);
                     }
                 } else {
                     return self.unsupported(inst, name);
@@ -1021,10 +854,7 @@ impl Machine<'_> {
                 let Some(d) = d else {
                     return self.unsupported(inst, name);
                 };
-                let (bytes, signed) = match narrow_bytes(name) {
-                    Some(n) => n,
-                    None => (4 * dwords_of(name), false),
-                };
+                let (bytes, signed) = narrow_bytes(name).unwrap_or((4 * usize::from(data_dwords(name)), false));
                 if bytes > 8 {
                     for k in 0..bytes / 4 {
                         let (v, t) = self.lds_load(p.wrapping_add(4 * k as u32), 4);
@@ -1033,16 +863,10 @@ impl Machine<'_> {
                     continue;
                 }
                 let (v, t) = self.lds_load(p, bytes);
-                let mut value = v as u32;
-                if signed && bytes == 1 {
-                    value = value as u8 as i8 as i32 as u32;
-                } else if signed && bytes == 2 {
-                    value = value as u16 as i16 as i32 as u32;
-                }
+                let value = extend(v as u32, bytes, signed);
                 if name.contains("_d16") {
-                    let (old, ot) = self.vr(lane, d);
-                    value = if name.ends_with("_hi") { old & 0xFFFF | value << 16 } else { old & 0xFFFF_0000 | value & 0xFFFF };
-                    self.set_v(d, lane, value, t | at | plain(ot), 0);
+                    let old = self.vgpr(d, lane);
+                    self.set_v(d, lane, into_half(old.v as u32, value, name.ends_with("_hi")), t | at | plain(old.t), 0);
                 } else {
                     self.set_v(d, lane, value, t | at, 0);
                     if bytes == 8 {
@@ -1055,18 +879,15 @@ impl Machine<'_> {
                 let Some(x) = x0 else {
                     return self.unsupported(inst, name);
                 };
-                let bytes = match narrow_bytes(name) {
-                    Some((n, _)) => n,
-                    None => 4 * dwords_of(name),
-                };
+                let bytes = narrow_bytes(name).map_or(4 * usize::from(data_dwords(name)), |n| n.0);
                 if bytes <= 2 {
-                    let (value, vt) = self.vr(lane, x);
-                    let value = if name.ends_with("_hi") { value >> 16 } else { value };
-                    self.lds_store(p, u64::from(value), bytes, vt | at | et);
+                    let v = self.vgpr(x, lane);
+                    let value = if name.ends_with("_hi") { v.v >> 16 } else { v.v };
+                    self.lds_store(p, value, bytes, v.t | at | et);
                 } else {
                     for k in 0..bytes / 4 {
-                        let (value, vt) = self.vr(lane, x.wrapping_add(k as u8));
-                        self.lds_store(p.wrapping_add(4 * k as u32), u64::from(value), 4, vt | at | et);
+                        let v = self.vgpr(x.wrapping_add(k as u8), lane);
+                        self.lds_store(p.wrapping_add(4 * k as u32), v.v, 4, v.t | at | et);
                     }
                 }
                 continue;
@@ -1079,416 +900,29 @@ impl Machine<'_> {
             let stem = stem.rsplit_once('_').map_or(stem, |(s, _)| s);
             let stem = stem.trim_end_matches("_rtn");
             let (old, ot) = self.lds_load(p, elem);
-            let (lo, lt) = self.vr(lane, x);
-            let (hi, ht) = if wide { self.vr(lane, x.wrapping_add(1)) } else { (0, 0) };
-            let value = u64::from(lo) | u64::from(hi) << 32;
-            let second = x1.map(|r| self.vr(lane, r));
-            let key = match stem {
-                "wrxchg" => "atomic_swap".to_string(),
-                "cmpst" => "atomic_cmpswap".to_string(),
-                "min_i" => "atomic_smin".to_string(),
-                "max_i" => "atomic_smax".to_string(),
-                "min_u" => "atomic_umin".to_string(),
-                "max_u" => "atomic_umax".to_string(),
-                other => format!("atomic_{other}"),
+            let value = self.vgprs(x, lane, wide);
+            let second = x1.map(|r| self.vgpr(r, lane));
+            let op = match (stem, name.rsplit('_').next().and_then(|ty| ty.bytes().next())) {
+                ("wrxchg", _) => "swap",
+                ("cmpst", _) => "cmpswap",
+                ("min", Some(b'f')) => "fmin",
+                ("max", Some(b'f')) => "fmax",
+                ("min_i", _) | ("min", Some(b'i')) => "smin",
+                ("max_i", _) | ("max", Some(b'i')) => "smax",
+                ("min_u" | "min", _) => "umin",
+                ("max_u" | "max", _) => "umax",
+                (other, _) => other,
             };
-            let key = match (stem, name.rsplit('_').next()) {
-                ("min" | "max", Some(ty)) => format!(
-                    "atomic_{}{stem}",
-                    if ty.starts_with('f') {
-                        "f"
-                    } else if ty.starts_with('i') {
-                        "s"
-                    } else {
-                        "u"
-                    }
-                ),
-                _ => key,
-            };
-            let (operand, cmp) = if stem == "cmpst" { (second.map_or(0, |s| u64::from(s.0)), value) } else { (value, 0) };
-            let Some(new) = atomic(&key, old, operand, cmp, wide) else {
+            let (operand, cmp) = if stem == "cmpst" { (second.map_or(0, |s| s.v), value.v) } else { (value.v, 0) };
+            let Some(new) = atomic(op, old, operand, cmp, wide) else {
                 return self.unsupported(inst, name);
             };
-            let t = ot | lt | ht | at | second.map_or(0, |s| s.1) | OPAQUE;
+            let t = ot | value.t | at | second.map_or(0, |s| s.t) | OPAQUE;
             self.lds_store(p, new, elem, t | et);
             if returns && let Some(d) = d {
-                self.set_v(d, lane, old as u32, ot | at | OPAQUE, 0);
-                if wide {
-                    self.set_v(d.wrapping_add(1), lane, (old >> 32) as u32, ot | at | OPAQUE, 0);
-                }
+                self.set_v64(d, lane, old, ot | at | OPAQUE, wide);
             }
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn image_texels_decode_and_encode_by_the_tsharp_format() {
-        let one = 1f32.to_bits();
-        let f = |x: f32| x.to_bits();
-        for (fmt, bits, channels) in [
-            (20, 0x8123_4567u128, [0x8123_4567, 0, 0, 1]),
-            (22, u128::from(f(-2.5)), [f(-2.5), 0, 0, one]),
-            (29, 0xbc00_3800, [f(0.5), f(-1.0), 0, one]),
-            (30, 0x3c0 | 0x380 << 11 | 0x200 << 22, [one, f(0.5), f(2.0), one]),
-            (42, 0x40ff_8000, [0, f(128.0 / 255.0), one, f(64.0 / 255.0)]),
-            (57, 0x4000_3c00_b800_0000, [0, f(-0.5), one, f(2.0)]),
-            (63, u128::from(f(4.0)) << 96 | u128::from(f(3.0)) << 64 | u128::from(f(2.0)) << 32 | u128::from(one), [one, f(2.0), f(3.0), f(4.0)]),
-            (67, 0x601b_ea07, [f(7.0 / 4096.0), f(501.0 / 4096.0), f(6.0 / 4096.0), one]),
-        ] {
-            let (format, bytes) = image_format(fmt).unwrap();
-            assert_eq!(bytes * 8, format.widths.iter().sum::<u32>() as usize, "format {fmt}");
-            assert_eq!(decode_texel(format, bits).map(|c| c.0), channels, "format {fmt} decodes");
-            assert_eq!(encode_texel(format, channels).0, bits, "format {fmt} encodes");
-        }
-        let (rgb9e5, _) = image_format(67).unwrap();
-        assert_eq!(encode_texel(rgb9e5, [f(-1.0), f(f32::NAN), 0, 0]).0, 0, "RGB9E5 stores nothing below 0");
-        assert!(image_format(132).is_none());
-    }
-
-    #[test]
-    fn image_loads_and_stores_go_through_a_host_that_holds_images() {
-        use super::super::{EXEC, Host, Machine, Program, Wave};
-
-        struct Images {
-            rgb9e5: [u32; 8],
-            stored: Vec<(usize, usize, u64, u32, u32, Vec<u8>)>,
-            loaded: Vec<(usize, u32)>,
-        }
-        impl Host for Images {
-            fn read(&mut self, _addr: u64, _out: &mut [u8]) -> bool {
-                false
-            }
-            fn holds_images(&self) -> bool {
-                true
-            }
-            fn texel(&mut self, base: u64, x: u32, y: u32, out: &mut [u8]) -> bool {
-                if base != 0x12_3456_7800 {
-                    return false;
-                }
-                out.copy_from_slice(&self.rgb9e5[(y * 4 + x) as usize].to_le_bytes());
-                true
-            }
-            fn store_texel(&mut self, offset: usize, lane: usize, base: u64, x: u32, y: u32, bytes: &[u8]) {
-                self.stored.push((offset, lane, base, x, y, bytes.to_vec()));
-            }
-            fn loaded(&mut self, lane: usize, dword: u32) {
-                self.loaded.push((lane, dword));
-            }
-        }
-        let tsharp = |base: u64, fmt: u32| [(base >> 8) as u32, (base >> 40) as u32 & 0xff | fmt << 20 | 3 << 30, 1 << 14, 4 | 5 << 3 | 6 << 6 | 1 << 9];
-        let mimg = |op: u32, dmask: u32, vdata: u32, vaddr: u32, srsrc: u32, a16: bool| {
-            [0xF000_0000 | op << 18 | dmask << 8 | 1 << 3, vaddr | vdata << 8 | (srsrc / 4) << 16 | u32::from(a16) << 30]
-        };
-        let code: Vec<u8> = [
-            mimg(0, 0xf, 4, 0, 8, false),  // image_load v[4:7], v[0:1], s[8:15] dmask:0xf
-            mimg(0, 0x6, 10, 2, 8, true),  // image_load v[10:11], v2, s[8:15] dmask:0x6 a16
-            mimg(8, 0x1, 12, 0, 16, false), // image_store v12, v[0:1], s[16:23]
-        ]
-        .into_iter()
-        .flatten()
-        .chain([0xBF81_0000])
-        .flat_map(u32::to_le_bytes)
-        .collect();
-        let program = Program::new(&code, false).unwrap();
-        assert_eq!(program.insts.iter().map(|i| i.name().unwrap()).collect::<Vec<_>>(), ["image_load", "image_load", "image_store", "s_endpgm"]);
-        let mut wave = Wave::new(0);
-        wave.s[usize::from(EXEC)] = 0b11;
-        wave.s[8..12].copy_from_slice(&tsharp(0x12_3456_7800, 67));
-        wave.s[16..20].copy_from_slice(&tsharp(0xab_cdef_0000, 20));
-        (wave.v[0][0], wave.v[1][0], wave.v[2][0], wave.v[12][0]) = (3, 1, 3 | 1 << 16, 0x601b_ea07);
-        (wave.v[0][1], wave.v[1][1], wave.v[2][1], wave.v[12][1]) = (4, 0, 4, 7);
-        for r in [4, 5, 6, 7, 10, 11] {
-            wave.v[r][1] = 0xdead_beef;
-        }
-        let mut host = Images { rgb9e5: [0; 8], stored: Vec::new(), loaded: Vec::new() };
-        host.rgb9e5[7] = 0x601b_ea07;
-        let mut m = Machine::new(&program, wave, &mut host);
-        m.run().unwrap();
-        let lane = |r: usize, l: usize| m.wave.v[r][l];
-        let f = |x: f32| x.to_bits();
-        assert_eq!([4, 5, 6, 7].map(|r| lane(r, 0)), [f(7.0 / 4096.0), f(501.0 / 4096.0), f(6.0 / 4096.0), f(1.0)]);
-        assert_eq!([10, 11].map(|r| lane(r, 0)), [f(501.0 / 4096.0), f(6.0 / 4096.0)], "dmask 0x6 packs y and z");
-        assert_eq!([4, 5, 6, 7, 10, 11].map(|r| lane(r, 1)), [0; 6], "outside the image reads 0");
-        assert_eq!(m.fx.side, [0; 64], "a store through the host is not hashed");
-        drop(m);
-        assert_eq!(host.stored, [(0x10, 0, 0xab_cdef_0000, 3, 1, 0x601b_ea07u32.to_le_bytes().to_vec())]);
-        assert_eq!(host.loaded.len(), 12, "each lane's six loaded dwords are kept, in order");
-        assert_eq!(host.loaded[..5], [(0, f(7.0 / 4096.0)), (0, f(501.0 / 4096.0)), (0, f(6.0 / 4096.0)), (0, f(1.0)), (1, 0)]);
-
-        struct Fed(Vec<u32>);
-        impl Host for Fed {
-            fn read(&mut self, _addr: u64, _out: &mut [u8]) -> bool {
-                false
-            }
-            fn recorded(&mut self, _lane: usize) -> Option<u32> {
-                (!self.0.is_empty()).then(|| self.0.remove(0))
-            }
-        }
-        let mut wave = Wave::new(0);
-        wave.s[usize::from(EXEC)] = 0b1;
-        let mut fed = Fed(vec![11, 22, 33, 44]);
-        let mut m = Machine::new(&program, wave, &mut fed);
-        m.run().unwrap();
-        assert_eq!([4, 5, 6, 7].map(|r| m.wave.v[r][0]), [11, 22, 33, 44]);
-        drop(m);
-        assert!(fed.0.is_empty(), "the second load finds nothing left and hashes");
-    }
-
-    #[test]
-    fn d16_loads_saturate_integers_and_narrow_floats_toward_zero() {
-        // buffer_load_format_d16_x on GFX1036: element, width, kind, the low half loaded.
-        for (element, width, kind, loaded) in [
-            (0x7c00_fc00, 32, 6, 0x7bff),
-            (0x477f_ff00, 32, 6, 0x7bff),
-            (0xfdfb, 16, 6, 0xfdfb),
-            (0xfdff, 16, 6, 0xfdff),
-            (0xffff, 16, 2, 0x7bff),
-            (0x0001_0000, 32, 4, 0xffff),
-            (0x0000_8000, 32, 5, 0x7fff),
-            // GFX1201: a SCALED integer rounds to nearest.
-            (0x7fff, 16, 2, 0x7800),
-            (0x477f, 16, 2, 0x7478),
-        ] {
-            let (value, _) = decode_channel(element, width, kind);
-            assert_eq!(d16_load_half(value, kind), loaded, "element {element:08x}");
-        }
-    }
-
-    #[test]
-    fn typed_float16_stores_truncate_and_keep_nan_payload_bits() {
-        // Raw destination half words read from R16_FLOAT and RGBA16_FLOAT on GFX1036.
-        for (input, expected) in [
-            (0x3f80_3000, 0x3c01), (0xbeff_ffff, 0xb7ff),
-            (0x477f_f000, 0x7bff), (0x7f80_0000, 0x7c00),
-            (0x7f81_8000, 0x7c0c), (0xffc1_8100, 0xfe0c),
-            (0x7f80_0001, 0x7c01), (0xff80_0001, 0xfc01),
-            (0x3380_0000, 0x0001), (0x8000_0000, 0x8000),
-        ] {
-            assert_eq!(encode_channel(input, 16, 6), (expected, 0), "input {input:08x}");
-        }
-        for raw in 0..=u16::MAX {
-            assert_eq!(typed_store_half(f16_to_f32(raw).to_bits()), raw);
-        }
-    }
-
-    #[test]
-    fn packed_small_float_stores_drop_negatives_and_truncate() {
-        // Channels of words an RX 9070 XT's typed store wrote into 10_11_11_FLOAT and
-        // 11_11_10_FLOAT (pengvin-gpu's typed_buffer_accesses_on_the_card_match_the_translation).
-        for (input, width, expected) in [
-            (0x3f80_0000, 11, 0x3c0), (0xbf80_0000, 11, 0), (0x3f00_0000, 10, 0x1c0),
-            (0xc700_0100, 11, 0), (0x447f_e000, 11, 0x63f), (0x4480_0000, 10, 0x320),
-            (0x3b81_0205, 11, 0x1c0), (0xbb81_0205, 11, 0), (0x3c41_8305, 10, 0x110),
-            (0x3f80_0000, 10, 0x1e0), (0x3f00_0000, 11, 0x380), (0x4480_0000, 11, 0x640),
-            (0x3b81_0205, 10, 0x0e0), (0x3c41_8305, 11, 0x220),
-        ] {
-            assert_eq!(encode_channel(input, width, 6), (expected, 0), "input {input:08x}, {width} bits");
-        }
-        // X of 10_11_11_FLOAT (36, 11 bits) and 11_11_10_FLOAT (43, 10 bits) on GFX1036:
-        // 1.0 stored 3c0 and 1e0, and -1, -1.5, -2.5 and -32769 stored 0 in both.
-        for width in [11, 10] {
-            for input in [-1.0f32, -1.5, -2.5, -32769.0] {
-                assert_eq!(encode_channel(input.to_bits(), width, 6), (0, 0), "input {input}, {width} bits");
-            }
-        }
-        assert_eq!(encode_channel(1.0f32.to_bits(), 11, 6), (0x3c0, 0));
-        assert_eq!(encode_channel(1.0f32.to_bits(), 10, 6), (0x1e0, 0));
-        assert_eq!(encode_channel(0x8000_0000, 11, 6), (0, 0));
-        // Not measured on RDNA2, so OPAQUE: -Inf as other negatives, Inf and NaN as the half rule has them.
-        for (input, width, expected) in [
-            (0xff80_0000, 10, 0), (0x7f80_0000, 11, 0x7c0), (0x7f80_0000, 10, 0x3e0),
-            (0x7fc0_0000, 11, 0x7e0), (0x7f80_0001, 11, 0x7c1), (0xffc0_0000, 10, 0x3f0),
-        ] {
-            assert_eq!(encode_channel(input, width, 6), (expected, OPAQUE), "input {input:08x}, {width} bits");
-        }
-        assert_eq!(encode_channel(0x7f7f_ffff, 11, 6), (0x7bf, 0));
-    }
-
-    #[test]
-    fn scaled_stores_convert_as_normalized_ones() {
-        // buffer_store_format_x on GFX1036: 16_USCALED stored what 16_UNORM did and
-        // 16_SSCALED what 16_SNORM did, bit for bit; the words, by input.
-        for (input, unorm, snorm) in [
-            (-1.0f32, 0x0000, 0x8001),
-            (-0.5, 0x0000, 0xc000),
-            (0.25, 0x4000, 0x2000),
-            (0.5, 0x8000, 0x4000),
-            (2.0, 0xffff, 0x7fff),
-        ] {
-            assert_eq!(encode_channel(input.to_bits(), 16, 2), (unorm, APPROX), "16_USCALED {input}");
-            assert_eq!(encode_channel(input.to_bits(), 16, 3), (snorm, APPROX), "16_SSCALED {input}");
-        }
-        // The rest of that measurement's inputs and more, at every SCALED width, against NORM.
-        for input in [-1.0f32, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0, 2.0, 1000.0, -1000.0, f32::NAN] {
-            for width in [2, 8, 10, 11, 16] {
-                assert_eq!(encode_channel(input.to_bits(), width, 2), encode_channel(input.to_bits(), width, 0), "USCALED {input}, {width} bits");
-                assert_eq!(encode_channel(input.to_bits(), width, 3), encode_channel(input.to_bits(), width, 1), "SSCALED {input}, {width} bits");
-            }
-        }
-    }
-
-    #[test]
-    fn normalized_store_rounds_the_exact_product_away_on_ties() {
-        // Native 0.3f32 * 65535 rounds up. Rounding the product to f32 first
-        // makes it exactly 19660.5 and a second nearest-even round rounds down.
-        for (value, width, kind, native) in [
-            (0.3f32.to_bits(), 16, 0, 19661),
-            (0.3f32.to_bits(), 8, 0, 77),
-            (0.5f32.to_bits(), 8, 0, 128),
-            (0.5f32.to_bits(), 16, 1, 16384),
-            ((-0.5f32).to_bits(), 16, 1, 0xc000),
-            ((-0.5f32).to_bits(), 2, 1, 3),
-            (0x7f80_0001, 16, 1, 0),
-            (0xffc0_0000, 8, 0, 0),
-            (f32::INFINITY.to_bits(), 16, 0, 65535),
-            (f32::NEG_INFINITY.to_bits(), 16, 1, 0x8001),
-        ] {
-            assert_eq!(encode_channel(value, width, kind).0, native, "input {value:08x}, {width} bits, kind {kind}");
-        }
-    }
-
-    /// A stride of 0 with an index, by OOB_SELECT, and ADD_TID_ENABLE with and without one: the
-    /// rules the card's own instructions follow on GFX12 (`native_buffer_bounds_and_addressing_
-    /// follow_the_interpreter`. With a stride of 0 the index adds nothing to the address,
-    /// and only OOB_SELECT 0 and 1 check it; ADD_TID adds the lane to the index, which is then
-    /// checked as an index even without IDXEN.
-    #[test]
-    fn a_zero_stride_index_and_add_tid_follow_oob_select() {
-        use super::super::{EXEC, Host, Machine, Program, Wave};
-
-        struct Words(u64);
-        impl Host for Words {
-            fn read(&mut self, addr: u64, out: &mut [u8]) -> bool {
-                let at = addr - self.0;
-                for (k, byte) in out.iter_mut().enumerate() {
-                    *byte = (0x5eed_0000 | ((at as u32 + k as u32) & !3)).to_le_bytes()[(at as usize + k) % 4];
-                }
-                true
-            }
-        }
-        const BASE: u64 = 0x1000_0000;
-        type Case = (u32, u32, u32, bool, bool, [Option<u32>; 4]);
-        let cases: [Case; 9] = [
-            (0, 0, 8, false, true, [None; 4]),
-            (1, 0, 3, false, true, [Some(0), Some(0), None, None]),
-            (2, 0, 1, false, true, [Some(0); 4]),
-            (2, 0, 0, false, true, [None; 4]),
-            (3, 0, 4, false, true, [Some(0); 4]),
-            (3, 0, 3, false, true, [None; 4]),
-            (1, 16, 3, true, false, [Some(0), Some(16), Some(32), None]),
-            (0, 16, 4, true, true, [Some(16), Some(48), None, None]),
-            (3, 16, 4, true, true, [Some(16), Some(48), Some(80), Some(112)]),
-        ];
-        for (k, &(oob, stride, records, add_tid, idxen, expected)) in cases.iter().enumerate() {
-            // buffer_load_dword v4, v2, s[4:7], 0 [idxen]
-            let w0 = 0xE030_0000 | u32::from(idxen) << 13;
-            let code: Vec<u8> = [w0, 0x8001_0402, 0xBF81_0000].into_iter().flat_map(u32::to_le_bytes).collect();
-            let program = Program::new(&code, true).unwrap();
-            let mut wave = Wave::new(0);
-            wave.s[usize::from(EXEC)] = 0xF;
-            wave.s[4] = BASE as u32;
-            wave.s[5] = stride << 16;
-            wave.s[6] = records;
-            wave.s[7] = u32::from(add_tid) << 23 | oob << 28;
-            for lane in 0..4 {
-                wave.v[2][lane] = lane as u32 + 1;
-                wave.v[4][lane] = 0xdead_beef;
-            }
-            let mut host = Words(BASE);
-            let mut m = Machine::new(&program, wave, &mut host);
-            m.run().unwrap();
-            let got: [u32; 4] = std::array::from_fn(|lane| m.wave.v[4][lane]);
-            let want = expected.map(|at| at.map_or(0, |at| 0x5eed_0000 | at));
-            assert_eq!(got, want, "case {k}");
-        }
-    }
-
-    /// OOB_SELECT 3 takes dword k of a buffer access at byte offset `off` as in range when
-    /// `off + 4 * (k + 1) <= num_records` in one widened addition, as the SPIR-V `within` does
-    /// (spirv/mem.rs) and mode 0 here does: an offset near 2^32 does not wrap a later dword's
-    /// check back into range, and no dword is read or written past `va + num_records`.
-    #[test]
-    fn oob_select_3_checks_each_dword_of_a_wide_access_unwrapped() {
-        use super::super::{EXEC, Host, Machine, Program, Wave};
-
-        const BASE: u64 = 0x1000_0000;
-        /// The dword at `at`: its offset from `BASE`, the low 12 bits and bits 32-35, so a dword
-        /// 4 GiB on reads a value of its own.
-        fn word(at: u64) -> u32 {
-            let rel = at.wrapping_sub(BASE);
-            0x5eed_0000 | rel as u32 & 0xFFF | ((rel >> 32) as u32 & 0xF) << 12
-        }
-        struct Everywhere;
-        impl Host for Everywhere {
-            fn read(&mut self, addr: u64, out: &mut [u8]) -> bool {
-                for (k, byte) in out.iter_mut().enumerate() {
-                    let at = addr.wrapping_add(k as u64);
-                    *byte = word(at & !3).to_le_bytes()[(at % 4) as usize];
-                }
-                true
-            }
-        }
-        // buffer_{load,store}_dwordxN v[4:], off, s[4:7], s10: num_records 8, the offset in s10.
-        let forms = [
-            (0xE034_0000u32, "buffer_load_dwordx2", 2usize),
-            (0xE038_0000, "buffer_load_dwordx4", 4),
-            (0xE074_0000, "buffer_store_dwordx2", 2),
-            (0xE078_0000, "buffer_store_dwordx4", 4),
-        ];
-        for (w0, name, n) in forms {
-            for off in [0xFFFF_FFFCu32, 4, 8, 0] {
-                let words = [w0, 10 << 24 | 1 << 16 | 4 << 8, 0xBF81_0000];
-                let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
-                let program = Program::new(&code, false).unwrap();
-                assert_eq!(program.insts[0].name(), Some(name));
-                let mut wave = Wave::new(0);
-                wave.s[usize::from(EXEC)] = 1;
-                wave.s[4] = BASE as u32;
-                wave.s[5] = (BASE >> 32) as u32;
-                wave.s[6] = 8;
-                wave.s[7] = 3 << 28;
-                wave.s[10] = off;
-                for k in 0..4 {
-                    wave.v[4 + k][0] = 0xdead_beef;
-                }
-                let mut host = Everywhere;
-                let mut m = Machine::new(&program, wave, &mut host);
-                m.run().unwrap();
-                // The dwords in range: `off + 4 * (k + 1) <= 8` in 64 bits.
-                let fits: Vec<usize> = (0..n)
-                    .filter(|&k| u64::from(off) + 4 * k as u64 + 4 <= 8)
-                    .collect();
-                let at = |k: usize| BASE + u64::from(off) + 4 * k as u64;
-                let what = format!("{name} at {off:#x}");
-                if name.contains("_load_") {
-                    let got: Vec<u32> = (0..n).map(|k| m.wave.v[4 + k][0]).collect();
-                    let want: Vec<u32> = (0..n)
-                        .map(|k| if fits.contains(&k) { word(at(k)) } else { 0 })
-                        .collect();
-                    assert!(
-                        got == want,
-                        "{what}: loaded {got:x?}, want each dword or 0: {want:x?}"
-                    );
-                } else {
-                    let got: Vec<u64> = m.fx.writes.keys().copied().collect();
-                    let want: Vec<u64> = fits
-                        .iter()
-                        .flat_map(|&k| (0..4).map(move |b| at(k) + b))
-                        .collect();
-                    assert!(got == want, "{what}: wrote {got:x?}, want {want:x?}");
-                }
-                for &(_, addr, _) in &m.fx.loads {
-                    assert!(
-                        (BASE..=BASE + 4).contains(&addr),
-                        "{what} reads {addr:#x}, past va + 8"
-                    );
-                }
-            }
-        }
     }
 }

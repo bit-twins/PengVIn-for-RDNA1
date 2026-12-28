@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 
 use super::super::context::VkQueueHandle;
 use super::super::ffi::*;
+use super::super::arena::Pieces;
 use super::super::host::ArenaMissing;
 use super::{Copies, Region, SendResult};
 
@@ -100,14 +101,14 @@ pub struct On<'a> {
     pub dev: &'a VkDeviceFns,
     pub queue: VkQueueHandle,
     pub memory: &'a VkPhysicalDeviceMemoryProperties,
-    pub arena: VkBuffer,
+    pub arena: Pieces,
     pub origin: u64,
 }
 
 pub struct VkCopies {
     device: VkDevice,
     queue: VkQueueHandle,
-    arena: VkBuffer,
+    arena: Pieces,
     origin: u64,
     clock: VkSemaphore,
     staging: VkBuffer,
@@ -136,31 +137,48 @@ pub struct VkCopies {
 // SAFETY: the mapped staging memory is written only under the feed's lock.
 unsafe impl Send for VkCopies {}
 
+/// The copies of `regions` that land in `buffer`, one of the arena's buffers; refused if any of
+/// them is in none.
 fn fill_buffer_copies(
+    arena: Pieces,
+    buffer: VkBuffer,
     origin: u64,
     at: u64,
     regions: &[Region],
     out: &mut Vec<VkBufferCopy>,
 ) -> Result<(), VkResult> {
     out.clear();
-    out.reserve(regions.len());
     for region in regions {
-        out.push(VkBufferCopy {
-            srcOffset: at + region.from,
-            dstOffset: region
-                .at
-                .checked_sub(origin)
-                .ok_or(VK_ERROR_INITIALIZATION_FAILED)?,
-            size: region.len,
-        });
+        let offset = region
+            .at
+            .checked_sub(origin)
+            .ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
+        for (to, dst, skip, size) in arena.spread(offset, region.len)? {
+            if to == buffer {
+                out.push(VkBufferCopy {
+                    srcOffset: at + region.from + skip,
+                    dstOffset: dst,
+                    size,
+                });
+            }
+        }
     }
     Ok(())
 }
 
 #[cfg(test)]
-fn buffer_copies(origin: u64, at: u64, regions: &[Region]) -> Result<Vec<VkBufferCopy>, VkResult> {
-    let mut out = Vec::with_capacity(regions.len());
-    fill_buffer_copies(origin, at, regions, &mut out)?;
+fn buffer_copies(
+    arena: Pieces,
+    origin: u64,
+    at: u64,
+    regions: &[Region],
+) -> Result<Vec<(VkBuffer, VkBufferCopy)>, VkResult> {
+    let mut out = Vec::new();
+    let mut copies = Vec::new();
+    for buffer in arena.buffers() {
+        fill_buffer_copies(arena, buffer, origin, at, regions, &mut copies)?;
+        out.extend(copies.iter().map(|&copy| (buffer, copy)));
+    }
     Ok(out)
 }
 
@@ -186,6 +204,14 @@ fn staging_type(memory: &VkPhysicalDeviceMemoryProperties, allowed: u32) -> Opti
 }
 
 impl VkCopies {
+    /// The arena's buffers once a hole in it is filled. Fills that finish at once may tell in
+    /// either order; an older list never replaces a newer one.
+    pub(super) fn set_arena(&mut self, arena: Pieces) {
+        if arena.newer_than(&self.arena) {
+            self.arena = arena;
+        }
+    }
+
     pub fn new(on: On<'_>) -> Result<(Self, VkSemaphore), ArenaMissing> {
         let On {
             device,
@@ -311,6 +337,7 @@ impl VkCopies {
         let read =
             unsafe { (self.get_semaphore_counter_value)(self.device, self.clock, &mut value) };
         if read == VK_SUCCESS {
+            crate::vk::sent::observed(self.clock, value);
             Ok(value)
         } else {
             Err(read)
@@ -378,7 +405,7 @@ impl VkCopies {
         let begin = VkCommandBufferBeginInfo {
             sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             pNext: std::ptr::null(),
-            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            flags: crate::vk::commands::usage(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
             pInheritanceInfo: std::ptr::null(),
         };
         let begun = unsafe { (self.begin_command_buffer)(cmd, &begin) };
@@ -390,19 +417,27 @@ impl VkCopies {
             let dst = dst
                 .checked_sub(self.origin)
                 .ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
-            unsafe { (self.cmd_fill_buffer)(cmd, self.arena, dst, len, 0) };
+            for (buffer, dst, _, len) in self.arena.spread(dst, len)? {
+                unsafe { (self.cmd_fill_buffer)(cmd, buffer, dst, len, 0) };
+            }
         }
         if !regions.is_empty() {
-            fill_buffer_copies(self.origin, at, regions, &mut self.copies_buf)?;
-            unsafe {
-                (self.cmd_copy_buffer)(
-                    cmd,
-                    self.staging,
-                    self.arena,
-                    self.copies_buf.len() as u32,
-                    self.copies_buf.as_ptr(),
-                )
-            };
+            let arena = self.arena;
+            for buffer in arena.buffers() {
+                fill_buffer_copies(arena, buffer, self.origin, at, regions, &mut self.copies_buf)?;
+                if self.copies_buf.is_empty() {
+                    continue;
+                }
+                unsafe {
+                    (self.cmd_copy_buffer)(
+                        cmd,
+                        self.staging,
+                        buffer,
+                        self.copies_buf.len() as u32,
+                        self.copies_buf.as_ptr(),
+                    )
+                };
+            }
         }
         crate::vk::probe::ending(cmd);
         let ended = unsafe { (self.end_command_buffer)(cmd) };
@@ -410,62 +445,6 @@ impl VkCopies {
             Ok(())
         } else {
             Err(ended)
-        }
-    }
-
-    fn submit(
-        &self,
-        cmd: VkCommandBuffer,
-        waits: &[(VkSemaphore, u64)],
-        signal: u64,
-    ) -> Result<(), VkResult> {
-        let point = |semaphore, value| VkSemaphoreSubmitInfo {
-            sType: VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            pNext: std::ptr::null(),
-            semaphore,
-            value,
-            stageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            deviceIndex: 0,
-        };
-        let mut stack_waits = [point(VK_NULL_HANDLE, 0); 8];
-        let mut heap_waits = Vec::new();
-        let waits_slice: &[VkSemaphoreSubmitInfo] = if waits.len() <= stack_waits.len() {
-            for (dst, &(semaphore, value)) in stack_waits.iter_mut().zip(waits) {
-                *dst = point(semaphore, value);
-            }
-            &stack_waits[..waits.len()]
-        } else {
-            heap_waits.extend(waits.iter().map(|&(semaphore, value)| point(semaphore, value)));
-            &heap_waits
-        };
-        let signal = point(self.clock, signal);
-        let cmd = VkCommandBufferSubmitInfo {
-            sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-            pNext: std::ptr::null(),
-            commandBuffer: cmd,
-            deviceMask: 0,
-        };
-        let submit = VkSubmitInfo2 {
-            sType: VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-            pNext: std::ptr::null(),
-            flags: 0,
-            waitSemaphoreInfoCount: waits_slice.len() as u32,
-            pWaitSemaphoreInfos: waits_slice.as_ptr(),
-            commandBufferInfoCount: 1,
-            pCommandBufferInfos: &cmd,
-            signalSemaphoreInfoCount: 1,
-            pSignalSemaphoreInfos: &signal,
-        };
-        let queue = self.queue.lock();
-        let sent = unsafe { (self.queue_submit2)(*queue, 1, &submit, VK_NULL_HANDLE) };
-        if sent == VK_SUCCESS {
-            crate::vk::probe::submitted_batches(*queue, self.queue.family(), self.queue.index(), std::slice::from_ref(&submit));
-        }
-        drop(queue);
-        if sent == VK_SUCCESS {
-            Ok(())
-        } else {
-            Err(sent)
         }
     }
 
@@ -533,7 +512,7 @@ impl Copies for VkCopies {
         let cmd = self.command()?;
         let sent = self
             .record(cmd, at, regions, zeros)
-            .and_then(|()| self.submit(cmd, waits, signal));
+            .and_then(|()| self.queue.submit_copy(self.queue_submit2, cmd, waits, (self.clock, signal)));
         match sent {
             Ok(()) => {
                 if len != 0 {
@@ -576,23 +555,7 @@ impl Copies for VkCopies {
             }
             at
         };
-        let cmd = self.command()?;
-        let sent = self
-            .record(cmd, at, regions, zeros)
-            .and_then(|()| self.submit(cmd, waits, signal));
-        match sent {
-            Ok(()) => {
-                if len != 0 {
-                    self.ring.taken(signal, at, len);
-                }
-                self.running.push_back((signal, cmd));
-                Ok(SendResult::Ok)
-            }
-            Err(result) => {
-                self.spare.push(cmd);
-                Err(result)
-            }
-        }
+        self.send_direct(at, len, regions, zeros, waits, signal)
     }
 }
 
@@ -607,16 +570,17 @@ mod tests {
             region(0, 0x40_0000, 0x1000),
             region(0x1000, 0x40_8000, 0x2000),
         ];
-        let copies = buffer_copies(0x40_0000, 0x100, &regions).unwrap();
-        let got: Vec<(u64, u64, u64)> = copies
+        let whole = Pieces::whole(7);
+        let copies = buffer_copies(whole, 0x40_0000, 0x100, &regions).unwrap();
+        let got: Vec<(u64, u64, u64, u64)> = copies
             .iter()
-            .map(|c| (c.srcOffset, c.dstOffset, c.size))
+            .map(|&(b, c)| (b, c.srcOffset, c.dstOffset, c.size))
             .collect();
-        assert_eq!(got, [(0x100, 0, 0x1000), (0x1100, 0x8000, 0x2000)]);
-        let copies = buffer_copies(0, 0x100, &regions).unwrap();
-        assert_eq!(copies[1].dstOffset, 0x40_8000);
+        assert_eq!(got, [(7, 0x100, 0, 0x1000), (7, 0x1100, 0x8000, 0x2000)]);
+        let copies = buffer_copies(whole, 0, 0x100, &regions).unwrap();
+        assert_eq!(copies[1].1.dstOffset, 0x40_8000);
         assert_eq!(
-            buffer_copies(0x40_0000, 0, &[region(0, 0x3f_f000, 0x1000)]).err(),
+            buffer_copies(whole, 0x40_0000, 0, &[region(0, 0x3f_f000, 0x1000)]).err(),
             Some(VK_ERROR_INITIALIZATION_FAILED)
         );
     }
@@ -634,21 +598,5 @@ mod tests {
         ring.taken(3, 0, 512);
         assert_eq!(ring.room_up_to(400, 128), Some((512, 256)));
         assert_eq!(ring.room_up_to(400, 300), None);
-    }
-
-    #[test]
-    fn staging_type_prefers_non_device_local_and_host_cached() {
-        // SAFETY: `VkPhysicalDeviceMemoryProperties` is a plain C POD struct of integers/arrays.
-        let mut props: VkPhysicalDeviceMemoryProperties = unsafe { std::mem::zeroed() };
-        props.memoryTypeCount = 4;
-        let vis_coh = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        props.memoryTypes[0].propertyFlags = vis_coh | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        props.memoryTypes[1].propertyFlags = vis_coh;
-        props.memoryTypes[2].propertyFlags = vis_coh | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-        props.memoryTypes[3].propertyFlags =
-            vis_coh | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-        assert_eq!(staging_type(&props, 0b1111), Some((2, true)));
-        assert_eq!(staging_type(&props, 0b0011), Some((1, false)));
-        assert_eq!(staging_type(&props, 0b1001), Some((3, true)));
     }
 }

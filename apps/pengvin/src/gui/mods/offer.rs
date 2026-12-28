@@ -4,10 +4,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use pengvin_gui::ModEntry;
+use pengvin_gui::locale::en;
 
 use super::icon::{self, Icon};
 use super::s;
-use crate::mod_builds::{self, Form, Source, Spec};
+use crate::mod_builds::{self, Source, Spec};
 
 /// Names an offer's row: no file the loader lists starts with `/`.
 fn key(spec: &Spec) -> String {
@@ -20,7 +21,7 @@ pub(super) fn find(row: &str) -> Option<&'static Spec> {
 }
 
 /// Its build is all that is left: nothing is wrong.
-const SWITCH_ON_TO_BUILD: &str = "Switching it on takes a few minutes the first time.";
+const SWITCH_ON_TO_BUILD: &str = en("Switching it on takes a few minutes the first time.");
 
 /// One mod the mods folder lacks.
 pub(super) struct Offer {
@@ -88,15 +89,16 @@ impl Offer {
         let buildable = self.refused.is_none();
         ModEntry {
             file: s(key(self.spec)),
+            id: s(self.spec.id),
             title: s(self.spec.name),
-            label: s("Built in"),
+            label: s(en("Built in")),
+
             byline: s(self.spec.author),
             caption: s(self.spec.author),
             description: s(self.spec.description),
             note: s(if buildable { SWITCH_ON_TO_BUILD } else { "" }),
             problem: s(self.refused.unwrap_or_default()),
             icon: Icon::built_in(self.spec.icon).image(),
-            wordmark: matches!(self.spec.form, Form::Kerosene),
             initial: s(icon::initial(self.spec.name)),
             tint: icon::tint(self.spec.name),
             enabled: false,

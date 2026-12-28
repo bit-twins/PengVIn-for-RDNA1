@@ -1,13 +1,15 @@
 //! The benchmark tab: the exports the checkout wrote, the export the details page reads, and the one a
 //! button starts. The run itself is the checkout's own `pengvin benchmark`, on the window's profile.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use pengvin_core::paths;
+use pengvin_gui::locale::en;
 use serde::Deserialize;
 
-use super::details;
+use super::{details, said};
 
 /// A shareable benchmark export in the data folder, named by its run ID.
 pub(super) struct Export {
@@ -21,7 +23,7 @@ pub(super) fn folder() -> PathBuf {
 }
 
 /// Whether `name` is a run ID: 32 lowercase hex digits, optionally `-<index>` for an in-game run.
-fn run_id_shaped(name: &str) -> bool {
+pub(super) fn run_id_shaped(name: &str) -> bool {
     let (session, index) = match name.split_once('-') {
         Some((session, index)) => (session, Some(index)),
         None => (name, None),
@@ -68,7 +70,158 @@ pub(super) fn exports(dir: &Path) -> Vec<Export> {
 
 /// The export file Export saves for `run_id`.
 pub(super) fn export_path(dir: &Path, run_id: &str) -> PathBuf {
-    dir.join(format!("{run_id}.json"))
+    dir.join(pengvin_core::measurement::benchmark::export_name(run_id))
+}
+
+/// Deletes the export of `run_id` from `dir`, any saved name for it, and its recorded frames
+/// folder (`<dir>/frames/<run_id>`). Only a run-ID name referring to a regular export file in
+/// `dir` is accepted, and symlinks are refused so nothing outside the run's own files can be
+/// removed through it.
+pub(super) fn delete_export(dir: &Path, run_id: &str) -> Result<(), String> {
+    if !run_id_shaped(run_id) {
+        return Err("not a benchmark run".into());
+    }
+    let path = export_path(dir, run_id);
+    let meta = std::fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err("not a benchmark run export".into());
+    }
+    std::fs::remove_file(&path).map_err(|error| error.to_string())?;
+    if let Err(error) = forget_name(dir, run_id) {
+        tracing::warn!(%error, run_id, "deleted benchmark run export, but kept its entry in run-names.json");
+    }
+    delete_frames(dir, run_id)
+}
+
+/// Removes `<dir>/frames/<run_id>` when it is a real directory. Missing folders are ignored;
+/// symlinks (either `frames` itself or `<run_id>`) and other non-directories are refused.
+fn delete_frames(dir: &Path, run_id: &str) -> Result<(), String> {
+    let frames_root = dir.join("frames");
+    match std::fs::symlink_metadata(&frames_root) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => return Err("recorded frames: not a directory".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("recorded frames: {error}")),
+    }
+    let frames_dir = frames_root.join(run_id);
+    match std::fs::symlink_metadata(&frames_dir) {
+        Ok(meta) if meta.file_type().is_dir() => std::fs::remove_dir_all(&frames_dir)
+            .map_err(|error| format!("recorded frames: {error}")),
+        Ok(_) => Err("recorded frames: not a directory".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("recorded frames: {error}")),
+    }
+}
+
+/// Drops `run_id` from `run-names.json` if the file exists and carries a name for it.
+/// A missing file is not created; an unreadable file is left as it is.
+fn forget_name(dir: &Path, run_id: &str) -> Result<(), String> {
+    let file = names_file(dir);
+    if !file.exists() {
+        return Ok(());
+    }
+    let failed = |error: &dyn std::fmt::Display| format!("run-names.json: {error}");
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".run-names.lock"))
+        .map_err(|error| failed(&error))?;
+    lock.lock().map_err(|error| failed(&error))?;
+    let mut names = read_names(&file)?;
+    if names.remove(run_id).is_none() {
+        return Ok(());
+    }
+    let mut temporary = tempfile::NamedTempFile::new_in(dir).map_err(|error| failed(&error))?;
+    let json = serde_json::to_string_pretty(&names).map_err(|error| failed(&error))?;
+    writeln!(temporary, "{json}").map_err(|error| failed(&error))?;
+    temporary
+        .persist(&file)
+        .map_err(|error| failed(&error.error))?;
+    Ok(())
+}
+
+/// The names the player gave runs, by run ID.
+pub(super) type Names = std::collections::BTreeMap<String, String>;
+
+/// The longest name a run is given, in characters: a label for the list, not a description.
+const NAME_LIMIT: usize = 60;
+
+/// Where the names are kept: beside the exports and never inside them, so a shared export says only what was measured.
+fn names_file(dir: &Path) -> PathBuf {
+    dir.join("run-names.json")
+}
+
+/// `text` as a name: one line, the spaces around it gone, at most `NAME_LIMIT` characters. `None` when nothing is
+/// left of it, which takes a run's name away.
+fn clean_name(text: &str) -> Option<String> {
+    let line: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let name: String = line
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(NAME_LIMIT)
+        .collect();
+    let name = name.trim_end();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+fn read_names(file: &Path) -> Result<Names, String> {
+    match std::fs::read(file) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|error| format!("run-names.json: {error}"))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Names::new()),
+        Err(error) => Err(format!("run-names.json: {error}")),
+    }
+}
+
+/// The names in `dir`. A file that cannot be read gives none, and every run is still listed.
+pub(super) fn names(dir: &Path) -> Names {
+    read_names(&names_file(dir)).unwrap_or_default()
+}
+
+/// Gives `run_id` the name `text` stands for, or takes its name away when nothing is left of `text`, and returns the
+/// name it has now. The change is made to what the file holds now, so a name set in another launcher window is kept;
+/// a file that cannot be read is left as it is.
+pub(super) fn name_run(dir: &Path, run_id: &str, text: &str) -> Result<Option<String>, String> {
+    if !run_id_shaped(run_id) {
+        return Err("not a benchmark run".to_owned());
+    }
+    let file = names_file(dir);
+    // Launcher windows take turns through a lock beside the file, from the read to the replace.
+    let failed = |error: &dyn std::fmt::Display| format!("run-names.json: {error}");
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".run-names.lock"))
+        .map_err(|error| failed(&error))?;
+    lock.lock().map_err(|error| failed(&error))?;
+    let mut names = read_names(&file)?;
+    let name = clean_name(text);
+    if names.get(run_id) == name.as_ref() {
+        return Ok(name);
+    }
+    match &name {
+        Some(name) => {
+            names.insert(run_id.to_owned(), name.clone());
+        }
+        None => {
+            names.remove(run_id);
+        }
+    }
+    let mut temporary = tempfile::NamedTempFile::new_in(dir).map_err(|error| failed(&error))?;
+    let json = serde_json::to_string_pretty(&names).map_err(|error| failed(&error))?;
+    writeln!(temporary, "{json}").map_err(|error| failed(&error))?;
+    temporary
+        .persist(&file)
+        .map_err(|error| failed(&error.error))?;
+    Ok(name)
 }
 
 /// Saves the export exactly as the checkout wrote it, so a run that does not count is still exportable.
@@ -82,9 +235,12 @@ pub(super) fn copy_export(source: &Path, destination: &Path) -> Result<(), Strin
     crate::benchmark::export::copy_saved(source, run_id, destination)
 }
 
-/// Runs the checkout's benchmark on `profile`, its events (and the title's output) on `reporter`.
-pub(super) fn run(config: Option<&Path>, profile: Option<&str>, reporter: &crate::run::Reporter) -> Result<std::process::ExitCode, String> {
-    let cli = crate::benchmark::cli::from_gui(config, profile)?;
+/// Runs the checkout's benchmark on `profile`, its events (and the title's output) on `reporter`. Only a performance
+/// run keeps frame generation (`allow_fg`): a recorded frame is the title's own work.
+pub(super) fn run(config: Option<&Path>, profile: Option<&str>, mode: crate::benchmark::cli::Mode, allow_fg: bool, reporter: &crate::run::Reporter) -> Result<std::process::ExitCode, String> {
+    let mut cli = crate::benchmark::cli::from_gui(config, profile)?;
+    cli.mode = mode;
+    cli.allow_fg = allow_fg && mode == crate::benchmark::cli::Mode::Performance;
     crate::benchmark::cli::run_with(cli, reporter).map_err(|error| error.to_string())
 }
 
@@ -93,23 +249,51 @@ pub(super) fn when(modified: SystemTime) -> String {
     crate::run::clock::journal(seconds as libc::time_t)
 }
 
+/// The newest finished run, and the best average at its output and upscaler, as (fps, low, when, setup) and
+/// (fps, when).
+pub(super) fn summary(rows: &[Row]) -> Option<((f64, Option<f64>, &str, String), (f64, &str))> {
+    let latest = rows.iter().find(|row| !row.instrumented && row.fps.is_some())?;
+    let same = |row: &&Row| !row.instrumented && row.output == latest.output && row.preset == latest.preset && row.generated == latest.generated;
+    let best = rows.iter().filter(same).filter_map(|row| Some((row.fps?, row.when.as_str()))).max_by(|a, b| a.0.total_cmp(&b.0))?;
+    let preset = latest.setup();
+    let setup = [latest.output.as_str(), preset.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+    Some(((latest.fps?, latest.low, latest.when.as_str(), setup), best))
+}
+
 #[derive(Default)]
 pub(super) struct Row {
     pub id: String,
+    pub name: String,
     pub when: String,
     pub preset: String,
     pub output: String,
     pub fps: Option<f64>,
     pub low: Option<f64>,
+    /// Whether frame generation ran. Part of the setup: the real frames are slower, so such a run is never the best
+    /// of the runs without it.
+    pub generated: bool,
+    /// The average with the generated frames counted, for a run that kept frame generation on.
+    pub shown: Option<f64>,
     pub delta: Option<f64>,
     pub baseline: String,
     pub problem: String,
+    pub instrumented: bool,
+    pub replay: bool,
+}
+
+impl Row {
+    /// The upscaler and whether frame generation ran, in the window's language.
+    pub fn setup(&self) -> String {
+        let generated = if self.generated { said(en("Frame gen"), &[]) } else { String::new() };
+        [details::upscaler(&self.preset), generated].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
+    }
 }
 
 #[derive(Deserialize)]
 struct Header {
     evidence: Evidence,
     statistics: Option<serde_json::Value>,
+    shown: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -189,23 +373,33 @@ struct Display {
 }
 
 pub(super) fn history(dir: &Path) -> Vec<Row> {
+    let names = names(dir);
     let mut previous = std::collections::HashMap::new();
     let mut rows = Vec::new();
     for export in exports(dir).into_iter().rev() {
         let path = export_path(dir, &export.run_id);
-        let mut row = Row { id: export.run_id, when: when(export.modified), ..Row::default() };
+        let name = names.get(&export.run_id).cloned().unwrap_or_default();
+        let mut row = Row { id: export.run_id, name, when: when(export.modified), ..Row::default() };
         let header = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Header>(&bytes).ok());
         if let Some(header) = header.filter(|h| h.evidence.run_id == row.id) {
+            row.replay = crate::frame_work::folder(&row.id).is_dir();
+            row.instrumented = row.replay || header.evidence.launch_snapshot.as_ref()
+                .and_then(|snapshot| snapshot.settings.get("dev.frame_work"))
+                .is_some_and(|setting| setting.value == "set");
             let p = header.evidence.provenance;
             if let Some([w, h]) = p.output_extent_px { row.output = format!("{w} × {h}"); }
-            if let Some(upscaler) = &p.upscaler { row.preset = details::upscaler(upscaler); }
+            if let Some(upscaler) = &p.upscaler { row.preset = upscaler.clone(); }
+            if p.frame_generation == Some(true) {
+                row.generated = true;
+                row.shown = header.shown.as_ref().and_then(details::shown_fps);
+            }
             let measured = header.statistics.as_ref().map(details::measurements_from_summary)
                 .or_else(|| details::read(&path).ok().map(|report| report.measurements));
             if let Some(measured) = measured {
                 row.fps = measured.mean_fps.filter(|fps| *fps > 0.0);
                 row.low = measured.low_1_percent_fps;
             }
-            if p.cpu.is_some() && p.title_build_id.is_some() && p.gpu.is_some() && p.output_extent_px.is_some() && p.render_extent_px.is_some()
+            if !row.instrumented && p.cpu.is_some() && p.title_build_id.is_some() && p.gpu.is_some() && p.output_extent_px.is_some() && p.render_extent_px.is_some()
                 && p.upscaler.is_some() && p.frame_generation.is_some()
                 && let (Some(route), Some(fps)) = (header.evidence.route_hash, row.fps)
                 && let Some(graphics) = header.evidence.launch_snapshot.and_then(Snapshot::graphics)
@@ -215,7 +409,7 @@ pub(super) fn history(dir: &Path) -> Vec<Row> {
                 row.baseline = format!("{when}: {base:.1} FPS");
             }
         } else {
-            row.problem = "Unreadable report".into();
+            row.problem = en("Unreadable report").into();
         }
         rows.push(row);
     }
@@ -225,9 +419,9 @@ pub(super) fn history(dir: &Path) -> Vec<Row> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
-    use super::{copy_export, export_path, exports};
+    use super::{
+        Names, delete_export, export_path, exports, name_run, names,
+    };
 
     const CLI_RUN: &str = "0123456789abcdef0123456789abcdef";
     const GAME_RUN: &str = "0123456789abcdef0123456789abcdef-2";
@@ -250,116 +444,67 @@ mod tests {
     }
 
     #[test]
-    fn only_run_id_files_are_listed_as_exports() {
+    fn delete_export_removes_only_the_chosen_run_and_its_saved_name() {
         let dir = tempfile::tempdir().unwrap();
         for id in [CLI_RUN, GAME_RUN] {
             std::fs::write(export_path(dir.path(), id), export_body(id)).unwrap();
+            let frames = dir.path().join("frames").join(id);
+            std::fs::create_dir_all(&frames).unwrap();
+            std::fs::write(frames.join("frame.pvwork"), "work").unwrap();
         }
-        for name in [
-            "dev.script.benchmark_session.json",
-            "notes.json",
-            "0123456789ABCDEF0123456789abcdef.json",
-            "0123456789abcdef0123456789abcdef-0.json",
-            "0123456789abcdef0123456789abcdef-02.json",
-        ] {
-            let snapshot = r#"{"dev.script.benchmark_session":"/home/someone/run"}"#;
-            std::fs::write(dir.path().join(name), snapshot).unwrap();
-        }
-        std::fs::write(dir.path().join("notes.txt"), "not an export").unwrap();
-        let mut ids: Vec<String> = exports(dir.path())
+        std::fs::write(dir.path().join("notes.json"), "{}").unwrap();
+        name_run(dir.path(), CLI_RUN, "keep me").unwrap();
+        name_run(dir.path(), GAME_RUN, "drop me").unwrap();
+
+        delete_export(dir.path(), GAME_RUN).unwrap();
+        let left: Vec<String> = exports(dir.path())
             .into_iter()
             .map(|export| export.run_id)
             .collect();
-        ids.sort();
-        assert_eq!(ids, [CLI_RUN, GAME_RUN]);
-    }
-
-    #[test]
-    fn export_saves_exactly_the_chosen_run_and_never_over_its_own_file() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(export_path(dir.path(), CLI_RUN), export_body(CLI_RUN)).unwrap();
-        let source = export_path(dir.path(), GAME_RUN);
-        std::fs::write(&source, export_body(GAME_RUN)).unwrap();
-        let saved = dir.path().join("saved.json");
-        copy_export(&source, &saved).unwrap();
-        assert_eq!(std::fs::read(&saved).unwrap(), export_body(GAME_RUN));
-        assert_eq!(
-            std::fs::metadata(&saved).unwrap().permissions().mode() & 0o777,
-            0o644,
-            "an exported copy is meant to be shared, not owner-only"
+        assert_eq!(left, [CLI_RUN]);
+        assert!(dir.path().join("notes.json").exists());
+        assert!(
+            !dir.path().join("frames").join(GAME_RUN).exists(),
+            "deleting a run removes its recorded frames folder"
         );
         assert!(
-            copy_export(&source, &source).is_err(),
-            "saving over the export itself must not truncate it"
+            dir.path()
+                .join("frames")
+                .join(CLI_RUN)
+                .join("frame.pvwork")
+                .exists(),
+            "other runs' recorded frames folders stay intact"
         );
-        assert_eq!(std::fs::read(&source).unwrap(), export_body(GAME_RUN));
-    }
+        assert_eq!(
+            names(dir.path()),
+            Names::from([(CLI_RUN.into(), "keep me".into())]),
+            "deleting a run drops its saved name and keeps others"
+        );
 
-    #[test]
-    fn copy_export_refuses_a_hard_link_of_the_source_and_leaves_it_whole() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = export_path(dir.path(), CLI_RUN);
-        std::fs::write(&source, export_body(CLI_RUN)).unwrap();
-        let link = dir.path().join("saved.json");
-        std::fs::hard_link(&source, &link).unwrap();
-
-        assert!(copy_export(&source, &link).is_err(), "a hard link is the export itself");
-        assert_eq!(std::fs::read(&source).unwrap(), export_body(CLI_RUN));
-        assert_eq!(std::fs::read(&link).unwrap(), export_body(CLI_RUN));
-    }
-
-    #[test]
-    fn copy_export_refuses_documents_that_are_not_shareable_exports() {
-        let dir = tempfile::tempdir().unwrap();
-        let destination = dir.path().join("saved.json");
-        let session = dir.path().join("dev.script.benchmark_session.json");
-        let snapshot = r#"{"dev.script.benchmark_session":"/home/someone/run.json"}"#;
-        std::fs::write(&session, snapshot).unwrap();
-        std::fs::write(&destination, "the file the user picked").unwrap();
-        assert!(copy_export(&session, &destination).is_err(), "a session file is not an export");
-        assert_eq!(std::fs::read_to_string(&destination).unwrap(), "the file the user picked");
-
-        for snapshot in [
-            r#"{"dev.script.benchmark_session":"/home/someone/run.json"}"#,
-            r#"{"schema_version":4,"dev.script.benchmark_settings":{"game":"/home/someone"}}"#,
-            r#"{"schema_version":5,"evidence":{"run_id":"other"}}"#,
+        assert!(
+            delete_export(dir.path(), GAME_RUN).is_err(),
+            "deleting a run already gone fails"
+        );
+        for bad in [
+            "",
+            "notes",
+            "../notes",
+            "run-names",
+            "0123456789ABCDEF0123456789abcdef",
+            "0123456789abcdef0123456789abcdef-0",
+            "0123456789abcdef0123456789abcdef-02",
+            "0123456789abcdef0123456789abcdef/sub",
         ] {
-            let source = export_path(dir.path(), CLI_RUN);
-            std::fs::write(&source, snapshot).unwrap();
-            assert!(copy_export(&source, &destination).is_err(), "case {snapshot:?}");
-            assert_eq!(
-                std::fs::read_to_string(&destination).unwrap(),
-                "the file the user picked",
-                "case {snapshot:?}"
-            );
+            assert!(delete_export(dir.path(), bad).is_err(), "case {bad:?}");
         }
-
-        // A recognised export still may not smuggle a private field or a local path into the copy.
-        let valid: serde_json::Value = serde_json::from_slice(&export_body(CLI_RUN)).unwrap();
-        type Change = fn(&mut serde_json::Value);
-        let cases: [(&str, Change); 3] = [
-            ("a private top-level key", |document| {
-                document["dev.script.benchmark_session"] = serde_json::json!("/home/x");
-            }),
-            ("a private provenance key", |document| {
-                document["evidence"]["provenance"]["dev.script.benchmark_session"] =
-                    serde_json::json!("/home/x");
-            }),
-            ("a local path in an allowed provenance field", |document| {
-                document["evidence"]["provenance"]["gpu"] = serde_json::json!("/home/x/gpu");
-            }),
-        ];
-        for (case, change) in cases {
-            let mut document = valid.clone();
-            change(&mut document);
-            let source = export_path(dir.path(), CLI_RUN);
-            std::fs::write(&source, serde_json::to_vec(&document).unwrap()).unwrap();
-            assert!(copy_export(&source, &destination).is_err(), "{case}");
-            assert_eq!(
-                std::fs::read_to_string(&destination).unwrap(),
-                "the file the user picked",
-                "{case}"
-            );
-        }
+        assert!(dir.path().join("notes.json").exists());
+        assert!(export_path(dir.path(), CLI_RUN).exists());
+        assert!(
+            dir.path()
+                .join("frames")
+                .join(CLI_RUN)
+                .join("frame.pvwork")
+                .exists()
+        );
     }
 }

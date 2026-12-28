@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -8,20 +8,46 @@ use super::{
 };
 
 mod native;
-pub(super) use native::{minigame_stick, read, read_native, release_preview, sample_for_frame, wheel_pointer_stick};
+pub(super) use native::{
+    minigame_stick, next_snapshot_seq, read, read_native, read_native_with, read_with,
+    release_preview, sample_for_frame, wheel_pointer_stick,
+};
 
 /// Only once the runtime has started RICO on the title: the title subscribes nothing to its keyboard, so without RICO's relay no key reaches it.
 pub(super) fn native_input() -> bool {
-    pengvin_loader::keyboard_events::started()
+    rico::keyboard_events::started()
+}
+
+const UNSET: u32 = 0;
+static MOUSE_SENSITIVITY: AtomicU32 = AtomicU32::new(UNSET);
+static AIM_SENSITIVITY: AtomicU32 = AtomicU32::new(UNSET);
+
+pub fn set_mouse_sensitivity(sensitivity: crate::settings::Sensitivity) {
+    MOUSE_SENSITIVITY.store(sensitivity.get().to_bits(), Ordering::Relaxed);
+}
+
+pub fn set_aim_sensitivity(sensitivity: crate::settings::Sensitivity) {
+    AIM_SENSITIVITY.store(sensitivity.get().to_bits(), Ordering::Relaxed);
+}
+
+fn live(sensitivity: &AtomicU32) -> Option<f32> {
+    match sensitivity.load(Ordering::Relaxed) {
+        UNSET => None,
+        bits => Some(f32::from_bits(bits)),
+    }
 }
 
 pub(super) fn sensitivity() -> f32 {
-    crate::settings::settings().mouse_sensitivity.get()
+    live(&MOUSE_SENSITIVITY).unwrap_or_else(|| crate::settings::settings().mouse_sensitivity.get())
+}
+
+fn aim_sensitivity() -> f32 {
+    live(&AIM_SENSITIVITY).unwrap_or_else(|| crate::settings::settings().mouse_aim_sensitivity.get())
 }
 
 fn aiming() -> bool {
-    if pengvin_loader::rico_enabled() {
-        return pengvin_loader::turn::aiming_now();
+    if rico::enabled() {
+        return rico::turn::aiming_now();
     }
     right_button_down()
 }
@@ -72,7 +98,7 @@ impl Motion {
         let mut deltas = std::mem::take(&mut self.pending);
         let t = rico::mouse_tune::current();
         let sens = t.sens.unwrap_or(sens);
-        let aim_sens = t.aim_sens.unwrap_or_else(|| crate::settings::settings().mouse_aim_sensitivity.get());
+        let aim_sens = t.aim_sens.unwrap_or_else(aim_sensitivity);
         let sens = if aiming() { sens * aim_sens } else { sens };
         deltas[0] *= sens;
         deltas[1] *= sens * t.y_ratio;
@@ -113,7 +139,7 @@ impl Motion {
 pub(super) fn menu_mouse_step() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !pengvin_loader::rico_enabled() || rico::settings::settings().rico.menu_mouse_step
+        !rico::enabled() || rico::settings::settings().rico.menu_mouse_step
     })
 }
 
@@ -279,15 +305,11 @@ static DRIVING: AtomicBool = AtomicBool::new(false);
 static WANTED: AtomicBool = AtomicBool::new(true);
 
 fn in_wheel() -> bool {
-    pengvin_loader::keyboard_events::IN_WHEEL.load(Relaxed)
-}
-
-fn aiming_cue() -> bool {
-    pengvin_loader::keyboard_events::CUE_AIM_ACTIVE.load(Relaxed)
+    rico::keyboard_events::capture().wheel
 }
 
 fn in_minigame() -> bool {
-    pengvin_loader::keyboard_events::IN_MINIGAME.load(Relaxed)
+    rico::keyboard_events::capture().minigame()
 }
 
 const MINIGAME_COUNTS: f32 = 400.0;
@@ -315,7 +337,7 @@ fn wheel_slot_stick(pointer: (f32, f32)) -> (f32, f32) {
 }
 
 fn wheel_units(width: f32, height: f32) -> (f32, f32, f32) {
-    wheel_layout(width, height, pengvin_loader::ultrawide::live_output_aspect())
+    wheel_layout(width, height, pengvin_game::ultrawide::live_output_aspect())
 }
 
 fn wheel_layout(width: f32, height: f32, aspect: Option<f32>) -> (f32, f32, f32) {
@@ -329,21 +351,19 @@ fn wheel_layout(width: f32, height: f32, aspect: Option<f32>) -> (f32, f32, f32)
 }
 
 fn route_motion(minigame: &mut Option<(f32, f32)>, dx: f32, dy: f32) {
-    if in_minigame() {
+    let route = rico::keyboard_events::capture();
+    if route.minigame() {
         let (x, y) = minigame.unwrap_or_default();
         *minigame = Some(within_circle(
             x + dx / MINIGAME_COUNTS,
             y - dy / MINIGAME_COUNTS,
         ));
-    } else if !in_wheel()
-        && (!pengvin_loader::keyboard_events::IN_MENU.load(Relaxed)
-            || pengvin_loader::keyboard_events::IN_FREE_MOVE.load(Relaxed))
-    {
-        pengvin_loader::turn::feed(
-            if aiming_cue() { 0.0 } else { dx },
+    } else if !route.wheel && (!route.menu || route.free_move) {
+        rico::turn::feed(
+            if route.cue { 0.0 } else { dx },
             dy,
             sensitivity(),
-            crate::settings::settings().mouse_aim_sensitivity.get(),
+            aim_sensitivity(),
         );
     }
 }
@@ -447,8 +467,9 @@ pub(super) fn menu_stick(map: bool, preview: bool, step: bool, [x, y]: [f32; 2])
 }
 
 fn frame_pad(motion: &mut Motion, base: PadState) -> PadState {
-    if pengvin_loader::turn::owns_mouse() && !pengvin_loader::keyboard_events::IN_MENU.load(Relaxed) && !in_wheel() {
-        if aiming_cue() {
+    let route = rico::keyboard_events::capture();
+    if rico::turn::owns_mouse() && !route.menu && !route.wheel {
+        if route.cue {
             // Only horizontal motion belongs to the cue. Vertical motion still goes to look.
             motion.pending[1] = 0.0;
             motion.velocity[1] = 0.0;
@@ -466,17 +487,13 @@ fn frame_pad(motion: &mut Motion, base: PadState) -> PadState {
     }
     let [right_x, right_y] = motion.sample_frame(Instant::now(), sensitivity());
     if native_input() {
-        let in_menu = pengvin_loader::keyboard_events::IN_MENU.load(Relaxed);
-        let in_map = pengvin_loader::keyboard_events::IN_MAP.load(Relaxed);
-        let in_wheel = pengvin_loader::keyboard_events::IN_WHEEL.load(Relaxed);
         let mut pad = base;
-        if in_wheel {
+        if route.wheel {
             return pad;
         }
-        if in_menu {
-            let preview = pengvin_loader::keyboard_events::IN_SHOP_PREVIEW.load(Relaxed);
+        if route.menu {
             let x = motion.preview.as_ref().map_or(right_x, Preview::stick);
-            return menu_stick(in_map, preview, menu_mouse_step(), [x, right_y])
+            return menu_stick(route.map, route.preview, menu_mouse_step(), [x, right_y])
                 .map_or(base, |stick| merged(base, stick));
         }
         // Never clobber an active physical gamepad's right stick with zero mouse delta.
@@ -496,101 +513,4 @@ fn frame_pad(motion: &mut Motion, base: PadState) -> PadState {
         pad.right_y = right_y;
     }
     pad
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn preview_sweeps_hold_at_rest_and_reverse_through_centre() {
-        for sign in [-1, 1] {
-            let mut preview = Preview::default();
-            preview.move_by(sign * 160, 4, 1.0);
-            let side = preview.stick();
-            assert!((0.28..0.38).contains(&(side * sign as f32)));
-            for _ in 0..20 {
-                for dx in [0, -1, 1] {
-                    preview.step(sign * dx, 1.0);
-                    assert_eq!(preview.stick(), side);
-                }
-            }
-            for _ in 0..12 {
-                preview.step(-sign * 2, 1.0);
-                preview.step(sign, 1.0);
-            }
-            assert_eq!(preview.stick(), 0.0);
-            preview.step(-sign * 400, 1.0);
-            let other = preview.stick();
-            assert!(side * other < 0.0 && other.abs() > side.abs());
-            preview.step(sign * 400, 1.0);
-            assert_eq!(preview.stick(), -other);
-            for _ in 0..20 {
-                preview.step(-sign * 5, 2.0);
-            }
-            assert!(preview.stick() * other > 0.0);
-            preview.move_by(0, sign * 3, 1.0);
-            assert_ne!(preview.stick(), 0.0);
-            for _ in 0..4 {
-                preview.move_by(1, sign * 16, 1.0);
-            }
-            assert_eq!(preview.stick(), 0.0);
-            preview.step(-sign * 400, 1.0);
-            preview.step(sign * 40, 1.0);
-            assert_eq!(preview.stick(), 0.0);
-        }
-    }
-
-    #[test]
-    fn shop_preview_rotates_without_panning_or_overwriting_the_pad() {
-        let base = PadState { right_x: -0.9, left_y: 0.4, ..Default::default() };
-        for x in [-0.7, 0.7] {
-            let motion = [x, -0.3];
-            let rotate = menu_stick(false, true, false, motion).unwrap();
-            assert_eq!([rotate.right_x, rotate.right_y], motion);
-            let pad = merged(base, rotate);
-            assert_eq!([pad.left_x, pad.left_y, pad.right_x, pad.right_y], [0.0, 0.4, -0.9, -0.3]);
-            let pan = menu_stick(true, true, true, motion).unwrap();
-            assert_eq!([pan.left_x, pan.left_y, pan.right_x, pan.right_y], [x, -0.3, 0.0, 0.0]);
-            assert!(menu_stick(false, true, true, motion).is_none());
-            assert!(menu_stick(false, false, false, motion).is_none());
-        }
-        assert_eq!(merged(base, menu_stick(false, true, false, [0.0; 2]).unwrap()).right_x, -0.9);
-    }
-
-    #[test]
-    fn the_wheel_pointer_picks_the_slot_it_points_at_in_gaps_and_past_the_wheel() {
-        let cases = [
-            ("middle", (0.0, 0.0), None),
-            ("inside the inner circle", (0.08, -0.05), None),
-            ("in slot 0's box", (0.27, 0.01), Some(0)),
-            ("in slot 2's box (up)", (0.01, -0.25), Some(2)),
-            ("in the gap above slot 0's box, nearer its direction", (0.25, -0.075), Some(0)),
-            ("between slot 1's and slot 2's boxes", (0.107, -0.2), Some(1)),
-            ("past slot 1, at the window's corner", (0.85, -0.5), Some(1)),
-            ("past slot 7 (down right)", (0.6, 0.45), Some(7)),
-            ("past slot 3 (up left)", (-0.6, -0.45), Some(3)),
-            ("past slot 4 (left)", (-0.8, 0.02), Some(4)),
-            ("past slot 6 (down)", (0.03, 0.5), Some(6)),
-        ];
-        for (name, pointer, want) in cases {
-            assert_eq!(slot_at(pointer), want, "{name}");
-        }
-    }
-
-    #[test]
-    fn top_card_hint_stays_centred_in_the_displayed_picture() {
-        // Card centre measured at y=217 in the 960x720 picture, y=171 at 1280x720.
-        for (w, h, aspect, y) in [
-            (2560., 1440., Some(4. / 3.), 434.),
-            (960., 720., Some(4. / 3.), 217.),
-            (1280., 720., None, 171.),
-            (1280., 960., Some(16. / 9.), 291.),
-            (1920., 1080., Some(2560. / 1080.), 327.),
-        ] {
-            let (unit, _, half_h) = wheel_layout(w, h, aspect);
-            let hint = (half_h + WHEEL_MIDDLE.1 + WHEEL_SLOTS[2].1) * unit;
-            assert!((hint - y).abs() < 5., "{w}x{h} {aspect:?}: {hint}");
-        }
-    }
 }

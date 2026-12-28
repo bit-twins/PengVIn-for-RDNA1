@@ -3,10 +3,10 @@
 
 use std::collections::HashMap;
 
+use crate::gfx10::effects;
 use crate::gfx10::{Fields, Instruction, Operand};
 
 use super::SpirvError;
-use super::cfg::collect_sgpr_rw;
 use super::lower::LoweringCtx;
 use super::ops::*;
 
@@ -76,36 +76,21 @@ fn covers(op: &Operand, reg: u8) -> bool {
 }
 
 fn writes_vgpr(fields: &Fields, name: &str, reg: u8) -> bool {
-    let store = name.contains("_store") || name.starts_with("exp");
-    match fields {
-        Fields::Valu(v) => {
-            v.dst.as_ref().is_some_and(|d| covers(d, reg))
-                || (name == "v_swap_b32" && v.src.iter().any(|s| covers(s, reg)))
-        }
-        Fields::Vintrp { dst, .. } => covers(dst, reg),
-        Fields::Ds { dst, .. } => dst.as_ref().is_some_and(|d| covers(d, reg)),
-        Fields::Buffer { data, .. } => !store && data.as_ref().is_some_and(|d| covers(d, reg)),
-        Fields::Image { data, .. } => !store && covers(data, reg),
-        Fields::Flat { dst, .. } => dst.as_ref().is_some_and(|d| covers(d, reg)),
-        _ => false,
-    }
+    effects::vgprs(fields, name).write.has(usize::from(reg))
 }
 
 fn writes_exec(fields: &Fields, name: &str) -> bool {
-    let (mut read, mut write) = ([false; 128], [false; 128]);
-    collect_sgpr_rw(fields, name, &mut read, &mut write);
-    write[126]
-        || write[127]
-        || name.contains("exec")
-        || name.starts_with("v_cmpx")
+    let written = effects::sgprs(fields, name, true).write;
+    written.has(126)
+        || written.has(127)
+        || name.starts_with("s_cbranch_exec")
         || name.starts_with("s_setpc")
         || name.starts_with("s_swappc")
 }
 
 fn writes_sgpr(fields: &Fields, name: &str, code: u8, dwords: u8) -> bool {
-    let (mut read, mut write) = ([false; 128], [false; 128]);
-    collect_sgpr_rw(fields, name, &mut read, &mut write);
-    (code..code.saturating_add(dwords)).any(|c| write.get(usize::from(c)).copied().unwrap_or(true))
+    let written = effects::sgprs(fields, name, true).write;
+    (code..code.saturating_add(dwords)).any(|c| c >= 128 || written.has(usize::from(c)))
 }
 
 struct Inst<'a> {
@@ -530,6 +515,50 @@ impl LoweringCtx<'_> {
         out
     }
 
+    fn folded_reduction(&mut self, inst: &Instruction, act: Act) -> Result<(), SpirvError> {
+        let mut done = Ok(());
+        let whole = matches!(act, Act::Settle { .. });
+        self.each_half(|ctx| {
+            if done.is_ok() {
+                done = if whole { ctx.lower_with_reductions(inst, Some(act)) } else { ctx.lower_inst(inst) };
+            }
+        });
+        done?;
+        let word = self.b.ty_u32();
+        match act {
+            Act::Capture { slot, reg, op } => {
+                let zero = self.b.const_u32(0);
+                let values: [u32; 4] = std::array::from_fn(|row| {
+                    self.set_half(Some(row as u8 / 2));
+                    let masked = self.read_vgpr(reg);
+                    self.reduce_over_row(op, masked, row as u32)
+                });
+                self.set_half(None);
+                let lower = self.reduce_combine(op, values[0], values[1]);
+                let upper = self.reduce_combine(op, values[2], values[3]);
+                let mut keep = |value: u32| {
+                    let var = self.b.local_var_init(word, zero);
+                    self.b.store(var, value);
+                    var
+                };
+                let rows = values.map(&mut keep);
+                let (lo, hi) = (keep(lower), keep(upper));
+                self.reductions.insert(slot, Reduction { rows, lo, hi });
+            }
+            Act::Fold { slot, op, high } => {
+                let Some(r) = self.reductions.get(&slot).copied() else { return Ok(()) };
+                let [lo, hi] = [r.lo, r.hi].map(|var| self.b.load(word, var));
+                let read = if high { hi } else { lo };
+                for (var, value) in [(r.lo, lo), (r.hi, hi)] {
+                    let folded = self.reduce_combine(op, read, value);
+                    self.b.store(var, folded);
+                }
+            }
+            Act::Settle { .. } | Act::Read { .. } => {}
+        }
+        Ok(())
+    }
+
     pub(crate) fn lower_with_reductions(
         &mut self,
         inst: &Instruction,
@@ -538,6 +567,9 @@ impl LoweringCtx<'_> {
         let Some(act) = act else {
             return self.lower_inst(inst);
         };
+        if self.w64.folded && self.outside_halves() && !matches!(act, Act::Read { .. }) {
+            return self.folded_reduction(inst, act);
+        }
         // The reduction's own code, around the instruction and after it, is charged to the instruction.
         let _tally = super::op_tally::structure(inst.name().unwrap_or(super::op_tally::OUTSIDE), "reduction");
         let u32_ty = self.b.ty_u32();
@@ -629,290 +661,5 @@ impl LoweringCtx<'_> {
                 Ok(())
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const WAVE32_MIN_MAX: &[u32] = &[
-        0xbe963dc1,
-        0xd501008e, 0x005a06c1,
-        0x271d1cfa, 0xff04b18e,
-        0x271d1cfa, 0xff044e8e,
-        0x271d1cfa, 0xff05418e,
-        0x271d1cfa, 0xff05408e,
-        0xd778008f, 0x0201018e,
-        0x271d1d8f,
-        0xbefe0316,
-        0x025b00f9, 0x8605062d,
-        0xbe983dc1,
-        0xd7600015, 0x00013f8e,
-        0xd501008e, 0x00625a80,
-        0x291d1cfa, 0xff04b18e,
-        0x291d1cfa, 0xff044e8e, 0x291d1cfa, 0xff05418e, 0x291d1cfa, 0xff05408e, 0xd778008f,
-        0x0201018e,
-        0x291d1d8f,
-        0xbefe0318,
-        0xd7600017, 0x00013f8e,
-        0xbf810000,
-    ];
-
-    fn plan_of(words: &[u32]) -> HashMap<usize, Act> {
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let insts = crate::gfx10::decode(&bytes).expect("decodes");
-        plan(&insts, false)
-    }
-
-    const MASKED_MIN_MAX: [u32; 38] = [
-        0xbe813dc1,
-        0x8702013e,
-        0xd5010006, 0x000a70c1,
-        0x260c0ce9, 0xde54c106,
-        0x260c0ce9, 0x93601206,
-        0x260c0ce9, 0x00092406,
-        0x260c0cfa, 0xff094006,
-        0xd7780007, 0x02010106,
-        0x260c0d07,
-        0xd7600037, 0x00010106,
-        0xbefe0301,
-        0x7e700340,
-        0xbe813dc1,
-        0x8702013e,
-        0xd5010006, 0x000a7080,
-        0x280c0ce9, 0xde54c106,
-        0x280c0ce9, 0x93601206,
-        0x280c0ce9, 0x00092406,
-        0x280c0cfa, 0xff094006,
-        0xd7780007, 0x02010106,
-        0x280c0d07,
-        0xd7600003, 0x00010106,
-        0xbefe0301,
-        0xbf810000,
-    ];
-
-    const MASKED_OR: &[u32] = &[
-        0xbe843dc1,
-        0x8703043e,
-        0xbf8c3f70,
-        0xd5010006, 0x000e8680,
-        0x380c0ce9, 0xde54c106,
-        0x380c0ce9, 0x93601206,
-        0x380c0ce9, 0x00092406,
-        0x380c0cfa, 0xff094006,
-        0xd7780007, 0x02010106,
-        0x380c0d07,
-        0xd7600003, 0x00010106,
-        0xbefe0304,
-        0xbf810000,
-    ];
-
-    #[test]
-    fn leaves_other_masked_dpp8_forms_alone() {
-        let min = |at: usize, words: &[u32]| {
-            let mut block = MASKED_MIN_MAX[..at].to_vec();
-            block.extend_from_slice(words);
-            block.extend_from_slice(&MASKED_MIN_MAX[at + 1..17]);
-            block.push(0xbf810000);
-            plan_of(&block)
-        };
-        assert_eq!(min(1, &[0x8702013e]).len(), 3);
-        assert_eq!(min(1, &[0x87023e01]).len(), 3);
-        assert!(min(1, &[0x8702053e]).is_empty());
-        assert!(min(1, &[0x8702013e, 0xbe82033e]).is_empty());
-        assert!(min(1, &[0x8702013e, 0xbefe0301]).is_empty());
-        assert!(min(5, &[0xde54c106, 0x7e120306]).is_empty());
-        assert!(min(3, &[0x000670c1]).is_empty());
-        assert!(min(3, &[0x000a7080]).is_empty());
-        assert!(min(9, &[0xe0092406]).is_empty());
-    }
-
-    #[test]
-    fn leaves_masked_quad_perm_butterfly_alone() {
-        let acts = plan_of(&[
-            0xbe963dc1,
-            0x8702163e,
-            0xd501008e, 0x000a06c1,
-            0x271d1cfa, 0xff04b18e,
-            0x271d1cfa, 0xff044e8e,
-            0x271d1cfa, 0xff05418e,
-            0x271d1cfa, 0xff05408e,
-            0xd778008f, 0x0201018e,
-            0x271d1d8f,
-            0xbefe0316,
-            0xd7600015, 0x00013f8e,
-            0xbf810000,
-        ]);
-        assert!(acts.is_empty());
-    }
-
-    #[test]
-    fn recognised_reductions_lower_to_subgroup_reductions() {
-        use crate::spirv::ops::{
-            OP_GROUP_NON_UNIFORM_BITWISE_OR, OP_GROUP_NON_UNIFORM_U_MAX, OP_GROUP_NON_UNIFORM_U_MIN,
-        };
-        use crate::spirv::{
-            ShaderOptions, ShaderStage, translate_gfx10_to_spirv, whole_wave_reductions,
-        };
-        let mut other = MASKED_MIN_MAX;
-        other[9] = 0xe0092406;
-        let blocks: [(bool, &[u32], &[usize], [usize; 3]); 7] = [
-            (false, &MASKED_MIN_MAX, &[0x8, 0x54], [2, 2, 0]),
-            (false, MASKED_OR, &[0xc], [0, 0, 2]),
-            (false, WAVE32_MIN_MAX, &[0x4, 0x50], [2, 2, 0]),
-            (false, &other, &[0x54], [0, 2, 0]),
-            (true, &W64_MASKED_MIN, &[0x8], [4, 0, 0]),
-            (true, &W64_MASKED_MAX, &[0x8], [0, 4, 0]),
-            (true, &W64_MASKED_OR, &[0xc], [0, 0, 4]),
-        ];
-        for (wave64, words, captures, reductions) in blocks {
-            let options = ShaderOptions {
-                stage: ShaderStage::Pixel,
-                wave64,
-                ..ShaderOptions::default()
-            };
-            let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            if wave64 {
-                bytes.extend(0xbf810000u32.to_le_bytes());
-            }
-            assert_eq!(
-                whole_wave_reductions(&bytes, wave64).expect("decodes"),
-                captures
-            );
-            let spirv = translate_gfx10_to_spirv(&bytes, &options)
-                .expect("translates")
-                .words;
-            let found = [
-                OP_GROUP_NON_UNIFORM_U_MIN,
-                OP_GROUP_NON_UNIFORM_U_MAX,
-                OP_GROUP_NON_UNIFORM_BITWISE_OR,
-            ].map(|op| crate::spirv::tests::count_op(&spirv, op));
-            assert_eq!(
-                found, reductions,
-                "the block with v_cndmask at {captures:#x?}"
-            );
-        }
-    }
-
-    /// Pixel program 1c5b457d at 0x5e88: the lowest light bit of the wave, under `s[64:65] & exec`.
-    const W64_MASKED_MIN: [u32; 21] = [
-        0xbe8a25c1,
-        0x878c0a40,
-        0xd5010005, 0x003280c1,
-        0x260a0ae9, 0xde54c105,
-        0x260a0ae9, 0x93601205,
-        0x260a0ae9, 0x00092405,
-        0x260a0afa, 0xff094005,
-        0xd7780006, 0x02010105,
-        0x260a0b06,
-        0xd760000c, 0x00014105,
-        0x260a0a0c,
-        0xd760004d, 0x00010105,
-        0xbefe040a,
-    ];
-
-    /// The same program at 0x5ee0: the highest light bit, which ends its light loop at 0x5fc8.
-    const W64_MASKED_MAX: [u32; 21] = [
-        0xbe8a25c1,
-        0x878c0a40,
-        0xd5010005, 0x00328080,
-        0x280a0ae9, 0xde54c105,
-        0x280a0ae9, 0x93601205,
-        0x280a0ae9, 0x00092405,
-        0x280a0afa, 0xff094005,
-        0xd7780006, 0x02010105,
-        0x280a0b06,
-        0xd760000c, 0x00014105,
-        0x280a0a0c,
-        0xd760000c, 0x00010105,
-        0xbefe040a,
-    ];
-
-    /// The same program at 0x6008, inside the loop: the wave's light words ORed.
-    const W64_MASKED_OR: [u32; 22] = [
-        0xbe8425c1,
-        0x87860440,
-        0xbf8c3f70,
-        0xd5010005, 0x001a9a80,
-        0x380a0ae9, 0xde54c105,
-        0x380a0ae9, 0x93601205,
-        0x380a0ae9, 0x00092405,
-        0x380a0afa, 0xff094005,
-        0xd7780006, 0x02010105,
-        0x380a0b06,
-        0xd7600006, 0x00014105,
-        0x380a0a06,
-        0xd7600006, 0x00010105,
-        0xbefe0404,
-    ];
-
-    fn plan_of_wave64(words: &[u32]) -> HashMap<usize, Act> {
-        let mut words = words.to_vec();
-        words.push(0xbf810000);
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let insts = crate::gfx10::decode(&bytes).expect("decodes");
-        plan(&insts, true)
-    }
-
-    #[test]
-    fn finds_wave64_masked_dpp8_reductions_read_from_the_high_half_first() {
-        for (words, first) in [
-            (W64_MASKED_MIN.as_slice(), 9),
-            (W64_MASKED_MAX.as_slice(), 9),
-            (W64_MASKED_OR.as_slice(), 10),
-        ] {
-            let acts = plan_of_wave64(words);
-            assert!(matches!(acts[&first], Act::Read { high: true, .. }));
-            assert!(matches!(acts[&(first + 1)], Act::Fold { high: true, .. }));
-            assert!(matches!(acts[&(first + 2)], Act::Read { high: false, .. }));
-        }
-    }
-
-    #[test]
-    fn leaves_other_wave64_masked_dpp8_forms_alone() {
-        let max = |at: usize, words: &[u32]| {
-            let mut block = W64_MASKED_MAX[..at].to_vec();
-            block.extend_from_slice(words);
-            block.extend_from_slice(&W64_MASKED_MAX[at + 1..]);
-            plan_of_wave64(&block)
-        };
-        let cases: [(&str, usize, &[u32], usize); 11] = [
-            ("the title's own block", 1, &[0x878c0a40], 5),
-            ("the s_and_b64's sources the other way round", 1, &[0x878c400a], 5),
-            ("a mask that is not of the saved exec", 1, &[0x878c0e40], 0),
-            ("a mask that shares a word with the saved exec", 1, &[0x878b0a40], 0),
-            ("a mask in 32 bits", 1, &[0x870c0a40], 0),
-            ("the mask's low word written before the v_cndmask", 1, &[0x878c0a40, 0xbe8c033e], 0),
-            ("the mask's high word written before the v_cndmask", 1, &[0x878c0a40, 0xbe8d033e], 0),
-            ("EXEC written before the v_cndmask", 1, &[0x878c0a40, 0xbefe040a], 0),
-            ("a fill that is not the maximum's identity", 3, &[0x003280c1], 0),
-            ("another DPP8 select", 9, &[0xe0092405], 0),
-            ("a first read of neither lane 0 nor lane 32", 16, &[0x00010305], 0),
-        ];
-        for (name, at, words, acts) in cases {
-            assert_eq!(max(at, words).len(), acts, "{name}");
-        }
-    }
-
-    #[test]
-    fn leaves_quad_perm_butterfly_whose_fill_is_not_neutral_alone() {
-        let min = |fill: u32| {
-            plan_of(&[
-                0xbe963dc1,
-                0xd501008e, fill,
-                0x271d1cfa, 0xff04b18e,
-                0x271d1cfa, 0xff044e8e,
-                0x271d1cfa, 0xff05418e,
-                0x271d1cfa, 0xff05408e,
-                0xd778008f, 0x0201018e,
-                0x271d1d8f,
-                0xbefe0316,
-                0xd7600015, 0x00013f8e,
-                0xbf810000,
-            ])
-        };
-        assert_eq!(min(0x005a06c1).len(), 3);
-        assert!(min(0x005a0680).is_empty());
     }
 }

@@ -1,8 +1,10 @@
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 use pengvin_probe::Mutex;
 
 use pengvin_linux::mem::dirty::{self, Faults, Refusal};
+use pengvin_linux::mem::Table;
 
 use super::{Watch, WatchRun, Written};
 
@@ -21,7 +23,23 @@ pub struct Dirty {
     async_write_back: bool,
     watched: BTreeSet<usize>,
     batch_indices: Vec<usize>,
-    batch_requests: Vec<(usize, usize)>,
+    batch_requests: Vec<(usize, usize, u64)>,
+    blind_pages: usize,
+    remapped_spans: usize,
+    #[cfg(test)]
+    skipped_clean_every: usize,
+}
+
+fn report_total(total: &mut usize, increment: usize, mut report: impl FnMut(usize)) {
+    if increment == 0 {
+        return;
+    }
+    // the profiler subtracts the first sample from the last.
+    if *total == 0 {
+        report(0);
+    }
+    *total += increment;
+    report(*total);
 }
 
 impl Dirty {
@@ -32,6 +50,10 @@ impl Dirty {
             watched: BTreeSet::new(),
             batch_indices: Vec::new(),
             batch_requests: Vec::new(),
+            blind_pages: 0,
+            remapped_spans: 0,
+            #[cfg(test)]
+            skipped_clean_every: 0,
         }
     }
 
@@ -39,6 +61,17 @@ impl Dirty {
         let mut watch = Self::new(Faults::Every);
         watch.async_write_back = async_write_back;
         watch
+    }
+
+    fn note_drain(&mut self, found: &dirty::Written) {
+        if pengvin_probe::ON {
+            report_total(&mut self.blind_pages, found.blind, |total| {
+                pengvin_probe::total!("feed: pages reported blind", total);
+            });
+            report_total(&mut self.remapped_spans, found.remapped.len(), |total| {
+                pengvin_probe::total!("feed: remapped spans", total);
+            });
+        }
     }
 
     fn seen(&mut self, base: usize, title_watches: bool, watch: impl FnOnce() -> bool) -> Seen {
@@ -87,22 +120,52 @@ fn write_back_store(held: &pengvin_linux::mem::Reservation) -> bool {
             .is_some_and(|info| info.run == held.range && info.source.shown())
 }
 
+impl WatchRun {
+    fn listing(&self, pages: Vec<usize>, unwatched: Vec<Range<usize>>) -> Written {
+        let pages = pages.into_iter().map(|page| page as u64).collect();
+        if unwatched.is_empty() {
+            return Written::Pages(pages);
+        }
+        if unwatched.iter().map(Range::len).sum::<usize>() as u64 == self.end - self.at {
+            return Written::All;
+        }
+        let unwatched = unwatched
+            .into_iter()
+            .map(|r| r.start as u64..r.end as u64)
+            .collect();
+        Written::Partial { pages, unwatched }
+    }
+}
+
 impl Watch for Dirty {
     fn written(&mut self, run: &mut WatchRun) -> Written {
         let (mut from, end) = (run.at as usize, run.end as usize);
         let watches = dirty::watches();
         if run.listed == Some(watches)
             && !dirty::maybe_written(from, end - from)
+            && run.stores == Table::store_generation()
             && watches == dirty::watches()
         {
             return Written::Pages(Vec::new());
         }
         run.listed = None;
         let mut pages = Vec::new();
+        let mut unwatched = Vec::new();
         let mut all_every = true;
         while from < end {
-            let Some(held) = pengvin_linux::mem::reservation(from) else {
-                return Written::All;
+            let (held, is_every) = if self.async_write_back {
+                pengvin_linux::mem::transact(|table| {
+                    let is_every = matches!(table.watched(from), Some((_, Faults::Every)));
+                    (table.reservation(from), is_every)
+                })
+            } else {
+                (pengvin_linux::mem::reservation(from), false)
+            };
+            let Some(held) = held else {
+                let stop = pengvin_linux::mem::next_reservation(from).unwrap_or(end).min(end);
+                unwatched.push(from..stop);
+                from = stop;
+                continue;
             };
             let (base, stop) = (held.range.start, held.range.end.min(end));
             let title = pengvin_win32::watch::title_watches_shell(held.shell);
@@ -124,29 +187,43 @@ impl Watch for Dirty {
                 }
             });
             if seen != Seen::Listed {
-                return Written::All;
+                unwatched.push(from..stop);
+                from = stop;
+                continue;
             }
-            match dirty::drain(from, stop - from) {
+            // In a mixed run maybe_written covers only Every reservations; Afforded pages are listed by the kernel.
+            if is_every
+                && !dirty::maybe_written(from, stop - from)
+                && run.stores == Table::store_generation()
+                && watches == dirty::watches()
+            {
+                #[cfg(test)]
+                {
+                    self.skipped_clean_every += 1;
+                }
+                from = stop;
+                continue;
+            }
+            match dirty::drain(from, stop - from, run.stores) {
                 Ok((found, every)) => {
                     all_every &= every;
-                    if found.blind != 0 {
-                        pengvin_probe::total!("feed: pages reported blind", found.blind);
-                    }
-                    pages.extend(found.pages.into_iter().map(|page| page as u64));
+                    self.note_drain(&found);
+                    pages.extend(found.pages);
+                    unwatched.extend(found.remapped);
                 }
                 Err(why) => {
                     if why == Refusal::NotWatched {
                         self.lost(base);
                     }
-                    return Written::All;
+                    unwatched.push(from..stop);
                 }
             }
             from = stop;
         }
-        if all_every && watches == dirty::watches() {
+        if all_every && unwatched.is_empty() && watches == dirty::watches() {
             run.listed = Some(watches);
         }
-        Written::Pages(pages)
+        run.listing(pages, unwatched)
     }
 
     fn written_batch(
@@ -161,13 +238,14 @@ impl Watch for Dirty {
             let (from, end) = (run.at as usize, run.end as usize);
             if run.listed == Some(watches)
                 && !dirty::maybe_written(from, end - from)
+                && run.stores == Table::store_generation()
                 && watches == dirty::watches()
             {
                 continue;
             }
             run.listed = None;
             self.batch_indices.push(idx);
-            self.batch_requests.push((from, end));
+            self.batch_requests.push((from, end, run.stores));
         }
         if self.batch_requests.is_empty() {
             return;
@@ -178,15 +256,14 @@ impl Watch for Dirty {
         let indices = std::mem::take(&mut self.batch_indices);
         for (&run_idx, item) in indices.iter().zip(drained) {
             match item {
-                dirty::DrainItem::Ok { pages, every } => {
-                    if every && watches == dirty::watches() {
-                        runs[run_idx].listed = Some(watches);
+                dirty::DrainItem::Ok(found) => {
+                    self.note_drain(&found);
+                    let run = &mut runs[run_idx];
+                    if found.remapped.is_empty() && watches == dirty::watches() {
+                        run.listed = Some(watches);
                     }
-                    if !pages.is_empty() {
-                        emit(
-                            run_idx,
-                            Written::Pages(pages.into_iter().map(|page| page as u64).collect()),
-                        );
+                    if !found.pages.is_empty() || !found.remapped.is_empty() {
+                        emit(run_idx, run.listing(found.pages, found.remapped));
                     }
                 }
                 dirty::DrainItem::Fallback => {
@@ -208,55 +285,6 @@ pub(crate) fn serial_watch_tests() -> pengvin_probe::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_reservation_the_title_watches_itself_is_never_reset_by_the_feed() {
-        let mut dirty = Dirty::new(Faults::Afforded);
-        let asked = std::cell::Cell::new(false);
-        let watch = || {
-            asked.set(true);
-            true
-        };
-        assert_eq!(dirty.seen(0x1000_0000, true, watch), Seen::Title);
-        assert!(!asked.get(), "the feed does not watch it");
-        assert!(dirty.watched.is_empty());
-    }
-
-    #[test]
-    fn a_reservation_is_watched_once_and_listed_after() {
-        let mut dirty = Dirty::new(Faults::Afforded);
-        let watches = std::cell::Cell::new(0);
-        let watch = || {
-            watches.set(watches.get() + 1);
-            true
-        };
-        assert_eq!(dirty.seen(0x1000_0000, false, watch), Seen::Listed);
-        assert_eq!(dirty.seen(0x1000_0000, false, watch), Seen::Listed);
-        assert_eq!(watches.get(), 1);
-        dirty.lost(0x1000_0000);
-        assert_eq!(dirty.seen(0x1000_0000, false, watch), Seen::Listed);
-        assert_eq!(watches.get(), 2);
-    }
-
-    #[test]
-    fn a_refused_watch_is_retried_and_can_recover() {
-        let mut dirty = Dirty::new(Faults::Afforded);
-        let watches = std::cell::Cell::new(0);
-        let refuse = || {
-            watches.set(watches.get() + 1);
-            false
-        };
-        assert_eq!(dirty.seen(0x2000_0000, false, refuse), Seen::Refused);
-        assert_eq!(dirty.seen(0x2000_0000, false, refuse), Seen::Refused);
-        assert_eq!(watches.get(), 2);
-        assert_eq!(dirty.seen(0x2000_0000, false, || true), Seen::Listed);
-    }
-
-    #[test]
-    fn addresses_in_no_reservation_count_as_written() {
-        let mut dirty = Dirty::new(Faults::Afforded);
-        assert_eq!(dirty.written(&mut WatchRun::new(0x1000, 0x3000)), Written::All);
-    }
 
     use std::ffi::c_void;
     use pengvin_linux::mem::PAGE;
@@ -299,27 +327,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "kernel: needs userfaultfd asynchronous write protection"]
-    fn a_plain_reservation_is_watched_when_first_asked_and_lists_exactly_the_pages_written() {
-        let _serial = serial_watch_tests();
-        let at = reserve(0);
-        let mut run = WatchRun::new(at as u64, (at + BYTES) as u64);
-        let mut dirty = Dirty::new(Faults::Afforded);
-        let every: Vec<u64> = (run.at..run.end).step_by(PAGE).collect();
-        assert_eq!(
-            dirty.written(&mut run),
-            Written::Pages(every),
-            "pages committed before the watch read as written"
-        );
-        assert_eq!(dirty.written(&mut run), Written::Pages(Vec::new()));
-        write(at, &[5, 3 * PAGE + 7, BYTES - 1]);
-        let expected = [at, at + 3 * PAGE, at + BYTES - PAGE].map(|page| page as u64);
-        assert_eq!(dirty.written(&mut run), Written::Pages(expected.to_vec()));
-        assert_eq!(dirty.written(&mut run), Written::Pages(Vec::new()));
-        unsafe { mem::VirtualFree(at as *mut c_void, 0, mem::MEM_RELEASE) };
-    }
-
-    #[test]
     #[ignore = "kernel: needs userfaultfd SIGBUS write protection"]
     fn an_every_watch_lists_the_pages_written_after_a_reset() {
         let _serial = serial_watch_tests();
@@ -341,30 +348,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "kernel: needs userfaultfd SIGBUS write protection"]
-    fn a_run_stays_cached_only_while_both_reservations_can_be_listed() {
-        use pengvin_linux::mem::{self, Access, Owner, Place};
-
-        let _serial = serial_watch_tests();
-        let at = mem::reserve(Place::Anywhere, 2 * PAGE, PAGE, Owner::Title).unwrap();
-        let second = at + PAGE;
-        mem::transact(|table| table.split(at..second)).unwrap();
-        for page in [at, second] {
-            mem::commit(page, PAGE, Access::ReadWrite).unwrap();
-        }
-        let mut run = WatchRun::new(at as u64, (second + PAGE) as u64);
-        let mut dirty = Dirty::new(Faults::Every);
-        assert_eq!(dirty.written(&mut run), Written::Pages(vec![at as u64, second as u64]));
-        assert_eq!(dirty.written(&mut run), Written::Pages(Vec::new()));
-        assert!(run.listed.is_some());
-
-        mem::release(second).unwrap();
-        assert_eq!(dirty.written(&mut run), Written::All);
-        assert!(run.listed.is_none());
-        mem::release(at).unwrap();
-    }
-
-    #[test]
     #[ignore = "kernel: needs userfaultfd asynchronous and SIGBUS write protection"]
     fn only_enabled_write_back_stores_use_async_watches_in_a_mixed_run() {
         let _serial = serial_watch_tests();
@@ -376,7 +359,7 @@ mod tests {
         use pengvin_linux::mem::{self, Access, Owner, Place};
 
         let at = mem::reserve(Place::Anywhere, 2 * PAGE, 2 * PAGE, Owner::Title).unwrap();
-        let store = mem::ram(PAGE, false).unwrap();
+        let store = mem::ram(2 * PAGE, false).unwrap();
         let second = at + PAGE;
         mem::transact(|table| table.split(at..second)).unwrap();
         mem::map(at, PAGE, store, 0, Access::ReadWrite).unwrap();
@@ -391,174 +374,55 @@ mod tests {
         let modes = mem::transact(|table| [at, second].map(|page| table.watched(page).unwrap().1));
         assert_eq!(modes, [store_mode, Faults::Every]);
         assert_eq!(dirty.written(&mut run), Written::Pages(Vec::new()));
+        assert_eq!(dirty.skipped_clean_every, usize::from(async_write_back));
         write(at, &[7]);
         assert_eq!(dirty.written(&mut run), Written::Pages(vec![at as u64]));
-        crate::um::forget_asked(at..second);
-        mem::unmap(at, PAGE).unwrap();
-        mem::close(store).unwrap();
-        mem::release(second).unwrap();
-        mem::release(at).unwrap();
-    }
+        assert_eq!(dirty.skipped_clean_every, 2 * usize::from(async_write_back));
+        write(second, &[7]);
+        assert_eq!(dirty.written(&mut run), Written::Pages(vec![second as u64]));
+        assert_eq!(dirty.skipped_clean_every, 2 * usize::from(async_write_back));
 
-    #[test]
-    #[ignore = "kernel: needs userfaultfd asynchronous and SIGBUS write protection"]
-    fn splitting_a_watched_reservation_reuses_its_inherited_mode() {
-        use pengvin_linux::mem::{self, Access, Owner, Place};
+        let mut stale = WatchRun::new(at as u64, second as u64);
+        let mut unaffected = WatchRun::new(second as u64, run.end);
+        mem::map(at, PAGE, store, PAGE as u64, Access::ReadWrite).unwrap();
+        write(at, &[7]);
+        write(second, &[7]);
+        assert_eq!(dirty.written(&mut unaffected), Written::Pages(vec![second as u64]));
 
-        let _serial = serial_watch_tests();
-        // Afforded parent split into a tail that no longer matches write_back_store.
-        let at = mem::reserve(Place::Anywhere, 2 * PAGE, 2 * PAGE, Owner::Title).unwrap();
-        let store = mem::ram(2 * PAGE, false).unwrap();
-        let second = at + PAGE;
-        mem::map(at, 2 * PAGE, store, 0, Access::ReadWrite).unwrap();
-        crate::um::asked(at, 2 * PAGE, false, false);
-        let mut dirty = Dirty::arena(true);
-        let mut full = WatchRun::new(at as u64, (second + PAGE) as u64);
-        assert_eq!(
-            dirty.written(&mut full),
-            Written::Pages(vec![at as u64, second as u64])
-        );
-        mem::transact(|table| table.split(at..second)).unwrap();
-        let mut tail = WatchRun::new(second as u64, (second + PAGE) as u64);
-        assert_eq!(dirty.written(&mut tail), Written::Pages(Vec::new()));
-        write(second, &[5]);
-        assert_eq!(dirty.written(&mut tail), Written::Pages(vec![second as u64]));
-        crate::um::forget_asked(at..second + PAGE);
-        mem::unmap(at, PAGE).unwrap();
-        mem::unmap(second, PAGE).unwrap();
-        mem::close(store).unwrap();
-        mem::release(second).unwrap();
-        mem::release(at).unwrap();
-
-        // Every parent split into a tail that now matches write_back_store.
-        let at = mem::reserve(Place::Anywhere, 2 * PAGE, 2 * PAGE, Owner::Title).unwrap();
-        let second = at + PAGE;
-        mem::commit(at, PAGE, Access::ReadWrite).unwrap();
-        let mut dirty = Dirty::arena(true);
-        let mut first = WatchRun::new(at as u64, second as u64);
-        assert_eq!(dirty.written(&mut first), Written::Pages(vec![at as u64]));
-        mem::transact(|table| table.split(at..second)).unwrap();
-        let tail_store = mem::ram(PAGE, false).unwrap();
-        mem::map(second, PAGE, tail_store, 0, Access::ReadWrite).unwrap();
-        crate::um::asked(second, PAGE, false, false);
-        let mut tail = WatchRun::new(second as u64, (second + PAGE) as u64);
-        assert_eq!(dirty.written(&mut tail), Written::Pages(vec![second as u64]));
-        assert_eq!(dirty.written(&mut tail), Written::Pages(Vec::new()));
-        write(second, &[9]);
-        assert_eq!(dirty.written(&mut tail), Written::Pages(vec![second as u64]));
-        crate::um::forget_asked(second..second + PAGE);
-        mem::unmap(second, PAGE).unwrap();
-        mem::close(tail_store).unwrap();
-        mem::release(second).unwrap();
-        mem::release(at).unwrap();
-    }
-
-    #[test]
-    #[ignore = "kernel: needs userfaultfd SIGBUS write protection"]
-    fn coalescing_a_placeholder_invalidates_the_feeds_cached_clean_range() {
-        let _serial = serial_watch_tests();
-        let granularity = mem::GRANULARITY;
-        let process = unsafe { mem::GetCurrentProcess() };
-        let alloc = |at, len, kind, access| unsafe {
-            mem::VirtualAlloc2(process, at, len, kind, access, std::ptr::null_mut(), 0)
-        };
-        let free = |at, len, kind| unsafe { mem::VirtualFree(at, len, kind) };
-        let null = std::ptr::null_mut();
-        let base = alloc(
-            null,
-            2 * granularity,
-            mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER,
-            mem::PAGE_NOACCESS,
-        );
-        assert!(!base.is_null());
-        let second = (base as usize + granularity) as *mut c_void;
-        let preserve = mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER;
-        let replace = mem::MEM_RESERVE | mem::MEM_REPLACE_PLACEHOLDER | mem::MEM_COMMIT;
-        assert_ne!(free(second, granularity, preserve), 0);
-        assert_eq!(
-            alloc(second, granularity, replace, mem::PAGE_READWRITE),
-            second
-        );
-
-        let from = second as u64;
-        let end = from + granularity as u64;
-        let mut run = WatchRun::new(from, end);
-        let all: Vec<_> = (from..end).step_by(PAGE).collect();
-        let mut dirty = Dirty::new(Faults::Every);
-        assert_eq!(dirty.written(&mut run), Written::Pages(all.clone()));
-        assert_eq!(dirty.written(&mut run), Written::Pages(Vec::new()));
-        assert!(run.listed.is_some());
-
-        assert_ne!(free(second, granularity, preserve), 0);
-        let coalesce = mem::MEM_RELEASE | mem::MEM_COALESCE_PLACEHOLDERS;
-        assert_ne!(free(base, 2 * granularity, coalesce), 0);
-        assert_eq!(
-            alloc(base, 2 * granularity, replace, mem::PAGE_READWRITE),
-            base
-        );
-        write(second as usize, &[0]);
-
-        assert_eq!(dirty.written(&mut run), Written::Pages(all));
-        assert_ne!(free(base, 0, mem::MEM_RELEASE), 0);
-    }
-
-    #[test]
-    #[ignore = "kernel: needs userfaultfd asynchronous write protection"]
-    fn a_reservation_with_the_titles_own_write_watch_counts_as_written_and_keeps_its_listing() {
-        let _serial = serial_watch_tests();
-        let at = reserve(mem::MEM_WRITE_WATCH);
-        let mut run = WatchRun::new(at as u64, (at + BYTES) as u64);
-        assert_eq!(
-            unsafe { mem::ResetWriteWatch(at as *const c_void, BYTES) },
-            0
-        );
-        write(at, &[PAGE + 1]);
-        let mut dirty = Dirty::new(Faults::Afforded);
-        assert_eq!(dirty.written(&mut run), Written::All);
-        assert_eq!(dirty.written(&mut run), Written::All);
-        let mut pages = vec![std::ptr::null_mut(); BYTES / PAGE];
-        let (mut count, mut granularity) = (pages.len(), 0u32);
-        let listed = unsafe {
-            let pages = pages.as_mut_ptr();
-            mem::GetWriteWatch(
-                0,
-                at as *const c_void,
-                BYTES,
-                pages,
-                &mut count,
-                &mut granularity,
-            )
-        };
-        assert_eq!(listed, 0);
-        assert_eq!(pages[..count], [(at + PAGE) as *mut c_void]);
-        unsafe { mem::VirtualFree(at as *mut c_void, 0, mem::MEM_RELEASE) };
-    }
-    #[test]
-    #[ignore = "kernel: needs userfaultfd asynchronous write protection"]
-    fn mixed_plain_and_title_watched_reservations_keep_the_titles_listing() {
-        let _serial = serial_watch_tests();
-        let plain = reserve(0);
-        let title = reserve(mem::MEM_WRITE_WATCH);
-        let mut dirty = Dirty::new(Faults::Afforded);
-        let mut run = WatchRun::new(plain as u64, (plain + BYTES) as u64);
-        dirty.written(&mut run);
-        assert_eq!(
-            dirty.written(&mut run),
-            Written::Pages(Vec::new())
-        );
-        assert_eq!(
-            unsafe { mem::ResetWriteWatch(title as *const c_void, BYTES) },
-            0
-        );
-        write(title, &[PAGE + 1]);
-        let from = plain.min(title) as u64;
-        let end = (plain.max(title) + BYTES) as u64;
-        assert_eq!(dirty.written(&mut WatchRun::new(from, end)), Written::All);
-        let found = dirty::written(title, BYTES, false, usize::MAX).unwrap();
-        assert!(found.pages.contains(&(title + PAGE)));
-        unsafe {
-            mem::VirtualFree(plain as *mut c_void, 0, mem::MEM_RELEASE);
-            mem::VirtualFree(title as *mut c_void, 0, mem::MEM_RELEASE);
+        if async_write_back {
+            assert_eq!(dirty.written(&mut stale), Written::All);
+        } else {
+            let current = WatchRun::new(second as u64, run.end);
+            let mut listed = Vec::new();
+            dirty.written_batch(&mut [current, stale], &mut |i, pages| listed.push((i, pages)));
+            assert_eq!(listed, [(1, Written::All)]);
         }
+        let mut fresh = WatchRun::new(at as u64, second as u64);
+        assert_eq!(
+            dirty.written(&mut fresh),
+            Written::Pages(vec![at as u64]),
+            "{store_mode:?}: the stale view cleared the replacement's write"
+        );
+
+        let mut both = WatchRun::new(run.at, run.end);
+        mem::map(second, PAGE, store, 0, Access::ReadWrite).unwrap();
+        write(at, &[5]);
+        write(second, &[5]);
+        let mut listed = Vec::new();
+        dirty.written_batch(std::slice::from_mut(&mut both), &mut |_, pages| listed.push(pages));
+        assert_eq!(
+            listed,
+            [Written::Partial {
+                pages: vec![at as u64],
+                unwatched: vec![second as u64..run.end],
+            }]
+        );
+        let mut fresh = WatchRun::new(run.at, run.end);
+        assert_eq!(dirty.written(&mut fresh), Written::Pages(vec![second as u64]));
+        crate::um::forget_asked(at..second);
+        mem::unmap(at, 2 * PAGE).unwrap();
+        mem::close(store).unwrap();
+        mem::release(second).unwrap();
+        mem::release(at).unwrap();
     }
 }

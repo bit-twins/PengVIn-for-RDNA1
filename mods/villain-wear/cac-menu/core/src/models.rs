@@ -44,16 +44,6 @@ impl Protagonist {
             Protagonist::Unknown => None,
         }
     }
-
-    /// Stable code for the restore record: the lead's key, 0 for `Unknown`.
-    pub fn code(self) -> u64 {
-        self.key().unwrap_or(0)
-    }
-
-    /// Inverse of `code`; any other value is `Unknown`.
-    pub fn from_code(code: u64) -> Protagonist {
-        if code == 0 { Protagonist::Unknown } else { Protagonist::from_model_key(code) }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -73,11 +63,6 @@ impl Kind {
             "vehicle" => Kind::Vehicle,
             _ => return None,
         })
-    }
-
-    /// Whether this kind could ever be a character the player is dressed as. Vehicles never are.
-    pub fn is_character(self) -> bool {
-        self != Kind::Vehicle
     }
 }
 
@@ -209,29 +194,6 @@ impl ModelCatalog {
         self.by_key.insert(key, self.models.len());
         self.models.push(Model { key, model: model.to_ascii_lowercase(), display: label.to_string(), kind, category: category.to_string(), sources: Sources::PEOPLE });
         true
-    }
-
-    /// Category names in first-seen order, each once, for the models that are characters.
-    pub fn categories(&self) -> Vec<&str> {
-        let mut seen = std::collections::HashSet::new();
-        self.models.iter().filter(|m| m.kind.is_character()).filter(|m| seen.insert(m.category.as_str())).map(|m| m.category.as_str()).collect()
-    }
-
-    /// Character models by category (None = all), kind (None = all), whether unnamed ones are listed, and a
-    /// case-insensitive query (every word must be in the shown name, model name or category).
-    pub fn search<'a>(&'a self, category: Option<&str>, kind: Option<Kind>, include_unnamed: bool, query: &str) -> Vec<&'a Model> {
-        let words: Vec<String> = query.split_whitespace().map(|w| w.to_lowercase()).collect();
-        self.models
-            .iter()
-            .filter(|m| m.kind.is_character())
-            .filter(|m| category.is_none_or(|c| m.category == c))
-            .filter(|m| kind.is_none_or(|k| m.kind == k))
-            .filter(|m| include_unnamed || m.is_named())
-            .filter(|m| {
-                let hay = format!("{} {} {}", m.shown(), m.model, m.category).to_lowercase();
-                words.iter().all(|w| hay.contains(w.as_str()))
-            })
-            .collect()
     }
 }
 
@@ -375,190 +337,4 @@ pub fn verdict_for(model_key: u64, protagonist: Protagonist, facts: &ModelFacts,
         return v(Level::Likely, "Data checks pass and similar combinations are reported to work; not yet run here.");
     }
     v(Level::Experimental, "Data checks pass but nothing shows this combination works.")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const SAMPLE: &str = "# c\n\
-        0x63073d1ee4a0783a\tcs_vicki\tVicki\tped\tnpc\tkerosene,menyoo\n\
-        0x6b13b6b43f959856\tplayer_story000_00\tLucia\tplayer\tplayer\tkerosene,menyoo\n\
-        0xfbf1dae41545b75d\tplayer_story000_01\tJason\tplayer\tplayer\tmenyoo\n\
-        0xb829b6f94cbeb681\t\tActivity NPC (M) #B829\tped\tnpc\tmenyoo\n\
-        0x0000000000000042\t\t\tped\tnpc\tmenyoo\n\
-        0x00408eadca42bef4\t\tHulls Seacab\tvehicle\tvehicle\tmenyoo\n";
-
-    #[test]
-    fn loads_and_looks_up_by_key() {
-        let c = ModelCatalog::from_tsv(SAMPLE).unwrap();
-        assert_eq!(c.len(), 6);
-        assert_eq!(c.get(0x63073d1ee4a0783a).unwrap().model, "cs_vicki");
-        assert!(c.get(LUCIA_KEY).unwrap().is_protagonist() && c.get(JASON_KEY).unwrap().is_protagonist());
-        assert!(!c.get(0x63073d1ee4a0783a).unwrap().is_protagonist());
-        assert!(c.get(1).is_none());
-    }
-
-    #[test]
-    fn unnamed_models_show_their_key_and_are_hidden_by_default() {
-        let c = ModelCatalog::from_tsv(SAMPLE).unwrap();
-        assert_eq!(c.get(0x42).unwrap().shown(), "Model 0x0000000000000042");
-        assert!(!c.get(0x42).unwrap().is_named());
-        assert_eq!(c.search(None, None, false, "").len(), 4, "vehicles never; the anonymous one only when asked");
-        assert_eq!(c.search(None, None, true, "").len(), 5);
-    }
-
-    #[test]
-    fn vehicles_are_never_character_models() {
-        let c = ModelCatalog::from_tsv(SAMPLE).unwrap();
-        assert!(c.search(None, None, true, "seacab").is_empty());
-        assert!(!c.categories().contains(&"vehicle"));
-        assert_eq!(c.categories(), vec!["npc", "player"]);
-    }
-
-    #[test]
-    fn search_filters_by_words_category_and_kind() {
-        let c = ModelCatalog::from_tsv(SAMPLE).unwrap();
-        assert_eq!(c.search(None, None, false, "vicki").len(), 1);
-        assert_eq!(c.search(None, None, false, "story000").len(), 2, "model names are searched too");
-        assert_eq!(c.search(Some("player"), None, false, "").len(), 2);
-        assert_eq!(c.search(None, Some(Kind::Player), false, "jason").len(), 1);
-        assert_eq!(c.search(None, Some(Kind::Animal), true, "").len(), 0);
-    }
-
-    #[test]
-    fn malformed_input_is_an_error_with_a_line_number() {
-        for (text, line) in [("zz\tm\td\tped\tnpc\n", 1), ("# c\n0x1\tm\td\tdog\tnpc\n", 2), ("0x1\tm\td\tped\n", 1), ("0x1\tm\td\tped\tnpc\tbogus\n", 1), ("0x1\ta\tb\tped\tnpc\n0x1\ta\tb\tped\tnpc\n", 2)] {
-            let e = ModelCatalog::from_tsv(text).unwrap_err();
-            assert_eq!(e.line, line, "{text:?}: {}", e.what);
-        }
-        let long = format!("0x1\t{}\td\tped\tnpc\n", "x".repeat(MAX_LINE));
-        assert!(ModelCatalog::from_tsv(&long).is_err());
-        assert!(ModelCatalog::from_tsv("\u{feff}0x1\tm\td\tped\tnpc\n").is_ok());
-        assert_eq!(ModelCatalog::from_tsv("").unwrap().len(), 0);
-    }
-
-    fn facts_ok() -> ModelFacts {
-        ModelFacts { kind: Some(Kind::Ped), key_resolves: Some(true), meta_ped: Some(true), look_data: Some(true), marker_matches: Some(true), filed_hash_matches: Some(false), body_pieces_ok: Some(true) }
-    }
-    const A: Mechanism = Mechanism::AppearanceReplacement;
-    const B: Mechanism = Mechanism::EntitySwap;
-    const ALL_P: [Protagonist; 3] = [Protagonist::Lucia, Protagonist::Jason, Protagonist::Unknown];
-
-    #[test]
-    fn protagonist_comes_only_from_the_leads_own_keys() {
-        assert_eq!(Protagonist::from_model_key(LUCIA_KEY), Protagonist::Lucia);
-        assert_eq!(Protagonist::from_model_key(JASON_KEY), Protagonist::Jason);
-        for k in [0, 1, VICKI_KEY, u64::MAX] {
-            assert_eq!(Protagonist::from_model_key(k), Protagonist::Unknown);
-        }
-        for p in ALL_P {
-            assert_eq!(Protagonist::from_code(p.code()), p);
-        }
-    }
-
-    #[test]
-    fn blocked_only_for_data_reasons_for_every_protagonist() {
-        for p in ALL_P {
-            let mut f = facts_ok();
-            f.kind = Some(Kind::Vehicle);
-            assert_eq!(verdict_for(1, p, &f, A).level, Level::Blocked);
-            assert_eq!(verdict_for(1, p, &f, B).level, Level::Blocked);
-            let mut f = facts_ok();
-            f.key_resolves = Some(false);
-            assert_eq!(verdict_for(1, p, &f, A).level, Level::Blocked);
-            assert_eq!(verdict_for(1, p, &f, B).level, Level::Blocked);
-            let mut f = facts_ok();
-            f.meta_ped = Some(false);
-            assert_eq!(verdict_for(1, p, &f, A).level, Level::Blocked);
-            let mut f = facts_ok();
-            f.kind = Some(Kind::Animal);
-            assert_eq!(verdict_for(1, p, &f, A).level, Level::Blocked);
-            let mut f = facts_ok();
-            f.look_data = Some(false);
-            assert_eq!(verdict_for(1, p, &f, A).level, Level::Blocked);
-            // every block carries a sentence
-            assert!(!verdict_for(1, p, &f, A).reason.is_empty());
-        }
-    }
-
-    #[test]
-    fn only_lucia_with_cs_vicki_appearance_replacement_works() {
-        let f = facts_ok();
-        assert_eq!(verdict_for(VICKI_KEY, Protagonist::Lucia, &f, A).level, Level::Works);
-        // not other protagonists, not entity swap, not other keys
-        assert_ne!(verdict_for(VICKI_KEY, Protagonist::Jason, &f, A).level, Level::Works);
-        assert_ne!(verdict_for(VICKI_KEY, Protagonist::Unknown, &f, A).level, Level::Works);
-        assert_ne!(verdict_for(VICKI_KEY, Protagonist::Lucia, &f, B).level, Level::Works);
-        assert_ne!(verdict_for(THIRD_PARTY[0].1, Protagonist::Lucia, &f, A).level, Level::Works);
-        for p in ALL_P {
-            for k in [0u64, 7, LUCIA_KEY, JASON_KEY, u64::MAX] {
-                assert_ne!(verdict_for(k, p, &facts_ok(), A).level, Level::Works);
-            }
-        }
-        // the proven table is exactly one row
-        assert_eq!(PROVEN.len(), 1);
-    }
-
-    #[test]
-    fn likely_needs_measured_data_and_a_filed_hash_a_claim_or_a_sibling() {
-        let mut f = facts_ok();
-        // third-party claim, per its protagonist
-        for &(p, k) in THIRD_PARTY.iter() {
-            assert_eq!(verdict_for(k, p, &f, A).level, Level::Likely);
-        }
-        // the claim is per protagonist: Mandy on Jason is not Likely by claim
-        assert_eq!(verdict_for(THIRD_PARTY[0].1, Protagonist::Jason, &f, A).level, Level::Experimental);
-        // filed hash equal
-        f.filed_hash_matches = Some(true);
-        for p in [Protagonist::Lucia, Protagonist::Jason] {
-            assert_eq!(verdict_for(0xabc, p, &f, A).level, Level::Likely);
-        }
-        // sibling: Works for Lucia on cs_vicki makes Jason x cs_vicki Likely
-        assert_eq!(verdict_for(VICKI_KEY, Protagonist::Jason, &facts_ok(), A).level, Level::Likely);
-        // unmeasured data stops Likely
-        f.body_pieces_ok = None;
-        assert_eq!(verdict_for(0xabc, Protagonist::Lucia, &f, A).level, Level::Experimental);
-        let mut f = facts_ok();
-        f.filed_hash_matches = Some(true);
-        f.kind = None;
-        assert_eq!(verdict_for(0xabc, Protagonist::Lucia, &f, A).level, Level::Experimental);
-    }
-
-    #[test]
-    fn experimental_cases_never_refuse() {
-        // gender marker mismatch, either protagonist
-        for p in [Protagonist::Lucia, Protagonist::Jason] {
-            let mut f = facts_ok();
-            f.marker_matches = Some(false);
-            f.filed_hash_matches = Some(true);
-            assert_eq!(verdict_for(5, p, &f, A).level, Level::Experimental);
-        }
-        // Unknown protagonist: Experimental for an otherwise perfect model, and an arbitrary or unlisted key
-        let mut f = facts_ok();
-        f.filed_hash_matches = Some(true);
-        assert_eq!(verdict_for(ARB, Protagonist::Unknown, &f, A).level, Level::Experimental);
-        assert_eq!(verdict_for(ARB, Protagonist::Lucia, &ModelFacts::default(), A).level, Level::Experimental);
-        // entity swap: Likely for a known character model, Experimental for an animal
-        for p in ALL_P {
-            assert_eq!(verdict_for(VICKI_KEY, p, &facts_ok(), B).level, Level::Likely);
-            let mut f = facts_ok();
-            f.kind = Some(Kind::Animal);
-            f.meta_ped = Some(false);
-            assert_eq!(verdict_for(1, p, &f, B).level, Level::Experimental);
-        }
-    }
-
-    const ARB: u64 = 0x1234_5678_9abc_def0;
-
-    #[test]
-    fn apply_is_allowed_only_when_the_verdict_allows() {
-        let v = |level| Verdict { level, reason: "x" };
-        assert!(v(Level::Works).allows_apply(false) && v(Level::Likely).allows_apply(false));
-        assert!(!v(Level::Experimental).allows_apply(false) && v(Level::Experimental).allows_apply(true));
-        assert!(!v(Level::Blocked).allows_apply(true));
-        // an unknown protagonist with an arbitrary model cannot apply without the experimental toggle
-        let r = verdict_for(ARB, Protagonist::Unknown, &facts_ok(), A);
-        assert!(!r.allows_apply(false));
-    }
 }

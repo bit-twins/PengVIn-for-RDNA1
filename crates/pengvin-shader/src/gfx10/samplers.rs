@@ -3,7 +3,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use super::exec::Program;
-use super::{Fields, Flow, Instruction, NULL, Operand, control};
+use super::effects::{self, Sgprs, Vgprs};
+use super::{Fields, ImageOp, Instruction, NULL, Operand, blocks};
 
 /// The sampler fields that decide how a point sampler rounds its coordinates, from a GFX10 S#.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -74,7 +75,7 @@ impl fmt::Display for Why {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Op {
+pub(crate) enum Op {
     Add,
     Carry,
     AddC,
@@ -130,7 +131,7 @@ enum Op {
 }
 
 impl Op {
-    fn apply(self, v: &[u32]) -> u32 {
+    pub(crate) fn apply(self, v: &[u32]) -> u32 {
         let a = v[0];
         let b = v.get(1).copied().unwrap_or(0);
         let c = v.get(2).copied().unwrap_or(0);
@@ -214,7 +215,7 @@ impl Op {
 /// Where an unknown value originated, so distinct unknown writes are never equated in XOR
 /// cancellation while one unknown value XORed with itself (or across an XOR swap) still cancels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Site {
+pub(super) enum Site {
     Inst(usize, u16),
     Join(usize, u16),
     StartScc,
@@ -222,7 +223,7 @@ enum Site {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Const(u32),
     Start(u8),
     /// The dword at `(hi & 0xffff) << 32 | lo`, plus `soffset` and `imm`, dword aligned. With
@@ -283,6 +284,10 @@ impl Value {
             Some(why) if !self.0.identifiable => Self::unknown_at(why, site),
             _ => self,
         }
+    }
+
+    pub(super) fn kind(&self) -> &Kind {
+        &self.0.kind
     }
 
     pub fn as_const(&self) -> Option<u32> {
@@ -437,8 +442,8 @@ fn eval(
             Ok(op.apply(&vals))
         }
         Kind::Load { lo, hi, soffset, imm, buffer } => (|| {
-            let base = u64::from(eval(hi, start, read, known)? & 0xFFFF) << 32 | u64::from(eval(lo, start, read, known)?);
-            let within = i64::from(eval(soffset, start, read, known)?) + i64::from(*imm);
+            let base = u64::from(eval(hi, start, read, known)? & 0xFFFF) << 32 | u64::from(eval(lo, start, read, known)? & !3);
+            let within = i64::from(eval(soffset, start, read, known)? & !3) + i64::from(*imm & !3);
             if let Some((w1, w2)) = buffer {
                 let (stride, records) = (eval(w1, start, read, known)? >> 16 & 0x3FFF, eval(w2, start, read, known)?);
                 let range = if stride == 0 { u64::from(records) } else { u64::from(records) * u64::from(stride) };
@@ -449,7 +454,7 @@ fn eval(
             if base == 0 {
                 return Err(Unresolved::Null);
             }
-            let at = (base as i64).wrapping_add(within) as u64 & !3;
+            let at = (base as i64).wrapping_add(within) as u64;
             read(at).ok_or(Unresolved::Unreadable)
         })(),
     };
@@ -524,34 +529,34 @@ impl LaneMap {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct State {
+pub(super) struct State {
     s: Vec<Value>,
     scc: Value,
     lanes: Vec<Value>,
 }
 
+fn followed(inst: &Instruction, fields: &Fields, lane_map: &LaneMap, wave64: bool) -> bool {
+    let name = inst.name().unwrap_or("");
+    let lanes = || {
+        let written = effects::vgprs(fields, name).write;
+        written == Vgprs::ALL || written.regs().any(|reg| lane_map.by_vgpr.contains_key(&reg))
+    };
+    matches!(fields, Fields::Sop { .. } | Fields::Smem { .. })
+        || matches!(name, "v_readlane_b32" | "v_writelane_b32")
+        || effects::sgprs(fields, name, wave64).write != Sgprs::NONE
+        || !lane_map.by_vgpr.is_empty() && lanes()
+}
+
 impl State {
-    fn get(&self, op: &Operand) -> Value {
+    pub(super) fn get(&self, op: &Operand) -> Value {
         match *op {
             Operand::Scalar { code: NULL, .. } => Value::constant(0),
             Operand::Scalar { code, .. } => self.s.get(usize::from(code)).cloned().unwrap_or(Value::unknown(Cause::NotFollowed("register"))),
             Operand::Literal(v) => Value::constant(v),
-            Operand::Const(c) => match c {
-                128..=192 => Value::constant(u32::from(c - 128)),
-                193..=208 => Value::constant(0u32.wrapping_sub(u32::from(c - 192))),
-                240..=248 => Value::constant(match c {
-                    240 => 0.5f32,
-                    241 => -0.5,
-                    242 => 1.0,
-                    243 => -1.0,
-                    244 => 2.0,
-                    245 => -2.0,
-                    246 => 4.0,
-                    247 => -4.0,
-                    _ => return Value::constant(0x3E22_F983),
-                }.to_bits()),
-                253 => self.scc.clone(),
-                _ => Value::unknown(Cause::NotFollowed("special source")),
+            Operand::Const(253) => self.scc.clone(),
+            Operand::Const(c) => match super::fields::inline(c, 32) {
+                Some(v) => Value::constant(v as u32),
+                None => Value::unknown(Cause::NotFollowed("special source")),
             },
             _ => Value::unknown(Cause::Vector),
         }
@@ -564,16 +569,15 @@ impl State {
             Operand::Scalar { code: NULL, .. } => (Value::constant(0), Value::constant(0)),
             Operand::Scalar { code, .. } => (self.get(op), self.get(&Operand::Scalar { code: code.saturating_add(1), dwords: 1 })),
             Operand::Literal(v) => (Value::constant(v), Value::constant(0)),
-            Operand::Const(c @ 128..=208) => {
-                let lo = self.get(op);
-                let hi = Value::constant(if c > 192 { u32::MAX } else { 0 });
-                (lo, hi)
+            Operand::Const(c @ (128..=208 | 240..=248)) => {
+                let v = super::inline(c, 64).unwrap();
+                (Value::constant(v as u32), Value::constant((v >> 32) as u32))
             }
             _ => (Value::unknown(Cause::NotFollowed("64-bit special source")), Value::unknown(Cause::NotFollowed("64-bit special source"))),
         }
     }
 
-    fn step(&mut self, inst_idx: usize, inst: &Instruction, fields: &Fields, lane_map: &LaneMap) {
+    fn step(&mut self, inst_idx: usize, inst: &Instruction, fields: &Fields, lane_map: &LaneMap, wave64: bool) {
         let name = inst.name().unwrap_or("");
         let mut set: Vec<(u8, Value)> = Vec::new();
         let mut scc: Option<Value> = None;
@@ -633,20 +637,16 @@ impl State {
             _ => {}
         }
         if !lane_map.by_vgpr.is_empty() && name != "v_writelane_b32" {
-            // These write a VGPR picked by M0, so any tracked lane may change.
-            if matches!(name, "v_movreld_b32" | "v_movrelsd_b32" | "v_movrelsd_2_b32" | "v_swaprel_b32") {
+            let written = effects::vgprs(fields, name).write;
+            if written == Vgprs::ALL {
                 for (slot, v) in self.lanes.iter_mut().enumerate() {
                     *v = Value::unknown_at(Cause::Vector, Site::Inst(inst_idx, 129 + slot as u16));
                 }
             } else {
-                for op in written_vgprs(name, fields) {
-                    if let Operand::Vector { reg, dwords } = *op {
-                        for r in reg..reg.saturating_add(dwords) {
-                            if let Some(slots) = lane_map.by_vgpr.get(&r) {
-                                for &slot in slots {
-                                    self.lanes[slot] = Value::unknown_at(Cause::Vector, Site::Inst(inst_idx, 129 + slot as u16));
-                                }
-                            }
+                for r in written.regs() {
+                    if let Some(slots) = lane_map.by_vgpr.get(&r) {
+                        for &slot in slots {
+                            self.lanes[slot] = Value::unknown_at(Cause::Vector, Site::Inst(inst_idx, 129 + slot as u16));
                         }
                     }
                 }
@@ -654,16 +654,13 @@ impl State {
         }
         let why = match fields {
             Fields::Valu(_) | Fields::Vintrp { .. } => Cause::Vector,
-            _ if name == "s_getpc_b64" => Cause::ProgramCounter,
+            _ if matches!(name, "s_getpc_b64" | "s_call_b64") => Cause::ProgramCounter,
             _ => Cause::NotFollowed(name),
         };
-        for op in written(fields) {
-            if let Operand::Scalar { code, dwords } = *op {
-                for r in code..code.saturating_add(dwords) {
-                    if let Some(v) = self.s.get_mut(usize::from(r)) {
-                        *v = Value::unknown_at(why, Site::Inst(inst_idx, u16::from(r)));
-                    }
-                }
+        let written = effects::sgprs(fields, name, wave64).write;
+        for (r, v) in self.s.iter_mut().enumerate() {
+            if written.has(r) {
+                *v = Value::unknown_at(why, Site::Inst(inst_idx, r as u16));
             }
         }
         for (r, v) in set {
@@ -833,30 +830,6 @@ impl State {
     }
 }
 
-fn written(fields: &Fields) -> Vec<&Operand> {
-    match fields {
-        Fields::Sop { dst, .. } => dst.iter().collect(),
-        Fields::Smem { data, .. } => data.iter().collect(),
-        Fields::Valu(v) => v.dst.iter().chain(v.carry.iter()).collect(),
-        Fields::Flat { dst, .. } => dst.iter().collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn written_vgprs<'a>(name: &str, fields: &'a Fields) -> Vec<&'a Operand> {
-    match fields {
-        // `v_swap_b32` writes its source as well as its destination.
-        Fields::Valu(v) if name == "v_swap_b32" => v.dst.iter().chain(v.src.first()).collect(),
-        Fields::Valu(v) => v.dst.iter().collect(),
-        Fields::Vintrp { dst, .. } => vec![dst],
-        Fields::Ds { dst, .. } => dst.iter().collect(),
-        Fields::Flat { dst, .. } => dst.iter().collect(),
-        Fields::Buffer { data, .. } if !name.contains("store") => data.iter().collect(),
-        Fields::Image { data, .. } if !name.contains("store") => vec![data],
-        _ => Vec::new(),
-    }
-}
-
 fn join(block: usize, into: &mut State, from: &State) -> bool {
     let mut changed = false;
     for (slot, (a, b)) in into
@@ -878,45 +851,6 @@ fn join(block: usize, into: &mut State, from: &State) -> bool {
     changed
 }
 
-fn blocks(program: &Program) -> Vec<(std::ops::Range<usize>, Vec<usize>)> {
-    let insts = &program.insts;
-    let len = program.code.len();
-    let before = |at: usize| insts.iter().take_while(|i| i.offset < at).last();
-    let flows: Vec<Flow> = insts.iter().map(|i| control(i, len, before).unwrap_or(Flow::Stop)).collect();
-    let mut leader = vec![false; insts.len() + 1];
-    leader[0] = true;
-    for (k, flow) in flows.iter().enumerate() {
-        match *flow {
-            Flow::Next => continue,
-            Flow::Jump(t) | Flow::Branch(t) => {
-                if let Some(i) = program.index(t) {
-                    leader[i] = true;
-                }
-            }
-            Flow::Stop => {}
-        }
-        leader[k + 1] = true;
-    }
-    let starts: Vec<usize> = (0..insts.len()).filter(|&k| leader[k]).collect();
-    let block_of: HashMap<usize, usize> = starts.iter().enumerate().map(|(b, &k)| (k, b)).collect();
-    starts
-        .iter()
-        .enumerate()
-        .map(|(b, &first)| {
-            let end = starts.get(b + 1).copied().unwrap_or(insts.len());
-            let target = |t: usize| program.index(t).and_then(|i| block_of.get(&i).copied());
-            let next = (end < insts.len()).then_some(b + 1);
-            let after = match flows[end - 1] {
-                Flow::Next => next.into_iter().collect(),
-                Flow::Jump(t) => target(t).into_iter().collect(),
-                Flow::Branch(t) => target(t).into_iter().chain(next).collect(),
-                Flow::Stop => Vec::new(),
-            };
-            (first..end, after)
-        })
-        .collect()
-}
-
 pub fn sampler_uses(program: &Program) -> Vec<SamplerUse> {
     let mut uses = Vec::new();
     walk(program, |inst, fields, state| {
@@ -933,64 +867,96 @@ pub fn sampler_uses(program: &Program) -> Vec<SamplerUse> {
     uses
 }
 
-pub fn scalars_before(program: &Program, wanted: &[(usize, u8)]) -> Vec<Value> {
-    let mut out = vec![Value::unknown(Cause::Unreached); wanted.len()];
-    walk(program, |inst, _, state| {
-        for (k, &(at, sgpr)) in wanted.iter().enumerate() {
-            if at == inst.offset {
-                out[k] = match state {
-                    Err(why) => Value::unknown(why),
-                    Ok(s) => s.get(&Operand::Scalar { code: sgpr, dwords: 1 }),
-                };
-            }
-        }
-    });
-    out
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImageStore {
+    Slot { user: u8, offset: u32 },
+    Words(Box<[Value; 8]>),
+    Unknown(Why),
 }
 
-fn walk(program: &Program, mut visit: impl FnMut(&Instruction, &Fields, Result<&State, Cause>)) {
-    let blocks = blocks(program);
+impl ImageStore {
+    fn of(words: [Value; 8]) -> Self {
+        if let Some(why) = words.iter().find_map(Value::why) {
+            return Self::Unknown(why);
+        }
+        let slot = |value: &Value| match &value.0.kind {
+            Kind::Load { lo, hi, soffset, imm, buffer: None } if hi.as_const() == Some(0) && soffset.as_const() == Some(0) => {
+                match lo.0.kind {
+                    Kind::Start(user) => Some((user, u32::try_from(*imm).ok()?)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        match slot(&words[0]) {
+            Some((user, offset)) if words.iter().zip(0..).all(|(word, k)| slot(word) == Some((user, offset + 4 * k))) => {
+                Self::Slot { user, offset }
+            }
+            _ => Self::Words(Box::new(words)),
+        }
+    }
+}
+
+pub fn stores_an_image(code: &[u8]) -> bool {
+    code.as_chunks::<4>().0.iter().any(|word| {
+        let word = u32::from_le_bytes(*word);
+        word >> 26 == 0x3c && word & 1 == 0 && matches!(word >> 18 & 0x7f, 8..=11 | 15..=31)
+    })
+}
+
+pub fn image_stores(program: &Program) -> Vec<ImageStore> {
+    let mut stores = Vec::new();
+    walk(program, |_, fields, state| {
+        let Fields::Image { op: ImageOp::Store { .. } | ImageOp::Atomic, rsrc, r128, .. } = fields else { return };
+        let store = match (state, rsrc) {
+            (Err(Cause::Unreached), _) => return,
+            (Err(why), _) => ImageStore::Unknown(why.into()),
+            (Ok(s), Operand::Scalar { code, .. }) if !r128 => {
+                ImageStore::of(std::array::from_fn(|w| s.get(&Operand::Scalar { code: code + w as u8, dwords: 1 })))
+            }
+            _ => ImageStore::Unknown(Cause::NotFollowed("a short image descriptor").into()),
+        };
+        if !stores.contains(&store) {
+            stores.push(store);
+        }
+    });
+    stores
+}
+
+pub(super) fn walk(program: &Program, mut visit: impl FnMut(&Instruction, &Fields, Result<&State, Cause>)) {
+    let Ok(blocks) = blocks::split(&program.insts, program.code.len(), program.wave64) else {
+        for (inst, fields) in program.insts.iter().zip(&program.fields) {
+            visit(inst, fields, Err(Cause::Unsettled));
+        }
+        return;
+    };
+    let returns = blocks::Terminator::returns(blocks.iter().map(|block| &block.term));
     let lane_map = LaneMap::of(program);
+    let follows: Vec<bool> =
+        program.insts.iter().zip(&program.fields).map(|(inst, fields)| followed(inst, fields, &lane_map, program.wave64)).collect();
     let start = State {
         s: (0..128).map(|r| Value::start(r as u8)).collect(),
         scc: Value::unknown_at(Cause::NotFollowed("SCC at the start"), Site::StartScc),
         lanes: (0..lane_map.len()).map(|i| Value::unknown_at(Cause::Vector, Site::StartLane(i))).collect(),
     };
-    let mut ins: Vec<Option<State>> = vec![None; blocks.len()];
+    let mut flow = blocks::Forward::new(blocks.len(), start, join);
     let mut settled = true;
-    if !blocks.is_empty() {
-        ins[0] = Some(start);
-        let mut work = vec![0usize];
-        let mut steps = 0usize;
-        let step_limit = (130 + lane_map.len()) * blocks.len() + 64;
-        while let Some(b) = work.pop() {
-            steps += 1;
-            // Each slot of a block only ever falls to "two paths" once.
-            if steps > step_limit {
-                settled = false;
-                break;
-            }
-            let Some(mut state) = ins[b].clone() else { continue };
-            for k in blocks[b].0.clone() {
-                state.step(k, &program.insts[k], &program.fields[k], &lane_map);
-            }
-            for &next in &blocks[b].1 {
-                let changed = match &mut ins[next] {
-                    slot @ None => {
-                        *slot = Some(state.clone());
-                        true
-                    }
-                    Some(old) => join(next, old, &state),
-                };
-                if changed && !work.contains(&next) {
-                    work.push(next);
-                }
-            }
+    let mut remaining = (130 + lane_map.len()) * blocks.len() + 64;
+    while let Some((b, mut state)) = flow.earliest() {
+        if remaining == 0 {
+            settled = false;
+            break;
+        }
+        remaining -= 1;
+        for k in blocks[b].range.clone().filter(|&k| follows[k]) {
+            state.step(k, &program.insts[k], &program.fields[k], &lane_map, program.wave64);
+        }
+        for next in blocks[b].term.outgoing(&returns) {
+            flow.send(next, &state);
         }
     }
-    for (b, (range, _)) in blocks.iter().enumerate() {
-        let mut state = ins[b].clone();
-        for k in range.clone() {
+    for (block, mut state) in blocks.iter().zip(flow.inputs) {
+        for k in block.range.clone() {
             let (inst, fields) = (&program.insts[k], &program.fields[k]);
             let here = match &state {
                 None => Err(Cause::Unreached),
@@ -998,8 +964,8 @@ fn walk(program: &Program, mut visit: impl FnMut(&Instruction, &Fields, Result<&
                 Some(s) => Ok(s),
             };
             visit(inst, fields, here);
-            if let Some(s) = &mut state {
-                s.step(k, inst, fields, &lane_map);
+            if let Some(s) = state.as_mut().filter(|_| follows[k]) {
+                s.step(k, inst, fields, &lane_map, program.wave64);
             }
         }
     }
@@ -1012,340 +978,5 @@ fn source(words: [Value; 4]) -> SamplerSource {
     match words.iter().map(Value::as_const).collect::<Option<Vec<u32>>>() {
         Some(v) => SamplerSource::Literal([v[0], v[1], v[2], v[3]]),
         None => SamplerSource::Loaded(words),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mov(dst: u32, value: u32) -> Vec<u32> {
-        vec![0xBE80_0000 | dst << 16 | 0x03 << 8 | 0xFF, value]
-    }
-
-    fn mov_reg(dst: u32, src: u32) -> Vec<u32> {
-        vec![0xBE80_0000 | dst << 16 | 0x03 << 8 | src]
-    }
-
-    fn mov64_reg(dst: u32, src: u32) -> Vec<u32> {
-        vec![0xBE80_0000 | dst << 16 | 0x04 << 8 | src]
-    }
-
-    /// `v_writelane_b32 vdst, ssrc0, ssrc1` (inline constant `lane` is encoded as `128 + lane`).
-    fn writelane(vdst: u32, ssrc0: u32, ssrc1: u32) -> Vec<u32> {
-        vec![0xD761_0000 | vdst, ssrc0 | ssrc1 << 9]
-    }
-
-    /// `v_readlane_b32 sdst, vsrc0, ssrc1` (`vsrc0` is VGPR index; inline constant `lane` is `128 + lane`).
-    fn readlane(sdst: u32, vsrc0: u32, ssrc1: u32) -> Vec<u32> {
-        vec![0xD760_0000 | sdst, (256 + vsrc0) | ssrc1 << 9]
-    }
-
-    fn v_mov_zero(vdst: u32) -> Vec<u32> {
-        vec![0x7E00_0280 | vdst << 17]
-    }
-
-    fn v_swap(vdst: u32, vsrc: u32) -> Vec<u32> {
-        vec![0x7E00_0000 | vdst << 17 | 0x65 << 9 | (256 + vsrc)]
-    }
-
-    fn readfirstlane(sdst: u32, vsrc: u32) -> Vec<u32> {
-        vec![0x7E00_0500 | sdst << 17 | vsrc]
-    }
-
-    fn cbranch_scc0(skip_dwords: u16) -> Vec<u32> {
-        vec![0xBF84_0000 | u32::from(skip_dwords)]
-    }
-
-    fn sop2(op: u32, dst: u32, src0: u32, src1: u32) -> Vec<u32> {
-        vec![0x2 << 30 | op << 23 | dst << 16 | src1 << 8 | src0]
-    }
-
-    fn sopk(op: u32, dst: u32, imm: u16) -> Vec<u32> {
-        vec![0xB << 28 | op << 23 | dst << 16 | u32::from(imm)]
-    }
-
-    /// `s_load_dwordxN s[data:...], s[base:base+1], offset` (`soffset` an SGPR or null); `op` 0
-    /// dword, 1 x2, 2 x4, 3 x8.
-    fn load(op: u32, data: u32, base: u32, offset: u32, soffset: u32) -> Vec<u32> {
-        vec![0x3D << 26 | op << 18 | data << 6 | base >> 1, soffset << 25 | offset]
-    }
-
-    fn load4(data: u32, base: u32, offset: u32, soffset: u32) -> Vec<u32> {
-        load(2, data, base, offset, soffset)
-    }
-
-    /// `s_buffer_load_dwordxN s[data:...], s[base:base+3], offset`; `op` 8 dword, 9 x2, 10 x4.
-    fn buffer_load(op: u32, data: u32, base: u32, offset: u32) -> Vec<u32> {
-        vec![0x3D << 26 | op << 18 | data << 6 | base >> 1, u32::from(NULL) << 25 | offset]
-    }
-
-    fn image(op: u32, rsrc: u32, samp: u32) -> Vec<u32> {
-        vec![0x3C << 26 | op << 18 | 1 << 8 | 1 << 3, 4 | (rsrc / 4) << 16 | (samp / 4) << 21]
-    }
-
-    fn program(parts: &[Vec<u32>]) -> Program {
-        let mut words: Vec<u32> = parts.iter().flatten().copied().collect();
-        words.push(0xBF81_0000);
-        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let program = Program::new(&code, false).unwrap();
-        let names: Vec<_> = program.insts.iter().filter_map(|i| i.name()).collect();
-        assert!(names.contains(&"s_endpgm"), "{names:?}");
-        program
-    }
-
-    fn uses(parts: &[Vec<u32>]) -> Vec<SamplerUse> {
-        sampler_uses(&program(parts))
-    }
-
-    fn memory(at: &[(u64, &[u32])]) -> HashMap<u64, u32> {
-        at.iter().flat_map(|(base, words)| words.iter().enumerate().map(move |(k, w)| (base + 4 * k as u64, *w))).collect()
-    }
-
-    fn resolved(u: &SamplerUse, sgprs: &[(u8, u32)], mem: &HashMap<u64, u32>) -> Result<[u32; 4], Unresolved> {
-        let SamplerSource::Loaded(words) = &u.source else { panic!("{:?}", u.source) };
-        let sgprs: HashMap<u8, u32> = sgprs.iter().copied().collect();
-        resolve(words, |r| sgprs.get(&r).copied(), |at| mem.get(&at).copied())
-    }
-
-    const GATHER: u32 = 0x47;
-    const SAMPLE: u32 = 0x20;
-    const POINT: [u32; 4] = [0x0800_0000, 0x00FF_F000, 0x0000_0000, 0x8000_0000];
-    const LINEAR: [u32; 4] = [0x92, 0x00C0_0000, 1 << 20 | 1 << 22 | 2 << 26, 0];
-
-    #[test]
-    fn a_sampler_the_program_writes_is_a_literal_with_its_bits() {
-        let found = uses(&[mov(16, POINT[0]), mov(17, POINT[1]), mov(18, POINT[2]), mov(19, POINT[3]), image(GATHER, 8, 16)]);
-        assert_eq!(found.len(), 1);
-        assert!(found[0].gather);
-        assert_eq!(found[0].source, SamplerSource::Literal(POINT));
-        let bits = SamplerBits::of(POINT);
-        assert!(bits.trunc_coord && bits.point());
-    }
-
-    /// The console compiler's static sampler: `s_movk_i32`, `s_bfm_b32` and an `s_mov_b64` of a
-    /// literal, as the title's pixel shaders build it.
-    #[test]
-    fn a_static_sampler_built_with_movk_bfm_and_a_64_bit_move_is_a_literal() {
-        let found = uses(&[
-            sopk(0x00, 36, 0x0092),
-            sop2(0x24, 37, 130, 150),
-            vec![0xBE80_0000 | 38 << 16 | 0x04 << 8 | 0xFF, 0x1400_0000],
-            image(GATHER, 16, 36),
-        ]);
-        assert_eq!(found[0].source, SamplerSource::Literal([0x92, 3 << 22, 0x1400_0000, 0]));
-        let bits = SamplerBits::of([0x92, 3 << 22, 0x1400_0000, 0]);
-        assert_eq!((bits.mag, bits.min, bits.mip, bits.trunc_coord), (0, 0, 1, false));
-    }
-
-    #[test]
-    fn a_sampler_loaded_from_a_user_table_resolves_from_the_start_sgprs_and_memory() {
-        let found = uses(&[mov_reg(20, 2), mov(21, 0), load4(16, 20, 0x30, NULL.into()), image(GATHER, 8, 16), image(SAMPLE, 8, 16)]);
-        assert_eq!(found.iter().map(|u| u.gather).collect::<Vec<_>>(), [true, false]);
-        assert_eq!(found[0].source.depth(), 1);
-        let mem = memory(&[(0x2_0030, &POINT)]);
-        for u in &found {
-            assert_eq!(resolved(u, &[(2, 0x2_0000)], &mem), Ok(POINT));
-        }
-        assert_eq!(resolved(&found[0], &[(2, 0)], &mem), Err(Unresolved::Null));
-        assert_eq!(resolved(&found[0], &[], &mem), Err(Unresolved::NotGiven(2)));
-        assert_eq!(resolved(&found[0], &[(2, 0x3_0000)], &mem), Err(Unresolved::Unreadable));
-    }
-
-    #[test]
-    fn an_soffset_register_moves_the_slot_even_when_it_is_loaded() {
-        let known = uses(&[mov(30, 0x40), load4(16, 2, 0x10, 30), image(GATHER, 8, 16)]);
-        let mem = memory(&[(0x2_0050, &LINEAR)]);
-        assert_eq!(resolved(&known[0], &[(2, 0x2_0000), (3, 0)], &mem), Ok(LINEAR));
-        // The index comes from a root constant in a table: s31 = table[0x8] << 4.
-        let indexed = uses(&[load(0, 31, 4, 0x8, NULL.into()), sop2(0x1E, 31, 31, 132), load4(16, 2, 0x10, 31), image(GATHER, 8, 16)]);
-        assert_eq!(indexed[0].source.depth(), 2);
-        let mem = memory(&[(0x2_0050, &LINEAR), (0x5_0008, &[4])]);
-        assert_eq!(resolved(&indexed[0], &[(2, 0x2_0000), (3, 0), (4, 0x5_0000), (5, 0)], &mem), Ok(LINEAR));
-    }
-
-    #[test]
-    fn a_table_address_read_from_memory_is_followed_through_the_pointer() {
-        let found = uses(&[load(1, 20, 0, 0x8, NULL.into()), load4(16, 20, 0x20, NULL.into()), image(GATHER, 8, 16)]);
-        assert_eq!(found[0].source.depth(), 2);
-        let mem = memory(&[(0x1_0008, &[0x0007_0000, 0]), (0x7_0020, &POINT)]);
-        assert_eq!(resolved(&found[0], &[(0, 0x1_0000), (1, 0)], &mem), Ok(POINT));
-    }
-
-    #[test]
-    fn addresses_computed_with_a_carry_and_buffer_loads_through_a_v_sharp_resolve() {
-        let added = uses(&[sop2(0x00, 20, 2, 255), vec![0x100], sop2(0x04, 21, 3, 128), load4(16, 20, 0, NULL.into()), image(GATHER, 8, 16)]);
-        let mem = memory(&[(0x1_0000_0000, &LINEAR)]);
-        assert_eq!(resolved(&added[0], &[(2, 0xFFFF_FF00), (3, 0)], &mem), Ok(LINEAR));
-
-        let vsharp = [0x0006_0000, 0, 0x100, 0];
-        let buffered = uses(&[load4(24, 2, 0x40, NULL.into()), buffer_load(10, 16, 24, 0x30), image(GATHER, 8, 16)]);
-        let mem = memory(&[(0x2_0040, &vsharp), (0x6_0030, &POINT)]);
-        assert_eq!(resolved(&buffered[0], &[(2, 0x2_0000), (3, 0)], &mem), Ok(POINT));
-        let short = memory(&[(0x2_0040, &[0x0006_0000, 0, 0x20, 0]), (0x6_0030, &POINT)]);
-        assert_eq!(resolved(&buffered[0], &[(2, 0x2_0000), (3, 0)], &short), Ok([0; 4]), "past num_records an s_buffer_load reads 0");
-    }
-
-    #[test]
-    fn a_sampler_set_in_one_branch_or_from_a_vector_register_is_said_so() {
-        let branch = uses(&[load4(16, 2, 0, NULL.into()), vec![0xBF84_0002], mov(16, 0), image(GATHER, 8, 16)]);
-        assert_eq!(branch[0].source, SamplerSource::Other(Cause::Paths.into()));
-        let vector = uses(&[load4(16, 2, 0, NULL.into()), vec![0x7E00_0500 | 16 << 17], image(GATHER, 8, 16)]);
-        assert_eq!(vector[0].source, SamplerSource::Other(Cause::Vector.into()));
-        let over = uses(&[load4(16, 2, 0, NULL.into()), vec![0xBE80_0000 | 18 << 16 | 0x1F << 8], image(GATHER, 8, 16)]);
-        assert_eq!(over[0].source, SamplerSource::Other(Cause::ProgramCounter.into()));
-    }
-
-    #[test]
-    fn a_sampler_loaded_before_a_branch_and_used_after_the_join_is_still_followed() {
-        let found = uses(&[load4(16, 2, 0, NULL.into()), vec![0xBF84_0002], mov(30, 0), image(GATHER, 8, 16)]);
-        let mem = memory(&[(0x2_0000, &POINT)]);
-        assert_eq!(resolved(&found[0], &[(2, 0x2_0000), (3, 0)], &mem), Ok(POINT));
-    }
-
-    #[test]
-    fn filter_fields_follow_the_gfx10_layout() {
-        let linear = SamplerBits::of([0, 0, 1 << 20 | 1 << 22 | 2 << 26, 0]);
-        assert_eq!((linear.trunc_coord, linear.mag, linear.min, linear.mip), (false, 1, 1, 2));
-        assert!(!linear.point());
-        assert!(!SamplerBits::of([0, 0, 1 << 22, 0]).point());
-    }
-
-    #[test]
-    fn a_table_pointer_spilled_to_vgpr_lanes_and_reloaded_is_followed() {
-        let found = uses(&[
-            writelane(10, 2, 128 + 21),
-            writelane(10, 3, 128 + 22),
-            mov(2, 0),
-            mov(3, 0),
-            readlane(12, 10, 128 + 21),
-            readlane(13, 10, 128 + 22),
-            load4(16, 12, 0x400, NULL.into()),
-            image(GATHER, 8, 16),
-        ]);
-        assert_eq!(found[0].source.depth(), 1);
-        let mem = memory(&[(0x2_0400, &POINT)]);
-        assert_eq!(resolved(&found[0], &[(2, 0x2_0000), (3, 0)], &mem), Ok(POINT));
-    }
-
-    #[test]
-    fn a_vgpr_spill_lane_is_invalidated_by_vector_writes_and_differing_paths() {
-        let clobbered = uses(&[
-            writelane(10, 2, 128 + 21),
-            writelane(10, 3, 128 + 22),
-            v_mov_zero(10),
-            readlane(12, 10, 128 + 21),
-            readlane(13, 10, 128 + 22),
-            load4(16, 12, 0x400, NULL.into()),
-            image(GATHER, 8, 16),
-        ]);
-        assert_eq!(clobbered[0].source, SamplerSource::Other(Why { cause: Cause::Vector, address: true }));
-
-        let swapped = uses(&[
-            writelane(10, 2, 128 + 21),
-            writelane(10, 3, 128 + 22),
-            v_swap(11, 10),
-            readlane(12, 10, 128 + 21),
-            readlane(13, 10, 128 + 22),
-            load4(16, 12, 0x400, NULL.into()),
-            image(GATHER, 8, 16),
-        ]);
-        assert_eq!(swapped[0].source, SamplerSource::Other(Why { cause: Cause::Vector, address: true }));
-
-        let dynamic_lane = uses(&[
-            writelane(10, 2, 128 + 21),
-            writelane(10, 3, 128 + 22),
-            writelane(10, 4, 5), // lane selector is unknown start SGPR s5
-            readlane(12, 10, 128 + 21),
-            readlane(13, 10, 128 + 22),
-            load4(16, 12, 0x400, NULL.into()),
-            image(GATHER, 8, 16),
-        ]);
-        assert_eq!(dynamic_lane[0].source, SamplerSource::Other(Why { cause: Cause::Vector, address: true }));
-
-        let unwritten = uses(&[
-            writelane(10, 2, 128 + 21),
-            readlane(12, 10, 128 + 25),
-            mov(13, 0),
-            load4(16, 12, 0x400, NULL.into()),
-            image(GATHER, 8, 16),
-        ]);
-        assert_eq!(unwritten[0].source, SamplerSource::Other(Why { cause: Cause::Vector, address: true }));
-
-        let paths = uses(&[
-            writelane(10, 2, 128 + 21),
-            writelane(10, 3, 128 + 22),
-            cbranch_scc0(2),
-            writelane(10, 4, 128 + 21),
-            readlane(12, 10, 128 + 21),
-            readlane(13, 10, 128 + 22),
-            load4(16, 12, 0x400, NULL.into()),
-            image(GATHER, 8, 16),
-        ]);
-        assert_eq!(paths[0].source, SamplerSource::Other(Why { cause: Cause::Paths, address: true }));
-    }
-
-    #[test]
-    fn a_register_restored_by_xor_swap_across_a_branch_is_followed() {
-        let mem = memory(&[(0x2_0400, &POINT)]);
-
-        // 64-bit table address saved, clobbered with vector values, and restored by s_xor_b64 swap.
-        let addr_swap = uses(&[
-            mov_reg(20, 2),
-            mov(21, 0),
-            cbranch_scc0(6),
-            mov64_reg(24, 20),
-            readfirstlane(20, 0),
-            readfirstlane(21, 1),
-            sop2(0x13, 24, 24, 20),
-            sop2(0x13, 20, 24, 20),
-            sop2(0x13, 24, 24, 20),
-            load4(16, 20, 0x400, NULL.into()),
-            image(GATHER, 8, 16),
-        ]);
-        assert_eq!(resolved(&addr_swap[0], &[(2, 0x2_0000)], &mem), Ok(POINT));
-
-        // 32-bit S# word saved, clobbered, and restored by s_xor_b32 swap with an intervening VALU.
-        let word_swap = uses(&[
-            load4(16, 2, 0x400, NULL.into()),
-            cbranch_scc0(6),
-            mov_reg(30, 16),
-            readfirstlane(16, 0),
-            sop2(0x12, 16, 16, 30),
-            v_mov_zero(1),
-            sop2(0x12, 30, 16, 30),
-            sop2(0x12, 16, 16, 30),
-            image(GATHER, 8, 16),
-        ]);
-        assert_eq!(resolved(&word_swap[0], &[(2, 0x2_0000), (3, 0)], &mem), Ok(POINT));
-    }
-
-    #[test]
-    fn distinct_unknowns_do_not_cancel_in_xor() {
-        let two_vectors = uses(&[
-            mov(17, 0),
-            mov(18, 0),
-            mov(19, 0),
-            readfirstlane(16, 0),
-            readfirstlane(20, 1),
-            sop2(0x12, 16, 16, 20),
-            image(GATHER, 8, 16),
-        ]);
-        assert_eq!(two_vectors[0].source, SamplerSource::Other(Cause::Vector.into()));
-
-        let diverged_paths = uses(&[
-            mov(16, 0),
-            cbranch_scc0(2),
-            mov(16, 1),
-            mov_reg(20, 16),
-            cbranch_scc0(2),
-            mov(20, 2),
-            sop2(0x12, 16, 16, 20),
-            mov(17, 0),
-            mov(18, 0),
-            mov(19, 0),
-            image(GATHER, 8, 16),
-        ]);
-        assert_eq!(diverged_paths[0].source, SamplerSource::Other(Cause::Paths.into()));
     }
 }

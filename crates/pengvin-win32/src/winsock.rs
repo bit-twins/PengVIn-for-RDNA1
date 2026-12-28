@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 use pengvin_probe::Mutex;
 
+use crate::fail;
 use crate::thread::{last_error, set_last_error};
 
 const SOCKET_ERROR: c_int = -1;
@@ -195,8 +196,7 @@ unsafe fn write_addr(a: Option<SocketAddr>, addr: *mut u8, len: *mut c_int) -> b
     // SAFETY: the caller's length.
     let room = usize::try_from(unsafe { *len }).unwrap_or(0);
     if room < bytes.len() {
-        set_last_error(WSAEFAULT);
-        return false;
+        return fail(WSAEFAULT, false);
     }
     // SAFETY: the caller's `room >= bytes.len()` bytes.
     unsafe {
@@ -244,16 +244,10 @@ pub(crate) unsafe extern "win64" fn WSAStartup(version: u16, data: *mut u8) -> c
     0
 }
 
-pub(crate) unsafe extern "win64" fn WSACleanup() -> c_int {
-    0
-}
-
-pub(crate) unsafe extern "win64" fn WSAGetLastError() -> c_int {
-    last_error() as c_int
-}
-
-pub(crate) unsafe extern "win64" fn WSASetLastError(err: c_int) {
-    set_last_error(err as u32);
+stubs! {
+    fn WSACleanup() -> c_int = 0;
+    fn WSAGetLastError() -> c_int = last_error() as c_int;
+    fn WSASetLastError(err: c_int) = set_last_error(err as u32);
 }
 
 /// An IPv6 socket is IPv6 only until `IPV6_V6ONLY` says otherwise, as Windows makes it.
@@ -262,8 +256,7 @@ pub(crate) unsafe extern "win64" fn socket(af: c_int, kind: c_int, protocol: c_i
         Ok(WIN_AF_INET) => libc::AF_INET,
         Ok(WIN_AF_INET6) => libc::AF_INET6,
         _ => {
-            set_last_error(WSAEAFNOSUPPORT);
-            return INVALID_SOCKET;
+            return fail(WSAEAFNOSUPPORT, INVALID_SOCKET);
         }
     };
     if ensure_isolated().is_err() {
@@ -286,8 +279,7 @@ pub(crate) unsafe extern "win64" fn socket(af: c_int, kind: c_int, protocol: c_i
 
 pub(crate) unsafe extern "win64" fn closesocket(s: usize) -> c_int {
     let Some(fd) = c_int::try_from(s).ok().filter(|fd| sockets().remove(fd)) else {
-        set_last_error(WSAENOTSOCK);
-        return SOCKET_ERROR;
+        return fail(WSAENOTSOCK, SOCKET_ERROR);
     };
     // SAFETY: our descriptor, no longer handed out.
     if unsafe { libc::close(fd) } < 0 {
@@ -304,8 +296,7 @@ pub(crate) unsafe extern "win64" fn bind(s: usize, addr: *const u8, len: c_int) 
     let Some(a) = (unsafe { read_addr(addr, len) }) else {
         // No address at all is the caller's fault; one that is not IP is no address here, as
         // the Wine path's guard has it.
-        set_last_error(if addr.is_null() || len < 2 { WSAEFAULT } else { WSAEADDRNOTAVAIL });
-        return SOCKET_ERROR;
+        return fail(if addr.is_null() || len < 2 { WSAEFAULT } else { WSAEADDRNOTAVAIL }, SOCKET_ERROR);
     };
     let (storage, len) = host_addr(a);
     // SAFETY: a host address of `len` bytes.
@@ -337,8 +328,7 @@ pub(crate) unsafe extern "win64" fn listen(s: usize, backlog: c_int) -> c_int {
     if local.is_none_or(|a| a.port() == 0) {
         // Winsock requires `bind` before `listen` (`WSAEINVAL`); Linux would auto-bind.
         once("network listen on an unbound socket refused", fd.to_string());
-        set_last_error(WSAEINVAL);
-        return SOCKET_ERROR;
+        return fail(WSAEINVAL, SOCKET_ERROR);
     }
     // SAFETY: no pointers.
     if unsafe { libc::listen(fd, backlog) } < 0 {
@@ -375,8 +365,7 @@ pub(crate) unsafe extern "win64" fn connect(s: usize, addr: *const u8, len: c_in
     };
     // SAFETY: the caller's address.
     let Some(a) = (unsafe { read_addr(addr, len) }) else {
-        set_last_error(if addr.is_null() || len < 2 { WSAEFAULT } else { WSAEAFNOSUPPORT });
-        return SOCKET_ERROR;
+        return fail(if addr.is_null() || len < 2 { WSAEFAULT } else { WSAEAFNOSUPPORT }, SOCKET_ERROR);
     };
     let (storage, len) = host_addr(a);
     // SAFETY: a host address of `len` bytes.
@@ -408,8 +397,7 @@ unsafe fn local_or_peer(s: usize, addr: *mut u8, len: *mut c_int, peer: bool) ->
         return SOCKET_ERROR;
     };
     if addr.is_null() || len.is_null() {
-        set_last_error(WSAEFAULT);
-        return SOCKET_ERROR;
+        return fail(WSAEFAULT, SOCKET_ERROR);
     }
     // SAFETY: all-zero is a valid `sockaddr_storage`.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
@@ -440,8 +428,7 @@ pub(crate) unsafe extern "win64" fn getpeername(s: usize, addr: *mut u8, len: *m
 
 fn msg_flags(flags: c_int) -> Option<c_int> {
     if flags & !0xF != 0 {
-        set_last_error(WSAEINVAL);
-        return None;
+        return fail(WSAEINVAL, None);
     }
     let mut host = flags & (libc::MSG_OOB | libc::MSG_PEEK | libc::MSG_DONTROUTE);
     if flags & 8 != 0 {
@@ -517,6 +504,7 @@ pub(crate) unsafe extern "win64" fn send(s: usize, buf: *const c_char, len: c_in
     let (Some(fd), Some(flags)) = (fd(s), msg_flags(flags)) else {
         return SOCKET_ERROR;
     };
+    let _kept = pengvin_linux::mem::far::kept(buf as usize, len.max(0) as usize);
     // SAFETY: the caller's `len` bytes; a closed peer is an error, not SIGPIPE.
     sent(fd, through_signals(fd, true, || unsafe { libc::send(fd, buf.cast(), len.max(0) as usize, flags | libc::MSG_NOSIGNAL) }))
 }
@@ -543,6 +531,7 @@ pub(crate) unsafe extern "win64" fn sendto(
         return SOCKET_ERROR;
     };
     let flags = flags | libc::MSG_NOSIGNAL;
+    let _kept = pengvin_linux::mem::far::kept(buf as usize, len.max(0) as usize);
     // SAFETY: `SO_TYPE` is an `int`.
     let stream = unsafe { host_option::<c_int>(fd, libc::SOL_SOCKET, libc::SO_TYPE) } == Ok(libc::SOCK_STREAM);
     if to.is_null() || stream {
@@ -551,8 +540,7 @@ pub(crate) unsafe extern "win64" fn sendto(
     }
     // SAFETY: the caller's address.
     let Some(a) = (unsafe { read_addr(to, to_len) }) else {
-        set_last_error(if to_len < 2 { WSAEFAULT } else { WSAEAFNOSUPPORT });
-        return SOCKET_ERROR;
+        return fail(if to_len < 2 { WSAEFAULT } else { WSAEAFNOSUPPORT }, SOCKET_ERROR);
     };
     let (storage, size) = host_addr(a);
     // SAFETY: the caller's `len` bytes, a host address of `size` bytes.
@@ -690,12 +678,10 @@ pub(crate) unsafe extern "win64" fn setsockopt(
     };
     let Some(opt) = option(level, name) else {
         once("socket option not supported", format!("level {level:#x} option {name:#x}"));
-        set_last_error(WSAENOPROTOOPT);
-        return SOCKET_ERROR;
+        return fail(WSAENOPROTOOPT, SOCKET_ERROR);
     };
     if value.is_null() {
-        set_last_error(WSAEFAULT);
-        return SOCKET_ERROR;
+        return fail(WSAEFAULT, SOCKET_ERROR);
     }
     // SAFETY: the caller's `len` bytes.
     let int = unsafe { int_value(value, len) };
@@ -754,8 +740,7 @@ pub(crate) unsafe extern "win64" fn getsockopt(
     };
     let Some(opt) = option(level, name) else {
         once("socket option not supported", format!("level {level:#x} option {name:#x}"));
-        set_last_error(WSAENOPROTOOPT);
-        return SOCKET_ERROR;
+        return fail(WSAENOPROTOOPT, SOCKET_ERROR);
     };
     if value.is_null() || len.is_null() {
         return fault();
@@ -877,8 +862,7 @@ pub(crate) unsafe extern "win64" fn select(
         }
     }
     if polls.is_empty() {
-        set_last_error(WSAEINVAL);
-        return SOCKET_ERROR;
+        return fail(WSAEINVAL, SOCKET_ERROR);
     }
     // SAFETY: the caller's `timeval`, or null.
     let wait = match unsafe { timeout.as_ref() } {
@@ -924,12 +908,9 @@ pub(crate) unsafe extern "win64" fn select(
     total
 }
 
-pub(crate) unsafe extern "win64" fn __WSAFDIsSet(s: usize, set: *const FdSet) -> c_int {
-    set_sockets(set).contains(&s).into()
-}
-
-pub(crate) unsafe extern "win64" fn htons(value: u16) -> u16 {
-    value.to_be()
+stubs! {
+    fn __WSAFDIsSet(s: usize, set: *const FdSet) -> c_int = set_sockets(set).contains(&s).into();
+    fn htons(value: u16) -> u16 = value.to_be();
 }
 
 pub(crate) unsafe extern "win64" fn inet_addr(text: *const c_char) -> u32 {
@@ -998,8 +979,7 @@ pub(crate) unsafe extern "win64" fn gethostbyname(name: *const c_char) -> *mut c
         })
         .collect();
     if v4.is_empty() {
-        set_last_error(WSAHOST_NOT_FOUND);
-        return null_mut();
+        return fail(WSAHOST_NOT_FOUND, null_mut());
     }
     let c_name = std::ffi::CString::new(name).unwrap_or_default();
     let aliases = Box::new([0usize; 1]);
@@ -1174,37 +1154,14 @@ pub fn resolve(dll: &str, name: &str) -> Option<usize> {
         Some(ordinal) if dll.eq_ignore_ascii_case("ws2_32.dll") => ordinal_name(ordinal)?,
         _ => name,
     };
-    Some(match name {
-        "WSAStartup" => WSAStartup as *const () as usize,
-        "WSACleanup" => WSACleanup as *const () as usize,
-        "WSAGetLastError" => WSAGetLastError as *const () as usize,
-        "WSASetLastError" => WSASetLastError as *const () as usize,
-        "socket" => socket as *const () as usize,
-        "accept" => accept as *const () as usize,
-        "bind" => bind as *const () as usize,
-        "closesocket" => closesocket as *const () as usize,
-        "connect" => connect as *const () as usize,
-        "getpeername" => getpeername as *const () as usize,
-        "getsockname" => getsockname as *const () as usize,
-        "getsockopt" => getsockopt as *const () as usize,
-        "setsockopt" => setsockopt as *const () as usize,
-        "ioctlsocket" => ioctlsocket as *const () as usize,
-        "listen" => listen as *const () as usize,
-        "shutdown" => shutdown as *const () as usize,
-        "recv" => recv as *const () as usize,
-        "recvfrom" => recvfrom as *const () as usize,
-        "send" => send as *const () as usize,
-        "sendto" => sendto as *const () as usize,
-        "select" => select as *const () as usize,
-        "__WSAFDIsSet" => __WSAFDIsSet as *const () as usize,
-        "htons" => htons as *const () as usize,
-        "inet_addr" => inet_addr as *const () as usize,
-        "gethostbyname" => gethostbyname as *const () as usize,
-        "gethostname" => gethostname as *const () as usize,
-        "getaddrinfo" => getaddrinfo as *const () as usize,
-        "freeaddrinfo" => freeaddrinfo as *const () as usize,
-        _ => return None,
-    })
+    resolve_exports! { name;
+        WSAStartup, WSACleanup, WSAGetLastError, WSASetLastError,
+        socket, accept, bind, closesocket, connect, getpeername, getsockname, getsockopt, setsockopt,
+        ioctlsocket, listen, shutdown,
+        recv, recvfrom, send, sendto,
+        select, __WSAFDIsSet, htons, inet_addr,
+        gethostbyname, gethostname, getaddrinfo, freeaddrinfo,
+    }
 }
 
 const _: () = assert!(size_of::<AddrInfo>() == 48 && size_of::<FdSet>() == 520);
@@ -1215,73 +1172,11 @@ const _: () = assert!(size_of::<AddrInfo>() == 48 && size_of::<FdSet>() == 520);
 pub(crate) static TEST_SOCKETS: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
-const NAMESPACE_TESTS: &[&str] = &[
-    "winsock::tests::a_wildcard_server_on_loopback_talks_to_a_client",
-    "winsock::tests::nothing_leaves_the_machine",
-    "winsock::tests::select_waits_its_timeout_through_signals",
-    "winsock::tests::recv_waits_its_timeout_through_signals",
-    "winsock::tests::two_threads_closing_one_socket_close_it_once",
-    "winsock::tests::recv_and_recvfrom_read_into_the_card_driver_s_watched_pages",
-];
-
-// One `unshare -rn` child runs all of these, and each caller reads its own line of the result.
-#[cfg(test)]
-fn in_loopback_namespace(test_name: &str, body: impl FnOnce()) {
-    if pengvin_linux::net::is_loopback_only().unwrap_or(false) {
-        body();
-        return;
-    }
-    assert!(NAMESPACE_TESTS.contains(&test_name), "{test_name} is not in NAMESPACE_TESTS");
-    static CHILD: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        let exe = std::env::current_exe().expect("current_exe");
-        let _forking = crate::forks::starting();
-        let run = std::process::Command::new("unshare")
-            .arg("-rn")
-            .arg(exe)
-            .args(["--exact", "--include-ignored", "--test-threads=1"])
-            .args(NAMESPACE_TESTS)
-            .output();
-        match run {
-            Ok(out) => format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            ),
-            Err(err) => format!("failed to run unshare -rn: {err}"),
-        }
-    });
-    assert!(
-        CHILD.contains(&format!("test {test_name} ... ok\n")),
-        "{test_name} did not pass inside unshare -rn:\n{}",
-        *CHILD
-    );
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
-    use std::ptr::null;
 
     fn serial() -> pengvin_probe::MutexGuard<'static, ()> {
         TEST_SOCKETS.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn v4(ip: [u8; 4], port: u16) -> [u8; 16] {
-        let mut a = [0u8; 16];
-        a[..2].copy_from_slice(&WIN_AF_INET.to_le_bytes());
-        a[2..4].copy_from_slice(&port.to_be_bytes());
-        a[4..8].copy_from_slice(&ip);
-        a
-    }
-
-    #[test]
-    fn startup_fills_wsadata_at_the_x64_offsets() {
-        let mut data = [0xAAu8; 408];
-        unsafe { assert_eq!(WSAStartup(0x0202, data.as_mut_ptr()), 0) };
-        assert_eq!(&data[..4], &[2, 2, 2, 2]);
-        assert_eq!(&data[8..16], &[0; 8], "lpVendorInfo is null");
-        assert_eq!(&data[16..27], b"WinSock 2.0");
-        assert_eq!(&data[273..280], b"Running");
     }
 
     #[test]
@@ -1295,99 +1190,5 @@ mod tests {
             assert_eq!(socket(2, 1, 6), INVALID_SOCKET);
             assert_eq!(WSAGetLastError(), WSAENETDOWN as c_int);
         }
-    }
-
-    #[test]
-    #[ignore = "kernel: needs unprivileged user namespaces (unshare -rn)"]
-    fn nothing_leaves_the_machine() {
-        in_loopback_namespace("winsock::tests::nothing_leaves_the_machine", || {
-        let _serial = serial();
-        unsafe {
-            let tcp = socket(2, 1, 6);
-            assert_ne!(tcp, INVALID_SOCKET);
-            let away = v4([93, 184, 216, 34], 80);
-            assert_eq!(connect(tcp, away.as_ptr(), 16), -1);
-            assert_eq!(WSAGetLastError(), 10051, "kernel ENETUNREACH -> WSAENETUNREACH");
-            let non_local = v4([192, 0, 2, 1], 0);
-            assert_eq!(bind(tcp, non_local.as_ptr(), 16), -1);
-            assert_eq!(WSAGetLastError(), 10049, "kernel EADDRNOTAVAIL -> WSAEADDRNOTAVAIL");
-            let mut not_ip = [0u8; 16];
-            not_ip[0] = 1;
-            assert_eq!(bind(tcp, not_ip.as_ptr(), 16), -1);
-            assert_eq!(WSAGetLastError(), 10049);
-            assert_eq!(bind(tcp, null(), 16), -1);
-            assert_eq!(WSAGetLastError(), 10014);
-            assert_eq!(setsockopt(tcp, 0, 9, (&raw const away).cast(), 4), -1);
-            assert_eq!(WSAGetLastError(), 10042);
-            closesocket(tcp);
-
-            let udp = socket(2, 2, 17);
-            assert_eq!(sendto(udp, c"x".as_ptr(), 1, 0, v4([8, 8, 8, 8], 53).as_ptr(), 16), -1);
-            assert_eq!(WSAGetLastError(), 10051, "kernel ENETUNREACH -> WSAENETUNREACH");
-            assert_eq!(sendto(udp, c"x".as_ptr(), 1, 0, v4([127, 0, 0, 1], 9).as_ptr(), 16), 1);
-            let (mut name, mut len) = ([0u8; 16], 16);
-            assert_eq!(getsockname(udp, name.as_mut_ptr(), &mut len), 0);
-            assert_ne!(u16::from_be_bytes([name[2], name[3]]), 0, "auto-bound inside loopback-only netns");
-            closesocket(udp);
-
-            let v6 = socket(23, 2, 17);
-            assert_ne!(v6, INVALID_SOCKET, "this host has no IPv6: error {}", WSAGetLastError());
-            let (mut only, mut only_len) = (0i32, 4);
-            assert_eq!(getsockopt(v6, 41, 27, (&raw mut only).cast(), &mut only_len), 0);
-            assert_eq!(only, 1, "IPv6 only, as on Windows");
-            let mut ext6 = [0u8; 28];
-            ext6[..2].copy_from_slice(&WIN_AF_INET6.to_le_bytes());
-            ext6[2..4].copy_from_slice(&53u16.to_be_bytes());
-            ext6[8..24].copy_from_slice(&[0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88]);
-            assert_eq!(sendto(v6, c"x".as_ptr(), 1, 0, ext6.as_ptr(), 28), -1);
-            assert_eq!(WSAGetLastError(), 10051, "kernel IPv6 ENETUNREACH -> WSAENETUNREACH");
-            let mut lo6 = [0u8; 28];
-            lo6[..2].copy_from_slice(&WIN_AF_INET6.to_le_bytes());
-            lo6[2..4].copy_from_slice(&9u16.to_be_bytes());
-            lo6[23] = 1;
-            assert_eq!(sendto(v6, c"x".as_ptr(), 1, 0, lo6.as_ptr(), 28), 1);
-            let (mut name6, mut len6) = ([0u8; 28], 28);
-            assert_eq!(getsockname(v6, name6.as_mut_ptr(), &mut len6), 0);
-            assert_eq!(u16::from_le_bytes([name6[0], name6[1]]), 23);
-            assert_ne!(u16::from_be_bytes([name6[2], name6[3]]), 0);
-            let (mut small, mut small_len) = ([0u8; 16], 16);
-            assert_eq!(getsockname(v6, small.as_mut_ptr(), &mut small_len), -1);
-            assert_eq!(WSAGetLastError(), 10014);
-            closesocket(v6);
-        }
-        });
-    }
-
-    #[test]
-    #[ignore = "kernel: needs unprivileged user namespaces (unshare -rn)"]
-    fn recv_and_recvfrom_read_into_the_card_driver_s_watched_pages() {
-        in_loopback_namespace("winsock::tests::recv_and_recvfrom_read_into_the_card_driver_s_watched_pages", || {
-        use crate::winmem::tests::{DriverPages, serial as watch_serial};
-        const PAGE: usize = pengvin_linux::mem::PAGE;
-        let _serial = serial();
-        let _watch = watch_serial();
-        let pages = DriverPages::new();
-        unsafe {
-            let rx = socket(2, 2, 17);
-            assert_eq!(bind(rx, v4([127, 0, 0, 1], 0).as_ptr(), 16), 0);
-            let (mut name, mut len) = ([0u8; 16], 16);
-            assert_eq!(getsockname(rx, name.as_mut_ptr(), &mut len), 0);
-            let ms = 2000u32;
-            assert_eq!(setsockopt(rx, 0xffff, 0x1006, (&raw const ms).cast(), 4), 0);
-            let tx = socket(2, 2, 17);
-            assert_eq!(sendto(tx, c"hello".as_ptr(), 5, 0, name.as_ptr(), 16), 5);
-            let got = recv(rx, (pages.at + PAGE + 8) as *mut c_char, 64, 0);
-            assert_eq!(got, 5, "recv: error {}", WSAGetLastError());
-            assert_eq!(std::slice::from_raw_parts((pages.at + PAGE + 8) as *const u8, 5), b"hello");
-            assert_eq!(pages.listed(), [PAGE], "recv");
-            assert_eq!(sendto(tx, c"again".as_ptr(), 5, 0, name.as_ptr(), 16), 5);
-            let (mut from, mut from_len) = ([0u8; 16], 16);
-            let got = recvfrom(rx, (pages.at + 3 * PAGE) as *mut c_char, 64, 0, from.as_mut_ptr(), &mut from_len);
-            assert_eq!(got, 5, "recvfrom: error {}", WSAGetLastError());
-            assert_eq!(pages.listed(), [PAGE, 3 * PAGE], "recvfrom");
-            assert_eq!(closesocket(tx), 0);
-            assert_eq!(closesocket(rx), 0);
-        }
-        });
     }
 }

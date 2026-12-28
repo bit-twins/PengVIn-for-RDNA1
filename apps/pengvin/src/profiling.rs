@@ -69,7 +69,7 @@ enum CardBy {
     List,
     /// The title's call each command was issued under.
     Call,
-    /// With --deep only: how long each stage's waves were in flight.
+    /// With --deep and driver counters, how long each stage's waves were in flight.
     Stage,
     /// Whose the command is: the title's own work, what we add, the upscaler's library.
     Owner,
@@ -180,14 +180,22 @@ enum Command {
         /// Only the commands where this holds, like kind=dispatch, shader~Gather, queue~compute or ms>0.5; given again, all hold.
         #[arg(long = "where", value_name = "FIELD=VALUE")]
         filters: Vec<String>,
-        /// Only the deep frames, each command alone on the card, with what the card counted for it.
+        /// Show deep frames, with isolated commands and counters when the driver supports them.
         #[arg(long)]
         deep: bool,
         #[arg(short = 'n', long, default_value_t = 30)]
         limit: usize,
     },
+    /// A lap of benchmark --profiling as one table: the frame rate from its clean stretches, where the time goes, what each piece costs, and what this lap could not switch.
+    Lap,
     /// What a recording holds: each table, its rows and its size in the file.
     Tables,
+    Tasks {
+        #[command(flatten)]
+        stretch: Stretch,
+        #[arg(long, value_name = "RVA")]
+        family: Option<String>,
+    },
     /// What holds the frame time: from each frame's end back through who woke whom, the card included.
     Holds {
         /// Only these frames, like 4211 or 4200..4300.
@@ -505,6 +513,12 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
         }
         Some(Command::Install) => install()?,
         Some(Command::Tables) => open(run)?.held(),
+        Some(Command::Tasks { stretch, family }) => {
+            let recording = open(run)?;
+            let family = family.as_deref().map(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16)).transpose()?;
+            let frames = within(&recording, &stretch.frames, &stretch.at)?;
+            read::tasks::show(&recording, frames, family, stretch.limit, json).map_err(failed)?
+        }
         Some(Command::Holds { frames: only, at }) => read::holds::show(&open(run)?, frames(&only)?, at.as_deref(), json).map_err(failed)?,
         Some(Command::Mem { frames: only, at, by, filters, deep, limit }) => {
             let filters = filters.iter().map(|text| read::query::parse(text)).collect::<Result<Vec<_>, _>>().map_err(failed)?;
@@ -519,6 +533,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
             let ask = read::mem::Mem { frames: within(&recording, &only, &at)?, deep, by, filters: &filters, limit, json };
             read::mem::mem(&recording, &ask).map_err(failed)?
         }
+        Some(Command::Lap) => read::lap::lap(&open(run)?, json).map_err(failed)?,
         Some(Command::Schema { c }) => {
             if c {
                 pengvin_probe::facts::c_header()

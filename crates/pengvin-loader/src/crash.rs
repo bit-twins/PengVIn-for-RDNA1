@@ -16,6 +16,19 @@ static SUPPLEMENT: OnceLock<fn() -> Option<String>> = OnceLock::new();
 static SUPPLEMENT_STARTED: AtomicBool = AtomicBool::new(false);
 const SAID_LINES: usize = 8;
 
+static BREAKPOINT: OnceLock<ExplainBreakpoint> = OnceLock::new();
+
+pub type ExplainBreakpoint = fn(&str, usize, &[u64; 16]) -> Option<String>;
+
+pub fn explain_breakpoints(explain: ExplainBreakpoint) {
+    BREAKPOINT.set(explain).expect("breakpoints are explained already");
+}
+
+pub(crate) fn breakpoint(address: usize, gpr: &[u64; 16]) -> Option<String> {
+    let (module, base) = crate::native_loader::module_at(address)?;
+    (BREAKPOINT.get()?)(&module, address - base, gpr)
+}
+
 pub fn set_crash_supplement(report: fn() -> Option<String>) {
     SUPPLEMENT.set(report).expect("crash supplement already registered");
 }
@@ -39,6 +52,8 @@ pub fn log_crashes_to(file: PathBuf) -> Result<(), String> {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             prev(info);
+            let place = info.location().map(|at| format!("{}:{}", at.file(), at.line())).unwrap_or_default();
+            pengvin_linux::crash::external::panicked(&place);
             append_to_log(&format!(
                 "PengVIn: panic on thread {:?}: {info}\n{}",
                 std::thread::current().name().unwrap_or("?"),

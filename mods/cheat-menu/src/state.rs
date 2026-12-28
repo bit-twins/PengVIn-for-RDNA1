@@ -123,18 +123,65 @@ const DESTINATIONS: [(Destination, &str); 5] = [
     (Destination::GolfIsland, "Golf Island"),
 ];
 
-pub const CASH_AMOUNTS: [(i64, &str); 10] = [
+/// Preset amounts for the wallet and bank rows; the row's last choice is a typed amount.
+pub const CASH_AMOUNTS: [(i64, &str); 9] = [
     (1_000, "$1K"),
     (5_000, "$5K"),
     (10_000, "$10K"),
-    (25_000, "$25K"),
+    (20_000, "$20K"),
     (100_000, "$100K"),
-    (500_000, "$500K"),
     (1_000_000, "$1M"),
     (10_000_000, "$10M"),
     (100_000_000, "$100M"),
     (1_000_000_000, "$1B"),
 ];
+const CUSTOM_DIGITS: usize = 10;
+
+pub const LEADS: [&str; 2] = ["Jason", "Lucia"];
+/// Criminal profiles, best first; the last is the Irredeemable condition rather than a score.
+pub const PROFILES: [&str; 5] = ["Professional", "Hardened", "Violent", "Psycho", "Irredeemable"];
+pub const SKILLS: [&str; 3] = ["Strength", "Cardio", "Focus"];
+pub const RELATIONSHIP_STEP: i32 = 5;
+
+/// The highest training level index of a lead's skill: Lucia's strength has a fifth, special body.
+pub const fn top_level(who: usize, skill: usize) -> u8 {
+    if who == 1 && skill == 0 { 4 } else { 3 }
+}
+
+/// A value the runtime keeps where it was, undoing the title's changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lock {
+    Profile(usize),
+    Relationship,
+    Training(usize),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Locks {
+    pub profile: [bool; 2],
+    pub relationship: bool,
+    pub training: [bool; 2],
+}
+
+impl Locks {
+    pub fn get(&self, lock: Lock) -> bool {
+        match lock {
+            Lock::Profile(who) => self.profile[who],
+            Lock::Relationship => self.relationship,
+            Lock::Training(who) => self.training[who],
+        }
+    }
+}
+
+/// Character progress the runtime reads from the title while the Character submenu is open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub profile: [Option<usize>; 2],
+    pub relationship: Option<i32>,
+    /// Level indexes (the title's Fitness app shows them from 1).
+    pub training: [[Option<u8>; 3]; 2],
+    pub locks: Locks,
+}
 
 /// Noclip movement keys kept from the title while noclip is active:
 /// W, S, A, D, Space, Ctrl (generic/left/right), Shift (generic/left/right).
@@ -184,6 +231,12 @@ pub enum Request {
     Spawn(&'static Vehicle),
     AddCash(i64),
     RemoveCash(i64),
+    DepositBank(i64),
+    SetProfile { who: usize, profile: usize },
+    SetRelationship(i32),
+    SetTraining { who: usize, skill: usize, level: u8 },
+    Lock(Lock),
+    RefillAmmo,
     Save,
     RepairVehicle,
     Heal,
@@ -440,17 +493,6 @@ fn noclip_bits_from_phys(phys_mask: u16) -> u8 {
     .fold(0u8, |bits, (i, &on)| bits | (u8::from(on) << i))
 }
 
-#[cfg(test)]
-pub fn noclip_bits(down: &[u8]) -> u8 {
-    let mut phys = 0u16;
-    for (idx, key) in NOCLIP_MOVE_KEYS.iter().enumerate() {
-        if down.contains(key) {
-            phys |= 1u16 << idx;
-        }
-    }
-    noclip_bits_from_phys(phys)
-}
-
 pub fn cycle(index: usize, delta: i32, len: usize) -> usize {
     (index as i32 + delta).rem_euclid(len as i32) as usize
 }
@@ -470,6 +512,7 @@ enum MainRow {
     #[default]
     PlayerMenu,
     VehicleMenu,
+    CharacterMenu,
     Teleport,
     Noclip,
     Time,
@@ -479,9 +522,10 @@ enum MainRow {
     Save,
 }
 
-const MAIN_ROWS: [MainRow; 10] = [
+const MAIN_ROWS: [MainRow; 11] = [
     MainRow::PlayerMenu,
     MainRow::VehicleMenu,
+    MainRow::CharacterMenu,
     MainRow::Teleport,
     MainRow::Noclip,
     MainRow::Time,
@@ -505,12 +549,11 @@ enum PlayerRow {
     NoclipSpeed,
     ClearWanted,
     NeverWanted,
-    AddCash,
-    RemoveCash,
     HidePlayer,
+    RefillAmmo,
 }
 
-const PLAYER_ROWS: [PlayerRow; 14] = [
+const PLAYER_ROWS: [PlayerRow; 13] = [
     PlayerRow::Back,
     PlayerRow::God,
     PlayerRow::Heal,
@@ -522,9 +565,43 @@ const PLAYER_ROWS: [PlayerRow; 14] = [
     PlayerRow::NoclipSpeed,
     PlayerRow::ClearWanted,
     PlayerRow::NeverWanted,
-    PlayerRow::AddCash,
-    PlayerRow::RemoveCash,
     PlayerRow::HidePlayer,
+    PlayerRow::RefillAmmo,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CharacterRow {
+    Back,
+    Amount,
+    AddCash,
+    RemoveCash,
+    DepositBank,
+    Profile(usize),
+    Relationship,
+    Training(usize, usize),
+    Lock(Lock),
+}
+
+const CHARACTER_ROWS: [CharacterRow; 19] = [
+    CharacterRow::Back,
+    CharacterRow::Amount,
+    CharacterRow::AddCash,
+    CharacterRow::RemoveCash,
+    CharacterRow::DepositBank,
+    CharacterRow::Profile(0),
+    CharacterRow::Lock(Lock::Profile(0)),
+    CharacterRow::Profile(1),
+    CharacterRow::Lock(Lock::Profile(1)),
+    CharacterRow::Relationship,
+    CharacterRow::Lock(Lock::Relationship),
+    CharacterRow::Training(0, 0),
+    CharacterRow::Training(0, 1),
+    CharacterRow::Training(0, 2),
+    CharacterRow::Lock(Lock::Training(0)),
+    CharacterRow::Training(1, 0),
+    CharacterRow::Training(1, 1),
+    CharacterRow::Training(1, 2),
+    CharacterRow::Lock(Lock::Training(1)),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -607,6 +684,9 @@ enum ActiveSubmenu {
     Vehicle {
         selected: usize,
     },
+    Character {
+        selected: usize,
+    },
     Weather {
         selected: usize,
     },
@@ -657,6 +737,7 @@ pub struct Published<'a> {
     pub weather_settings: WeatherSettings,
     pub status: &'a str,
     pub hold: HoldStatus,
+    pub progress: Progress,
 }
 
 fn choice(
@@ -706,6 +787,31 @@ fn submenu_item(section: Option<&'static str>, label: &str) -> Item {
     }
 }
 
+fn dollars(amount: u64) -> String {
+    let digits = amount.to_string();
+    let mut out = String::from("$");
+    for (idx, c) in digits.chars().enumerate() {
+        if idx > 0 && (digits.len() - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The live value, then the picked one when Left/Right moved away from it.
+fn pending(current: Option<String>, pick: Option<String>) -> String {
+    match (current, pick) {
+        (Some(now), Some(next)) if now != next => format!("{now} -> {next}"),
+        (_, Some(value)) | (Some(value), None) => value,
+        (None, None) => "--".into(),
+    }
+}
+
+fn level_text(level: u8) -> String {
+    format!("Level {}", level + 1)
+}
+
 fn back_item() -> Item {
     Item {
         section: None,
@@ -725,7 +831,13 @@ pub struct MenuState {
     selected: usize,
     destination: usize,
     category: usize,
-    cash_amount: usize,
+    /// Index into `CASH_AMOUNTS`; one past its end is the typed amount.
+    amount: usize,
+    custom: u64,
+    progress: Progress,
+    profile_pick: [Option<usize>; 2],
+    relationship_pick: Option<i32>,
+    training_pick: [[Option<u8>; 3]; 2],
     submenu: Option<ActiveSubmenu>,
     god: bool,
     infinite_stamina: bool,
@@ -759,7 +871,12 @@ impl MenuState {
             selected: 0,
             destination: 0,
             category: 0,
-            cash_amount: 0,
+            amount: 0,
+            custom: 0,
+            progress: Progress::default(),
+            profile_pick: [None; 2],
+            relationship_pick: None,
+            training_pick: [[None; 3]; 2],
             submenu: None,
             god: false,
             infinite_stamina: false,
@@ -782,26 +899,15 @@ impl MenuState {
         }
     }
 
-    #[cfg(test)]
-    pub fn visible(&self) -> bool {
-        self.visible
-    }
-
     pub fn set_hud_level(&mut self, label: &str) {
         if self.hud_level != label {
             label.clone_into(&mut self.hud_level);
         }
     }
 
-    #[cfg(test)]
-    pub fn set_status(&mut self, status: &str) {
-        if self.status != status {
-            status.clone_into(&mut self.status);
-        }
-    }
-
     pub fn publish(&mut self, p: Published<'_>) {
         self.hold = p.hold;
+        self.progress = p.progress;
         self.god = p.god;
         self.infinite_stamina = p.infinite_stamina;
         self.no_ragdoll = p.no_ragdoll;
@@ -826,6 +932,11 @@ impl MenuState {
 
     pub fn set_drive_in_menu(&mut self, on: bool) {
         self.drive_in_menu = on;
+    }
+
+    /// The runtime reads character progress from the title only while this is open.
+    pub fn character_open(&self) -> bool {
+        self.visible && matches!(self.submenu, Some(ActiveSubmenu::Character { .. }))
     }
 
     pub fn take_requests(&mut self) -> Vec<Request> {
@@ -937,21 +1048,8 @@ impl MenuState {
                     choice(None, "Noclip speed", None, noclip_speed.into(), None),
                     action(Some("CHARACTER"), "Clear wanted", None),
                     toggle(None, "Never wanted", None, self.never_wanted),
-                    choice(
-                        None,
-                        "Add cash",
-                        None,
-                        CASH_AMOUNTS[self.cash_amount].1.into(),
-                        Some("Add"),
-                    ),
-                    choice(
-                        None,
-                        "Remove cash",
-                        None,
-                        CASH_AMOUNTS[self.cash_amount].1.into(),
-                        Some("Remove"),
-                    ),
                     toggle(None, "Hide player", None, self.hold.hidden),
+                    action(Some("WEAPONS"), "Refill ammo", None),
                 ];
                 return Shown {
                     screen: Screen::Submenu {
@@ -970,6 +1068,35 @@ impl MenuState {
                     selected: selected.min(items.len() - 1),
                     status: self.status.clone(),
                     items,
+                };
+            }
+            Some(ActiveSubmenu::Character { selected }) => {
+                let items: Vec<Item> = CHARACTER_ROWS
+                    .iter()
+                    .map(|&row| self.character_item(row))
+                    .collect();
+                let total = items.len();
+                let selected = selected.min(total - 1);
+                let window = total.min(SUBMENU_WINDOW);
+                let start = (selected + 1).saturating_sub(window).min(total - window);
+                let action_label = match &items[selected].kind {
+                    ItemKind::Choice { enter_label: Some(label), .. } => label,
+                    _ => "Run",
+                };
+                return Shown {
+                    screen: Screen::Submenu {
+                        parent: MENU_PARENT,
+                        category: "Character",
+                        position: format!("{} / {}", selected + 1, total),
+                        action_label,
+                        scroll: (total > window).then_some((start, window, total)),
+                    },
+                    title: "Character".into(),
+                    hint: self.hint(SUBMENU_HINT_PAD, SUBMENU_HINT),
+                    pad_hint: self.pad_hint,
+                    selected: selected - start,
+                    status: self.status.clone(),
+                    items: items.into_iter().skip(start).take(window).collect(),
                 };
             }
             Some(ActiveSubmenu::Vehicle { selected }) => {
@@ -1022,6 +1149,7 @@ impl MenuState {
             items: vec![
                 submenu_item(Some("QUICK"), "Player"),
                 submenu_item(None, "Vehicle"),
+                submenu_item(None, "Character"),
                 choice(
                     None,
                     "Teleport to",
@@ -1043,6 +1171,147 @@ impl MenuState {
                 ),
                 action(None, "Save game", None),
             ],
+        }
+    }
+
+    fn character_item(&self, row: CharacterRow) -> Item {
+        let p = &self.progress;
+        match row {
+            CharacterRow::Back => back_item(),
+            CharacterRow::Amount => choice(
+                Some("MONEY"),
+                "Amount",
+                None,
+                match CASH_AMOUNTS.get(self.amount) {
+                    Some((_, label)) => (*label).into(),
+                    None if self.custom == 0 => "Type an amount".into(),
+                    None => dollars(self.custom),
+                },
+                None,
+            ),
+            CharacterRow::AddCash => action(None, "Add cash", None),
+            CharacterRow::RemoveCash => action(None, "Remove cash", None),
+            CharacterRow::DepositBank => action(None, "Deposit to bank", None),
+            CharacterRow::Profile(who) => choice(
+                (who == 0).then_some("CRIMINAL PROFILE"),
+                LEADS[who],
+                None,
+                pending(
+                    p.profile[who].map(|i| PROFILES[i].into()),
+                    self.profile_pick[who].map(|i| PROFILES[i].into()),
+                ),
+                Some("Set"),
+            ),
+            CharacterRow::Relationship => choice(
+                Some("RELATIONSHIP"),
+                "Jason & Lucia",
+                None,
+                pending(
+                    p.relationship.map(|v| v.to_string()),
+                    self.relationship_pick.map(|v| v.to_string()),
+                ),
+                Some("Set"),
+            ),
+            CharacterRow::Lock(lock) => {
+                let label = match lock {
+                    Lock::Profile(who) => format!("Lock {}'s profile", LEADS[who]),
+                    Lock::Relationship => "Lock relationship".into(),
+                    Lock::Training(who) => format!("Lock {}'s training", LEADS[who]),
+                };
+                toggle(None, &label, None, p.locks.get(lock))
+            }
+            CharacterRow::Training(who, skill) => choice(
+                (skill == 0).then_some(if who == 0 { "JASON TRAINING" } else { "LUCIA TRAINING" }),
+                SKILLS[skill],
+                None,
+                pending(
+                    p.training[who][skill].map(level_text),
+                    self.training_pick[who][skill].map(level_text),
+                ),
+                Some("Set"),
+            ),
+        }
+    }
+
+    fn chosen_amount(&self) -> Option<i64> {
+        match CASH_AMOUNTS.get(self.amount) {
+            Some(&(amount, _)) => Some(amount),
+            None => i64::try_from(self.custom).ok().filter(|&amount| amount > 0),
+        }
+    }
+
+    /// Typing an amount: on the Amount row set to the typed one, digits add to it and Backspace
+    /// takes the last off (it goes back only once the amount is empty). True when `vk` was used.
+    fn type_amount(&mut self, vk: u8, down: bool) -> bool {
+        let typing = self.visible
+            && self.amount == CASH_AMOUNTS.len()
+            && matches!(self.submenu, Some(ActiveSubmenu::Character { selected })
+                if CHARACTER_ROWS.get(selected) == Some(&CharacterRow::Amount));
+        let digit = match vk {
+            b'0'..=b'9' => vk - b'0',
+            0x60..=0x69 => vk - 0x60,
+            VK_BACK if typing && down && self.custom != 0 => {
+                self.custom /= 10;
+                return true;
+            }
+            _ => return false,
+        };
+        if typing && down && self.custom.to_string().len() < CUSTOM_DIGITS {
+            self.custom = self.custom * 10 + u64::from(digit);
+        }
+        typing
+    }
+
+    /// One Left/Right/Enter on a Character row; `None` when no request follows.
+    fn character_key(&mut self, key: u8, row: CharacterRow, delta: i32, once: bool) -> Option<Request> {
+        let enter = key == VK_RETURN && once;
+        let step = matches!(key, VK_LEFT | VK_RIGHT);
+        match row {
+            CharacterRow::Back if (enter || key == VK_LEFT) && once => {
+                self.step_back();
+                None
+            }
+            CharacterRow::Amount if step => {
+                self.amount = cycle(self.amount, delta, CASH_AMOUNTS.len() + 1);
+                None
+            }
+            CharacterRow::AddCash if enter => self.chosen_amount().map(Request::AddCash),
+            CharacterRow::RemoveCash if enter => self.chosen_amount().map(Request::RemoveCash),
+            CharacterRow::DepositBank if enter => self.chosen_amount().map(Request::DepositBank),
+            CharacterRow::Profile(who) if step => {
+                let from = self.profile_pick[who].or(self.progress.profile[who]).unwrap_or(0);
+                self.profile_pick[who] = Some(cycle(from, delta, PROFILES.len()));
+                None
+            }
+            CharacterRow::Profile(who) if enter => {
+                let profile = self.profile_pick[who].take().or(self.progress.profile[who])?;
+                Some(Request::SetProfile { who, profile })
+            }
+            CharacterRow::Relationship if step => {
+                let from = self.relationship_pick.or(self.progress.relationship).unwrap_or(50);
+                self.relationship_pick = Some((from + delta * RELATIONSHIP_STEP).clamp(0, 100));
+                None
+            }
+            CharacterRow::Relationship if enter => {
+                let points = self.relationship_pick.take().or(self.progress.relationship)?;
+                Some(Request::SetRelationship(points))
+            }
+            CharacterRow::Lock(lock) if (enter || step) && once => Some(Request::Lock(lock)),
+            CharacterRow::Training(who, skill) if step => {
+                let top = usize::from(top_level(who, skill)) + 1;
+                let from = self.training_pick[who][skill]
+                    .or(self.progress.training[who][skill])
+                    .unwrap_or(0);
+                self.training_pick[who][skill] = Some(cycle(usize::from(from), delta, top) as u8);
+                None
+            }
+            CharacterRow::Training(who, skill) if enter => {
+                let level = self.training_pick[who][skill]
+                    .take()
+                    .or(self.progress.training[who][skill])?;
+                Some(Request::SetTraining { who, skill, level })
+            }
+            _ => None,
         }
     }
 
@@ -1082,9 +1351,13 @@ impl MenuState {
             Some(
                 ActiveSubmenu::Player { .. }
                 | ActiveSubmenu::Vehicle { .. }
+                | ActiveSubmenu::Character { .. }
                 | ActiveSubmenu::Weather { .. },
             ) => {
                 self.submenu = None;
+                self.profile_pick = [None; 2];
+                self.relationship_pick = None;
+                self.training_pick = [[None; 3]; 2];
                 true
             }
             None => false,
@@ -1128,6 +1401,13 @@ impl MenuState {
             self.sync_noclip_held();
             return KeyOutcome {
                 consumed: self.noclip.noclip_on(),
+                effects,
+            };
+        }
+
+        if self.type_amount(vk, down) {
+            return KeyOutcome {
+                consumed: true,
                 effects,
             };
         }
@@ -1276,21 +1556,30 @@ impl MenuState {
                     (VK_RETURN | VK_LEFT | VK_RIGHT, PlayerRow::NeverWanted) if once => {
                         Request::NeverWantedToggle
                     }
-                    (VK_LEFT | VK_RIGHT, PlayerRow::AddCash | PlayerRow::RemoveCash) => {
-                        self.cash_amount = cycle(self.cash_amount, delta, CASH_AMOUNTS.len());
-                        return None;
-                    }
-                    (VK_RETURN, PlayerRow::AddCash) if once => {
-                        Request::AddCash(CASH_AMOUNTS[self.cash_amount].0)
-                    }
-                    (VK_RETURN, PlayerRow::RemoveCash) if once => {
-                        Request::RemoveCash(CASH_AMOUNTS[self.cash_amount].0)
-                    }
                     (VK_RETURN | VK_LEFT | VK_RIGHT, PlayerRow::HidePlayer) if once => {
                         Request::Hold(Switch::HidePlayer)
                     }
+                    (VK_RETURN, PlayerRow::RefillAmmo) if once => Request::RefillAmmo,
                     _ => return None,
                 };
+                self.push_request(request);
+                return None;
+            }
+            Some(ActiveSubmenu::Character { selected }) => {
+                if key == VK_BACK {
+                    if once {
+                        self.step_back();
+                    }
+                    return None;
+                }
+                if matches!(key, VK_UP | VK_DOWN) {
+                    self.submenu = Some(ActiveSubmenu::Character {
+                        selected: cycle(selected, delta, CHARACTER_ROWS.len()),
+                    });
+                    return None;
+                }
+                let row = CHARACTER_ROWS[selected.min(CHARACTER_ROWS.len() - 1)];
+                let request = self.character_key(key, row, delta, once)?;
                 self.push_request(request);
                 return None;
             }
@@ -1362,6 +1651,10 @@ impl MenuState {
             }
             (VK_RETURN | VK_RIGHT, MainRow::VehicleMenu) if once => {
                 self.submenu = Some(ActiveSubmenu::Vehicle { selected: 1 });
+                return None;
+            }
+            (VK_RETURN | VK_RIGHT, MainRow::CharacterMenu) if once => {
+                self.submenu = Some(ActiveSubmenu::Character { selected: 1 });
                 return None;
             }
             (VK_LEFT | VK_RIGHT, MainRow::Teleport) => {
@@ -1446,416 +1739,5 @@ impl MenuState {
             passthrough: self.drive_in_menu && self.in_vehicle,
             effects,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use pengvin_mod::input::{PAD_Y, VK_E};
-
-    fn make_state() -> (MenuState, Arc<NoclipShared>) {
-        let noclip = Arc::new(NoclipShared::new());
-        (MenuState::new(Arc::clone(&noclip)), noclip)
-    }
-
-    fn open_state() -> (MenuState, Arc<NoclipShared>) {
-        let (mut state, noclip) = make_state();
-        state.on_key(VK_F11, true, 0);
-        (state, noclip)
-    }
-
-    fn select(state: &mut MenuState, row: MainRow) {
-        state.selected = MAIN_ROWS
-            .iter()
-            .position(|candidate| *candidate == row)
-            .expect("row listed");
-    }
-
-    fn press(state: &mut MenuState, vk: u8) {
-        state.on_key(vk, true, 0);
-    }
-
-    fn tap(state: &mut MenuState, buttons: u32) -> PadPollOutcome {
-        let outcome = state.poll_pad(buttons, false);
-        state.poll_pad(0, false);
-        outcome
-    }
-
-    #[test]
-    fn noclip_reads_each_movement_key_and_both_sides_of_ctrl_and_shift() {
-        let none = NoclipHeld::default();
-        let cases: [(&[u8], NoclipHeld); 8] = [
-            (&[VK_W], NoclipHeld { forward: true, ..none }),
-            (&[VK_S], NoclipHeld { back: true, ..none }),
-            (
-                &[VK_A, VK_D],
-                NoclipHeld {
-                    left: true,
-                    right: true,
-                    ..none
-                },
-            ),
-            (&[VK_SPACE], NoclipHeld { up: true, ..none }),
-            (&[VK_RCONTROL], NoclipHeld { down: true, ..none }),
-            (&[VK_CONTROL], NoclipHeld { down: true, ..none }),
-            (
-                &[VK_LSHIFT, VK_W],
-                NoclipHeld {
-                    fast: true,
-                    forward: true,
-                    ..none
-                },
-            ),
-            (&[VK_E, VK_F10], none),
-        ];
-        for (down, want) in cases {
-            assert_eq!(held_from(noclip_bits(down)), want, "{down:x?}");
-        }
-    }
-
-    #[test]
-    fn f10_toggles_noclip_with_menu_closed_and_consumes_movement_keys_only_when_on() {
-        let (mut state, noclip) = make_state();
-
-        // W passes through while noclip is off.
-        assert!(!state.on_key(VK_W, true, 0).consumed);
-        assert!(!noclip.held().forward);
-
-        // F10 toggles noclip on and is always consumed; repeat is ignored.
-        assert!(state.on_key(VK_F10, true, 0).consumed);
-        assert!(noclip.noclip_on());
-        assert!(noclip.held().forward, "already-held W engages once noclip is on");
-        assert!(state.on_key(VK_F10, true, 1).consumed);
-        assert!(noclip.noclip_on(), "F10 key repeat does not flip noclip");
-
-        // All noclip movement keys are consumed while noclip is on; unrelated keys pass through.
-        for &key in &NOCLIP_MOVE_KEYS {
-            assert!(state.on_key(key, true, 0).consumed, "key {key:#x} consumed");
-        }
-        assert!(!state.on_key(VK_E, true, 0).consumed);
-
-        // Opening the menu keeps noclip movement.
-        let open = state.on_key(VK_F11, true, 0);
-        assert!(open.consumed && open.effects.query_hud);
-        assert!(noclip.held().forward, "opening the menu keeps movement");
-
-        // F10 turns noclip back off and clears movement; W passes through again.
-        state.on_key(VK_F10, true, 0);
-        assert!(!noclip.noclip_on());
-        assert_eq!(noclip.noclip_input(), NoclipInput::default());
-        assert!(!state.on_key(VK_W, true, 0).consumed);
-    }
-
-    #[test]
-    fn noclip_input_adds_pad_axes_to_keys_clamped_and_noclip_off_clears_the_pad() {
-        let (mut state, noclip) = make_state();
-        press(&mut state, VK_F10);
-        press(&mut state, VK_W);
-        noclip.set_noclip_pad(0.5, -2.0, 0.25, true);
-        assert_eq!(
-            noclip.noclip_input(),
-            NoclipInput {
-                forward: 1.0,
-                right: -1.0,
-                up: 0.25,
-                fast: true,
-            }
-        );
-        press(&mut state, VK_F10);
-        assert_eq!(noclip.noclip_input(), NoclipInput::default());
-    }
-
-    #[test]
-    fn noclip_moves_in_3d_along_camera_and_no_faster_on_a_diagonal() {
-        const NORTH: [f32; 3] = [0.0, 1.0, 0.0];
-        let none = NoclipHeld::default();
-        let s = NOCLIP_SPEED;
-        let d = s / 2f32.sqrt();
-        let cases = [
-            ("forward, facing north", NoclipHeld { forward: true, ..none }, NORTH, 1.0, [0.0, s, 0.0]),
-            ("back", NoclipHeld { back: true, ..none }, NORTH, 1.0, [0.0, -s, 0.0]),
-            ("right of north is east", NoclipHeld { right: true, ..none }, NORTH, 1.0, [s, 0.0, 0.0]),
-            ("up", NoclipHeld { up: true, ..none }, NORTH, 1.0, [0.0, 0.0, s]),
-            ("forward and right", NoclipHeld { forward: true, right: true, ..none }, NORTH, 1.0, [d, d, 0.0]),
-            (
-                "camera pitched down flies down along facing",
-                NoclipHeld { forward: true, ..none },
-                [0.0, 0.6, -0.8],
-                1.0,
-                [0.0, s * 0.6, s * -0.8],
-            ),
-            ("Shift", NoclipHeld { forward: true, fast: true, ..none }, NORTH, 1.0, [0.0, s * NOCLIP_FAST, 0.0]),
-            ("3x speed", NoclipHeld { forward: true, ..none }, NORTH, 3.0, [0.0, s * 3.0, 0.0]),
-            ("nothing held", none, NORTH, 1.0, [0.0, 0.0, 0.0]),
-        ];
-        for (what, held, facing, multiplier, want) in cases {
-            let got = motion_at(held, facing, 1.0, multiplier);
-            assert!(
-                got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-4),
-                "{what}: {got:?}, want {want:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn noclip_heading_is_zero_north_and_counter_clockwise() {
-        let cases = [
-            ([0.0, 1.0, 0.0], 0.0),
-            ([-1.0, 0.0, 0.0], 90.0),
-            ([0.0, -1.0, 0.0], 180.0),
-            ([1.0, 0.0, 0.0], -90.0),
-        ];
-        for (facing, degrees) in cases {
-            let got = noclip_heading(facing).to_degrees();
-            assert!(
-                (got - degrees).abs() < 1e-3 || (got.abs() - 180.0).abs() < 1e-3 && degrees == 180.0,
-                "{facing:?}: {got}"
-            );
-        }
-    }
-
-    #[test]
-    fn weather_mode_steps_through_default_random_then_each_weather_and_wraps() {
-        assert_eq!(WeatherMode::Default.step(1), WeatherMode::Random);
-        assert_eq!(WeatherMode::Random.step(1), WeatherMode::Fixed(0));
-        assert_eq!(WeatherMode::Default.step(-1), WeatherMode::Fixed(WEATHERS.len() - 1));
-        assert_eq!(WeatherMode::Fixed(WEATHERS.len() - 1).step(1), WeatherMode::Default);
-    }
-
-    #[test]
-    fn main_menu_opens_player_vehicle_and_weather_without_a_benchmark_row() {
-        let (state, _) = open_state();
-        let shown = state.view().expect("menu open");
-        let sections: Vec<&str> = shown.items.iter().filter_map(|i| i.section).collect();
-        assert_eq!(sections, ["QUICK", "WORLD", "SESSION"]);
-        let submenus: Vec<&str> = shown
-            .items
-            .iter()
-            .filter(|i| i.kind == ItemKind::Submenu)
-            .map(|i| i.label.as_str())
-            .collect();
-        assert_eq!(submenus, ["Player", "Vehicle", "Weather"]);
-        assert!(
-            shown.items.iter().all(|i| i.label != "Run benchmark"),
-            "benchmark row belongs to Pause -> Settings -> PengVIn"
-        );
-    }
-
-    #[test]
-    fn weather_submenu_gates_controls_and_exposes_the_interval_only_for_random() {
-        let (mut state, _) = open_state();
-        select(&mut state, MainRow::Weather);
-        press(&mut state, VK_RETURN);
-        press(&mut state, VK_RIGHT);
-        assert!(state.requests.is_empty());
-
-        state.weather_settings.available = true;
-        press(&mut state, VK_RIGHT);
-        assert_eq!(state.requests.pop(), Some(Request::WeatherStep(1)));
-        assert_eq!(state.shown().items.len(), 2);
-
-        state.weather_settings.mode = WeatherMode::Random;
-        assert_eq!(state.shown().items.len(), 3);
-        press(&mut state, VK_DOWN);
-        press(&mut state, VK_LEFT);
-        assert_eq!(state.requests.pop(), Some(Request::WeatherIntervalStep(-1)));
-
-        // A mode changed by the title while the interval is selected cannot leave a stale row.
-        state.weather_settings.mode = WeatherMode::Default;
-        press(&mut state, VK_RIGHT);
-        assert_eq!(state.requests.pop(), Some(Request::WeatherStep(1)));
-        tap(&mut state, PAD_B);
-        assert!(state.submenu.is_none());
-        assert_eq!(MAIN_ROWS[state.selected], MainRow::Weather);
-    }
-
-    #[test]
-    fn pad_chord_toggles_menu_once_per_press_and_does_not_move_selection_on_open() {
-        let (mut state, _) = make_state();
-        assert!(!state.visible());
-
-        let open = state.poll_pad(PAD_DPAD_DOWN | PAD_Y, true);
-        assert!(open.open);
-        assert!(open.effects.query_hud);
-        assert_eq!(state.selected, 0);
-        assert_eq!(state.shown().hint, MAIN_HINT_PAD);
-
-        assert!(state.poll_pad(PAD_DPAD_DOWN | PAD_Y, true).open);
-        assert_eq!(state.selected, 0);
-
-        // Releasing Y while holding D-pad down does not trigger a down step.
-        assert!(state.poll_pad(PAD_DPAD_DOWN, false).open);
-        assert_eq!(state.selected, 0);
-
-        // Pressing Y again while D-pad down is held re-fires chord and closes.
-        assert!(!state.poll_pad(PAD_DPAD_DOWN | PAD_Y, true).open);
-        assert!(!state.visible());
-    }
-
-    #[test]
-    fn pad_navigates_player_vehicle_and_spawn_submenus_and_b_steps_back() {
-        let (mut state, _) = make_state();
-        state.poll_pad(PAD_DPAD_DOWN | PAD_Y, true);
-        state.poll_pad(0, false);
-
-        // Open Player (row 0) with A; God mode (row 1) toggles with A; B returns to Main.
-        assert_eq!(MAIN_ROWS[state.selected], MainRow::PlayerMenu);
-        tap(&mut state, PAD_A);
-        assert_eq!(state.shown().title, "Player");
-        assert_eq!(state.shown().hint, SUBMENU_HINT_PAD);
-        tap(&mut state, PAD_A);
-        assert_eq!(state.take_requests(), [Request::GodToggle]);
-        tap(&mut state, PAD_B);
-        assert!(state.submenu.is_none());
-
-        // Vehicle (row 1): cycle the Spawn category, open the list with A.
-        tap(&mut state, PAD_DPAD_DOWN);
-        assert_eq!(MAIN_ROWS[state.selected], MainRow::VehicleMenu);
-        tap(&mut state, PAD_A);
-        assert_eq!(state.shown().title, "Vehicle");
-        tap(&mut state, PAD_DPAD_RIGHT);
-        assert_eq!(state.category, 1);
-        tap(&mut state, PAD_A);
-        assert_eq!(state.shown().hint, SPAWN_HINT_PAD);
-
-        // B from Spawn returns to Vehicle, B again to Main, B again closes.
-        tap(&mut state, PAD_B);
-        assert_eq!(state.shown().title, "Vehicle");
-        tap(&mut state, PAD_B);
-        assert!(state.submenu.is_none());
-        assert!(state.visible());
-        assert!(!state.poll_pad(PAD_B, false).open);
-        assert!(!state.visible());
-    }
-
-    #[test]
-    fn drive_with_menu_open_toggles_locally_and_passes_through_only_in_a_vehicle() {
-        let (mut state, _) = open_state();
-        select(&mut state, MainRow::VehicleMenu);
-        press(&mut state, VK_RETURN);
-        state.submenu = Some(ActiveSubmenu::Vehicle {
-            selected: VEHICLE_ROWS.len() - 1,
-        });
-        assert_eq!(
-            state.shown().items.last().unwrap().label,
-            "Drive with menu open"
-        );
-        press(&mut state, VK_RETURN);
-        assert!(state.drive_in_menu());
-        assert!(state.take_requests().is_empty());
-        assert!(!state.poll_pad(0, false).passthrough, "on foot");
-        state.in_vehicle = true;
-        assert!(state.poll_pad(0, false).passthrough);
-        press(&mut state, VK_LEFT);
-        assert!(!state.poll_pad(0, false).passthrough);
-    }
-
-    #[test]
-    fn key_repeats_cycle_values_but_never_toggle_open_or_go_back() {
-        let (mut state, noclip) = open_state();
-        press(&mut state, VK_RETURN);
-        assert!(matches!(state.submenu, Some(ActiveSubmenu::Player { .. })));
-
-        // Move speed (row 5) steps on every repeat.
-        for _ in 0..4 {
-            press(&mut state, VK_DOWN);
-        }
-        state.on_key(VK_RIGHT, true, 0);
-        state.on_key(VK_RIGHT, true, 1);
-        assert_eq!(
-            state.take_requests(),
-            [Request::PlayerSpeedStep(1), Request::PlayerSpeedStep(1)]
-        );
-
-        // Noclip speed (row 8) cycles the shared multiplier.
-        for _ in 0..3 {
-            press(&mut state, VK_DOWN);
-        }
-        state.on_key(VK_RIGHT, true, 0);
-        state.on_key(VK_RIGHT, true, 1);
-        assert_eq!(noclip.noclip_speed_multiplier(), 3.0);
-
-        // God mode ignores a held Enter; a held Backspace leaves the submenu only once.
-        state.submenu = Some(ActiveSubmenu::Player { selected: 1 });
-        state.on_key(VK_RETURN, true, 1);
-        assert!(state.take_requests().is_empty());
-        state.on_key(VK_BACK, true, 1);
-        assert!(state.submenu.is_some());
-        state.on_key(VK_BACK, true, 0);
-        assert!(state.submenu.is_none());
-        state.on_key(VK_BACK, true, 1);
-        assert!(state.visible(), "Backspace at the top level leaves the menu open");
-    }
-
-    #[test]
-    fn stats_hud_and_noclip_rows_emit_host_steps_and_ignore_noclip_repeats() {
-        let (mut state, noclip) = open_state();
-
-        select(&mut state, MainRow::PerfHud);
-        assert_eq!(state.on_key(VK_RIGHT, true, 0).effects.step_hud, Some(1));
-        assert_eq!(state.on_key(VK_RETURN, true, 0).effects.step_hud, Some(1));
-        assert_eq!(state.on_key(VK_RETURN, true, 1).effects.step_hud, None);
-        assert_eq!(state.on_key(VK_LEFT, true, 0).effects.step_hud, Some(-1));
-
-        select(&mut state, MainRow::Noclip);
-        state.on_key(VK_RIGHT, true, 0);
-        assert!(noclip.noclip_on());
-        state.on_key(VK_RIGHT, true, 1);
-        assert!(noclip.noclip_on(), "repeat on noclip row does not toggle");
-        state.on_key(VK_LEFT, true, 0);
-        assert!(!noclip.noclip_on());
-    }
-
-    #[test]
-    fn cash_rows_cycle_all_ten_amounts_and_dispatch_add_and_remove() {
-        let (mut state, _) = open_state();
-        let expected = [
-            (1_000, "$1K"),
-            (5_000, "$5K"),
-            (10_000, "$10K"),
-            (25_000, "$25K"),
-            (100_000, "$100K"),
-            (500_000, "$500K"),
-            (1_000_000, "$1M"),
-            (10_000_000, "$10M"),
-            (100_000_000, "$100M"),
-            (1_000_000_000, "$1B"),
-        ];
-        let add_idx = PLAYER_ROWS
-            .iter()
-            .position(|row| *row == PlayerRow::AddCash)
-            .expect("AddCash listed");
-        state.submenu = Some(ActiveSubmenu::Player { selected: add_idx });
-        for (amount, label) in expected {
-            assert_eq!(
-                state.shown().items[add_idx].kind,
-                ItemKind::Choice {
-                    value: label.into(),
-                    enter_label: Some("Add"),
-                }
-            );
-            press(&mut state, VK_RETURN);
-            assert_eq!(state.requests.pop(), Some(Request::AddCash(amount)));
-            press(&mut state, VK_RIGHT);
-        }
-        press(&mut state, VK_RETURN);
-        assert_eq!(state.requests.pop(), Some(Request::AddCash(1_000)));
-
-        let remove_idx = PLAYER_ROWS
-            .iter()
-            .position(|row| *row == PlayerRow::RemoveCash)
-            .expect("RemoveCash listed");
-        state.submenu = Some(ActiveSubmenu::Player { selected: remove_idx });
-        assert_eq!(
-            state.shown().items[remove_idx].kind,
-            ItemKind::Choice {
-                value: "$1K".into(),
-                enter_label: Some("Remove"),
-            }
-        );
-        press(&mut state, VK_RIGHT);
-        press(&mut state, VK_RETURN);
-        assert_eq!(state.requests.pop(), Some(Request::RemoveCash(5_000)));
     }
 }

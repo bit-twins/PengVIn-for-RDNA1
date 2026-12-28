@@ -25,7 +25,7 @@ impl Part {
 }
 
 /// The title's ray-query compute programs by `pengvin_shader::spirv::program_id`, from the census of its shipped
-/// programs (`the_part_table_names_every_shipped_ray_program`).
+/// programs.
 const PROGRAMS: [(u32, Part); 54] = [
     (0xc778b5f2, Part::Lighting), // CS_IrradianceCache_GatherVBuffer_WithFar_cc76bb5a_Wrapped
     (0xc4ec295b, Part::Lighting), // CS_IrradianceCache_GatherVBuffer_cc76bb5a_Wrapped
@@ -87,19 +87,34 @@ pub(crate) fn part_of(program: u32) -> Option<Part> {
     PROGRAMS.iter().find(|(id, _)| *id == program).map(|&(_, part)| part)
 }
 
-/// The parts switched off, as the menu last set them; [`UNSET`] until then, which reads the launch setting.
-static OFF: AtomicU32 = AtomicU32::new(UNSET);
-const UNSET: u32 = u32::MAX;
+pub(crate) struct MenuChoice(AtomicU32);
+
+impl MenuChoice {
+    pub(crate) const fn unset() -> Self {
+        Self(AtomicU32::new(u32::MAX))
+    }
+
+    pub(crate) fn set(&self, value: u32) {
+        self.0.store(value, Ordering::Relaxed);
+    }
+
+    pub(crate) fn or_launch(&self, launch: impl FnOnce() -> u32) -> u32 {
+        match self.0.load(Ordering::Relaxed) {
+            u32::MAX => launch(),
+            value => value,
+        }
+    }
+}
+
+/// The parts switched off, as the menu last set them.
+static OFF: MenuChoice = MenuChoice::unset();
 
 /// Rays of the parts in `mask` (bits of [`Part::bit`]) miss from the next dispatch.
 pub fn set_parts_off(mask: u32) {
-    OFF.store(mask, Ordering::Relaxed);
+    OFF.set(mask);
     crate::d3d12x::rq_null_tlas::write_parts_off(mask);
 }
 
-pub(crate) fn parts_off() -> u32 {
-    match OFF.load(Ordering::Relaxed) {
-        UNSET => crate::settings::settings().ray_tracing_parts_off,
-        mask => mask,
-    }
+pub fn parts_off() -> u32 {
+    OFF.or_launch(|| crate::settings::settings().ray_tracing_parts_off)
 }

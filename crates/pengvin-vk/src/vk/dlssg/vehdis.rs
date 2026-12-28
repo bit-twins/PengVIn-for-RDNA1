@@ -128,13 +128,13 @@ fn supports_format(ctx: &VkContext, format: VkFormat, features: VkFlags) -> bool
 fn supported(ctx: &VkContext) -> bool {
     let mut caps = VkPhysicalDeviceFeatures2 { sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
         pNext: std::ptr::null_mut(), features: VkPhysicalDeviceFeatures::default() };
-    // Device creation enables shaderStorageImageExtendedFormats whenever the physical device
+    // Device creation enables shader_storage_image_extended_formats whenever the physical device
     // advertises it (context.rs). The shader uses an r8ui storage image.
     unsafe { (ctx.inst.get_physical_device_features2)(ctx.physical_device, &mut caps) };
     const LINEAR: VkFlags = 0x1000; // VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
     let sampled = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
     let storage = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
-    caps.features.shaderStorageImageExtendedFormats != 0 && ctx.extensions.push_descriptor
+    caps.features.shader_storage_image_extended_formats != 0 && ctx.extensions.push_descriptor
         && ctx.dev.cmd_push_descriptor_set_khr.is_some()
         && supports_format(ctx, VK_FORMAT_D32_SFLOAT_S8_UINT, sampled)
         && supports_format(ctx, VK_FORMAT_R16G16_SFLOAT, sampled)
@@ -156,8 +156,8 @@ pub(super) fn stencil_view(depth: &OwnImage) -> Option<VkImageView> {
         components: VkComponentMapping::default(), subresourceRange: range,
     };
     let mut view = VK_NULL_HANDLE;
-    // SAFETY: sibling sampled view of a live immutable-format image; held and destroyed by that
-    // OwnImage (and hence by the command/present slot's existing Arc<Inputs>).
+    // SAFETY: sibling sampled view of a live immutable-format image; held and destroyed by the
+    // `Inputs` it is stored on (hence by the command/present slot's existing Arc<Inputs>).
     let result = unsafe { (depth.ctx.dev.create_image_view)(depth.ctx.device, &info, null(), &mut view) };
     (result == VK_SUCCESS).then_some(view)
 }
@@ -362,7 +362,7 @@ impl VehDis {
     /// `mv_sign`: +1 if the title's motion vectors are `prev - curr`, -1 if `curr - prev`.
     pub(super) fn run(&mut self, cmd: VkCommandBuffer, out: &OwnImage, back: &OwnImage, inputs: &Inputs, render: [u32; 2], reset: bool, mv_sign: i32) {
         let disp = back.size;
-        let Some(sview) = inputs.depth.vehdis_stencil.get().copied().flatten() else {
+        let Some(sview) = inputs.vehdis_stencil_view() else {
             self.history.invalidate();
             return;
         };

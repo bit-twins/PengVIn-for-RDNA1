@@ -56,8 +56,33 @@ struct Controller {
     stopped: bool,
     audio: Option<Box<audio::Audio>>,
     monitor: Option<Monitor>,
+    said: [u8; 256],
 }
 impl Controller {
+    fn say(&mut self, s: &Services, info: &Info) {
+        if info.status == self.said {
+            return;
+        }
+        self.said = info.status;
+        if let Ok(status) = CStr::from_bytes_until_nul(&self.said) && !status.is_empty() {
+            s.host.log(&format!("Spotify Radio: {}", status.to_string_lossy()));
+        }
+    }
+
+    fn idle(&self) {
+        metadata::set_on_foot(false);
+        metadata::publish(None, 0);
+        wheel::publish(self.runtime as *mut _, None, 0);
+        if self.runtime != 0 {
+            unsafe {
+                spotify_radio_publish(self.runtime as *mut _, &State::new());
+            }
+        }
+        if let Some(i) = INPUT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            i.drain(now(), false);
+        }
+    }
+
     fn disable(&mut self, s: &Services, message: &str) {
         s.host.log(message);
         self.stopped = true;
@@ -192,6 +217,7 @@ unsafe fn initialize(
         stopped: false,
         audio: None,
         monitor: None,
+        said: [0; 256],
     });
     *INPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(input::Input::default());
     unsafe {
@@ -268,21 +294,14 @@ fn run_tick(player: bool) {
         return;
     }
     if !player || s.natives.script_thread() == 0 {
-        metadata::set_on_foot(false);
-        metadata::publish(None, 0);
-        wheel::publish(c.runtime as *mut _, None, 0);
-        if c.runtime != 0 {
-            unsafe {
-                spotify_radio_publish(c.runtime as *mut _, &State::new());
-            }
-        }
-        if let Some(i) = INPUT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            i.drain(now(), false);
-        }
+        c.idle();
         return;
     }
     match c.title.register(s) {
-        Ok(false) => return,
+        Ok(false) => {
+            c.idle();
+            return;
+        }
         Err(error) => {
             c.disable(s, &format!("Spotify Radio: {error}"));
             return;
@@ -354,6 +373,9 @@ fn run_tick(player: bool) {
         let mut info = Info::default();
         let info = (spotify_radio_info(c.runtime as *mut _, &mut info) == 0).then_some(info);
         wheel::publish(c.runtime as *mut _, info.as_ref(), state.flags);
+        if let Some(info) = &info {
+            c.say(s, info);
+        }
         metadata::publish(info, state.flags);
     }
 }

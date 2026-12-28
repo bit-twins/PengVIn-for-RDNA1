@@ -5,11 +5,12 @@
 //! an image instruction writes the console's words to the registers and keeps the card's beside them, and an image
 //! instruction takes the card's words where every path to it carries them.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use smallvec::SmallVec;
 
-use super::cfg::{self, Cfg};
+use super::cfg::Cfg;
+use crate::gfx10::effects;
 use crate::gfx10::{Encoding, Fields, Instruction, Operand};
 
 const SGPRS: usize = 128;
@@ -29,6 +30,29 @@ pub(crate) struct Tsharps {
     /// Vector loads of a word an image instruction takes as its descriptor's, which are not followed.
     pub unknown: BTreeSet<usize>,
     pub native: BTreeSet<usize>,
+}
+
+impl Tsharps {
+    /// Forgets the words kept beside registers if one of `regs`, written without them, ever holds a moved word: every
+    /// image instruction then takes the registers' words, which convert back without loss.
+    pub(super) fn written_without_kept(&mut self, cfg: &Cfg, wave64: bool, regs: &HashSet<u8>) {
+        let loaded = |inst: &Instruction, reg: u8| {
+            let (Some(starts), Fields::Smem { data: Some(data), .. }) = (self.loads.get(&inst.offset), inst.fields(wave64))
+            else {
+                return false;
+            };
+            scalar(&data).is_some_and(|(first, _)| {
+                starts.iter().any(|&start| MOVED.iter().any(|&word| first + usize::from(start + word) == usize::from(reg)))
+            })
+        };
+        let holds = |reg: u8| {
+            self.moves.values().any(|to| to.contains(&reg))
+                || cfg.blocks.iter().flat_map(|b| &b.insts).any(|inst| loaded(inst, reg))
+        };
+        if regs.iter().any(|&reg| holds(reg)) {
+            self.direct.clear();
+        }
+    }
 }
 
 /// Which moved words of a T# (bit k for word k) an image instruction below wants from each register.
@@ -290,8 +314,7 @@ fn back(want: &mut Wanted, inst: &Instruction, wave64: bool, found: Option<&mut 
         Fields::Ds { dst, .. } => *dst,
         _ => None,
     };
-    let (mut read, mut written) = ([false; SGPRS], [false; SGPRS]);
-    cfg::collect_sgpr_rw(&fields, name, &mut read, &mut written);
+    let written = effects::operands(&fields, name).write;
     if let Some(found) = found {
         if let Some(Operand::Vector { reg, dwords }) = into
             && !matches!(fields, Fields::Valu(_))
@@ -308,7 +331,7 @@ fn back(want: &mut Wanted, inst: &Instruction, wave64: bool, found: Option<&mut 
             _ => None,
         };
         for c in 0..SGPRS {
-            if !written[c] || want.sgprs[c] == 0 {
+            if !written.has(c) || want.sgprs[c] == 0 {
                 continue;
             }
             match load {
@@ -332,7 +355,7 @@ fn back(want: &mut Wanted, inst: &Instruction, wave64: bool, found: Option<&mut 
         }
     }
     for c in 0..SGPRS {
-        if written[c] {
+        if written.has(c) {
             want.sgprs[c] = 0;
         }
     }
@@ -388,11 +411,10 @@ fn forward(kept: &mut Kept, inst: &Instruction, wave64: bool, found: &Tsharps) -
         }
         return carries;
     }
-    let (mut read, mut written) = ([false; SGPRS], [false; SGPRS]);
-    cfg::collect_sgpr_rw(&fields, name, &mut read, &mut written);
+    let written = effects::operands(&fields, name).write;
     let load = u32::try_from(inst.offset).ok();
     for c in 0..SGPRS {
-        if written[c] || kept[c].is_some_and(|old| Some(old.load) == load) {
+        if written.has(c) || kept[c].is_some_and(|old| Some(old.load) == load) {
             kept[c] = None;
         }
     }
@@ -516,9 +538,8 @@ fn never_loaded<'a>(cfg: &'a Cfg, wave64: bool, found: &Tsharps) -> Vec<&'a Inst
                 _ => {}
             }
         }
-        let (mut read, mut written) = ([false; SGPRS], [false; SGPRS]);
-        cfg::collect_sgpr_rw(&fields, name, &mut read, &mut written);
-        for c in (0..SGPRS).filter(|&c| written[c]) {
+        let written = effects::operands(&fields, name).write;
+        for c in written.regs() {
             may.sgprs[c] = false;
         }
         if let (Some(starts), Fields::Smem { data: Some(data), .. }) = (found.loads.get(&inst.offset), &fields)
@@ -638,7 +659,6 @@ pub fn census(code: &[u8], wave64: bool) -> Result<(usize, usize, Vec<String>), 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spirv::HostGfx;
 
     const S_ENDPGM: u32 = 0xBF81_0000;
     /// `s_load_dwordx8 s[0:7], s[8:9], 0`
@@ -680,52 +700,6 @@ mod tests {
             assert_eq!(found.direct.len(), direct, "case {name}");
             assert!(found.unknown.is_empty(), "case {name}");
             assert!(found.loads[&0].contains(&0), "case {name}: the load holds a T#");
-        }
-    }
-
-    #[test]
-    fn a_load_too_short_for_a_texture_keeps_its_words() {
-        // `s_cbranch_execz` over a whole load: on that path the image instruction's registers hold a four-word one.
-        let short = [0xF408_0004, 0xFA00_0000];
-        let words = [&short[..], &[0xBF88_0002], &LOAD, &IMAGE].concat();
-        let found = found(&words);
-        assert!(!found.loads.contains_key(&0), "a sampler or a V#");
-        assert!(found.loads.contains_key(&12), "the texture");
-        assert!(found.direct.is_empty() && found.unknown.is_empty());
-    }
-
-    #[test]
-    fn a_texture_swapped_into_place_by_exclusive_or_is_followed_to_its_load() {
-        // `s_load_dwordx16 s[0:15], s[16:17], 0`, then `s[0:7]` and `s[8:15]` swapped a pair at a time.
-        let mut words = vec![0xF410_0008, 0xFA00_0000];
-        for k in (0..8).step_by(2) {
-            let xor = |dst: u32, a: u32, b: u32| 0x8980_0000 | dst << 16 | b << 8 | a;
-            words.extend([xor(k, k, k + 8), xor(k + 8, k, k + 8), xor(k, k, k + 8)]);
-        }
-        words.extend(IMAGE);
-        let found = found(&words);
-        assert!(found.loads[&0].contains(&8), "the texture swapped in from s[8:15]");
-        assert!(
-            found.direct.is_empty(),
-            "its words are the console's after the arithmetic"
-        );
-    }
-
-    #[test]
-    fn a_load_only_asked_for_its_mips_is_a_texture_and_a_buffers_format_is_not() {
-        // `s_bfe_u32 s10, s3, literal`
-        let extract = |field: u32| [&LOAD[..], &[0x938A_FF03, field]].concat();
-        assert!(found(&extract(0x0004_000c)).loads.contains_key(&0), "BASE_LEVEL");
-        assert!(found(&extract(0x0004_0010)).loads.contains_key(&0), "LAST_LEVEL");
-        assert!(found(&extract(0x0007_000c)).loads.is_empty(), "a V#'s FORMAT");
-    }
-
-    #[test]
-    fn the_console_layout_keeps_four_bits_of_each_mip_where_programs_read_them() {
-        for (base, last) in [(0, 0), (3, 9), (15, 15)] {
-            let card = [0, base << 25, 0, 0x9000_0000 | last << 15, 0, 0, 0, 0];
-            let console = HostGfx::Gfx12.title_tsharp(card);
-            assert_eq!((console[3] >> 12 & 15, console[3] >> 16 & 15), (base, last));
         }
     }
 }

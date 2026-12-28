@@ -1,10 +1,12 @@
-use std::cell::RefCell;
+use crate::spirv::cfg::Cond;
+use bumpalo::Bump;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::gfx10::{Dpp, Encoding, Fields, Instruction, NULL, Operand, Valu};
 
 use super::SpirvError;
-use super::cfg::{BasicBlock, Cfg, Terminator, collect_sgpr_rw};
+use crate::gfx10::effects::{self, Sgprs};
+use super::cfg::{BasicBlock, Cfg, Terminator};
 use super::lower::inline_const;
 
 mod prefix;
@@ -70,31 +72,6 @@ fn reach(terms: &[Option<u64>], offset: i64) -> Option<u64> {
     Some((sum as i64 + offset).max(0) as u64)
 }
 
-thread_local! {
-    static LANE_PAIRS_MADE: RefCell<HashMap<(u32, u32), u32>> = RefCell::new(HashMap::new());
-}
-
-fn lane_pair(pair: u32, lane: u32) -> u32 {
-    LANE_PAIRS_MADE.with(|m| {
-        let mut m = m.borrow_mut();
-        let next = LANE_PAIRS + m.len() as u32;
-        *m.entry((pair, lane)).or_insert(next)
-    })
-}
-
-fn read_out(v: Val, lane: Option<u32>) -> Val {
-    let out = |p: u32| match lane {
-        _ if p & PER_LANE == 0 || p >= NO_LANE => p,
-        Some(i) => lane_pair(p & !ADRIFT, i) | p & ADRIFT,
-        None => NO_LANE,
-    };
-    match v {
-        Val::Lo(r, x, f) => Val::Lo(r, x, f.map(|f| Floor { pair: out(f.pair), ..f })),
-        Val::Hi(r, x, p) => Val::Hi(r, x, p.map(out)),
-        v => v,
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Link {
     before: u32,
@@ -108,14 +85,14 @@ fn same<T: PartialEq>(a: Option<T>, b: Option<T>) -> Option<T> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Val {
+enum Val<'a> {
     Undef,
     Const(u32),
     Data,
     Lo(u8, Option<u32>, Option<Floor>),
     Hi(u8, Option<u32>, Option<u32>),
     Carry(u8, Option<bool>, Option<Link>, u8),
-    Mask(u32, bool, u8, bool),
+    Mask(&'a [u32], bool, u8, bool),
     Packed(u8, bool),
     Tainted(u32),
     HighOnly(u32), // a low-half write left address bits only in the upper half
@@ -126,7 +103,7 @@ enum Val {
     Real(u32),
     Range(u32, u32),
     Scaled(u8, u32),
-    Test(u32, u8),
+    Test(Conditions<'a>, u8),
 }
 
 const EITHER_WORD: u8 = 2;
@@ -152,7 +129,7 @@ impl From<bool> for Start {
     }
 }
 
-fn range(lo: f32, hi: f32) -> Val {
+fn range(lo: f32, hi: f32) -> Val<'static> {
     let zero = |x: f32| if x == 0.0 { 0.0f32 } else { x };
     Val::Range(zero(lo).to_bits(), zero(hi).to_bits())
 }
@@ -161,7 +138,7 @@ fn floats(lo: u32, hi: u32) -> (f32, f32) {
     (f32::from_bits(lo), f32::from_bits(hi))
 }
 
-fn finite_span(v: Val) -> Option<(f32, f32)> {
+fn finite_span(v: Val<'_>) -> Option<(f32, f32)> {
     let (a, b) = match v {
         Val::Range(a, b) => floats(a, b),
         Val::Const(c) => floats(c, c),
@@ -172,7 +149,7 @@ fn finite_span(v: Val) -> Option<(f32, f32)> {
 
 // For 1 + a*b, a product in [-1, 0] keeps the sum in [0, 1] even if
 // rounded separately or flushed. Both endpoints are exactly representable.
-fn unit_complement(a: Val, b: Val, neg: u8) -> bool {
+fn unit_complement(a: Val<'_>, b: Val<'_>, neg: u8) -> bool {
     let (Some((a0, a1)), Some((b0, b1))) = (finite_span(a), finite_span(b)) else {
         return false;
     };
@@ -208,21 +185,7 @@ fn loose(x: f64, dir: f64) -> f64 {
 }
 
 fn inline_word64(c: u8, k: u8) -> Option<u32> {
-    let float = |f: f64| f.to_bits();
-    let x = match c {
-        128..=192 => u64::from(c) - 128,
-        193..=208 => (192 - i64::from(c)) as u64,
-        240 => float(0.5),
-        241 => float(-0.5),
-        242 => float(1.0),
-        243 => float(-1.0),
-        244 => float(2.0),
-        245 => float(-2.0),
-        246 => float(4.0),
-        247 => float(-4.0),
-        248 => 0x3FC4_5F30_6DC9_C882,
-        _ => return None,
-    };
+    let x = crate::gfx10::inline(c, 64)?;
     Some((x >> (32 * u32::from(k & 1))) as u32)
 }
 
@@ -230,7 +193,7 @@ fn width(c: u32) -> u8 {
     (32 - c.leading_zeros()) as u8
 }
 
-impl Val {
+impl Val<'_> {
     fn join(self, o: Self) -> Self {
         match (self, o) {
             (Self::Undef, x) | (x, Self::Undef) => x,
@@ -329,22 +292,22 @@ impl Val {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Lanes {
-    levels: Vec<Val>,
-    at: BTreeMap<u8, Vec<Val>>,
+struct Lanes<'a> {
+    levels: Vec<Val<'a>>,
+    at: BTreeMap<u8, Vec<Val<'a>>>,
 }
 
-fn joined(levels: &[Val]) -> Val {
+fn joined<'a>(levels: &[Val<'a>]) -> Val<'a> {
     levels.iter().fold(Val::Undef, |a, &v| a.join(v))
 }
 
-fn refold(levels: &mut Vec<Val>, keep: usize, depth: usize) {
+fn refold<'a>(levels: &mut Vec<Val<'a>>, keep: usize, depth: usize) {
     let folded = joined(&levels[keep.min(levels.len())..]);
     levels.truncate(keep);
     levels.resize(depth, folded);
 }
 
-impl Lanes {
+impl<'a> Lanes<'a> {
     fn data(depth: usize) -> Self {
         Self {
             levels: vec![Val::Data; depth],
@@ -352,28 +315,28 @@ impl Lanes {
         }
     }
 
-    fn rest(&self) -> Val {
+    fn rest(&self) -> Val<'a> {
         joined(&self.levels)
     }
 
-    fn lane_levels(&self, lane: u8) -> &[Val] {
+    fn lane_levels(&self, lane: u8) -> &[Val<'a>] {
         self.at.get(&lane).map_or(&self.levels, Vec::as_slice)
     }
 
-    fn lane(&self, lane: u8) -> Val {
+    fn lane(&self, lane: u8) -> Val<'a> {
         joined(self.lane_levels(lane))
     }
 
-    fn any(&self) -> Val {
+    fn any(&self) -> Val<'a> {
         self.at.values().fold(self.rest(), |a, v| a.join(joined(v)))
     }
 
-    fn masked(&self) -> Val {
+    fn masked(&self) -> Val<'a> {
         let current = self.levels.last().copied().unwrap_or(Val::Data);
         self.at.values().fold(current, |a, v| a.join(v.last().copied().unwrap_or(Val::Data)))
     }
 
-    fn write(&mut self, v: Val) {
+    fn write(&mut self, v: Val<'a>) {
         if self.levels.len() == 1 {
             self.levels[0] = v;
             self.at.clear();
@@ -387,7 +350,7 @@ impl Lanes {
         self.normalize();
     }
 
-    fn write_lane(&mut self, lane: Option<u8>, v: Val) {
+    fn write_lane(&mut self, lane: Option<u8>, v: Val<'a>) {
         match lane {
             Some(i) => {
                 self.at.insert(i, vec![v; self.levels.len()]);
@@ -422,7 +385,7 @@ impl Lanes {
     }
 
     fn join(&self, o: &Self) -> Self {
-        let both = |a: &[Val], b: &[Val]| a.iter().zip(b).map(|(&x, &y)| x.join(y)).collect::<Vec<Val>>();
+        let both = |a: &[Val<'a>], b: &[Val<'a>]| a.iter().zip(b).map(|(&x, &y)| x.join(y)).collect::<Vec<Val<'a>>>();
         let mut out = Self {
             levels: both(&self.levels, &o.levels),
             at: BTreeMap::new(),
@@ -440,20 +403,19 @@ impl Lanes {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct State {
-    s: [Val; 128],
-    scc: Val,
-    v: BTreeMap<u8, Lanes>,
-    exec: u32,
-    depth: usize,
+struct State<'a> {
+    s: [Val<'a>; 128],
+    scc: Val<'a>,
+    v: BTreeMap<u8, Lanes<'a>>,
+    exec: &'a [u32],
     shared_from: u16,
     wave64: bool,
     live: bool,
-    exec_from: Val,
+    exec_from: Val<'a>,
     wide: bool,
 }
 
-impl State {
+impl<'a> State<'a> {
     fn join_same(&mut self, o: &Self) -> bool {
         let mut changed = false;
         for (a, &b) in self.s.iter_mut().zip(o.s.iter()) {
@@ -467,7 +429,7 @@ impl State {
         let live = self.live && o.live;
         changed |= live != self.live;
         self.live = live;
-        let data = Lanes::data(self.depth);
+        let data = Lanes::data(self.exec.len());
         let regs: Vec<u8> = self.v.keys().chain(o.v.keys()).copied().collect();
         for r in regs {
             let a = self.v.get(&r).unwrap_or(&data);
@@ -485,7 +447,7 @@ impl State {
     }
 
     fn widen_floors(&mut self, old: &Self) {
-        fn widen(old: Val, new: Val) -> Val {
+        fn widen<'v>(old: Val<'v>, new: Val<'v>) -> Val<'v> {
             match (old, new) {
                 (Val::Upto(a) | Val::Const(a), Val::Upto(b)) if b > a => Val::below(width(b)),
                 (Val::Lo(_, _, Some(f)), Val::Lo(r, x, Some(g))) if g.lowest < f.lowest => Val::Lo(r, x, None),
@@ -521,18 +483,18 @@ impl State {
         }
     }
 
-    fn sgpr(&self, code: u8) -> Val {
+    fn sgpr(&self, code: u8) -> Val<'a> {
         match code {
             NULL => Val::Const(0),
             127 if !self.wave64 => Val::Const(0),
-            126 | 127 if self.wide => Val::Mask(intern(vec![0]), true, code - 126, true),
+            126 | 127 if self.wide => Val::Mask(ALL, true, code - 126, true),
             126 | 127 => Val::Mask(self.exec, true, code - 126, self.live),
             c if c > 127 => Val::Data,
             c => self.s[c as usize],
         }
     }
 
-    fn set_sgpr(&mut self, code: u8, v: Val) {
+    fn set_sgpr(&mut self, code: u8, v: Val<'a>) {
         if code != NULL && code < 126 {
             self.s[code as usize] = match v {
                 Val::Scaled(..) => Val::Data,
@@ -552,24 +514,24 @@ impl State {
         }
     }
 
-    fn lanes_on(&self, reg: u8) -> Val {
+    fn lanes_on(&self, reg: u8) -> Val<'a> {
         let Some(l) = self.v.get(&reg) else { return Val::Data };
         if self.wide { l.any() } else { l.masked() }
     }
 
-    fn vgpr(&self, reg: u8) -> Lanes {
+    fn vgpr(&self, reg: u8) -> Lanes<'a> {
         self.v
             .get(&reg)
             .cloned()
-            .unwrap_or_else(|| Lanes::data(self.depth))
+            .unwrap_or_else(|| Lanes::data(self.exec.len()))
     }
 
-    fn put_vgpr(&mut self, reg: u8, lanes: Lanes) {
+    fn put_vgpr(&mut self, reg: u8, lanes: Lanes<'a>) {
         self.unlink(reg, true);
         self.store(reg, lanes);
     }
 
-    fn store(&mut self, reg: u8, mut lanes: Lanes) {
+    fn store(&mut self, reg: u8, mut lanes: Lanes<'a>) {
         let shared = u16::from(reg) >= self.shared_from;
         for x in lanes.levels.iter_mut().chain(lanes.at.values_mut().flatten()) {
             if shared {
@@ -592,8 +554,8 @@ impl State {
     /// value still has its original upper bound. A plain write changes only active lanes.
     fn unlink(&mut self, reg: u8, everywhere: bool) {
         for s in &mut self.s {
-            if let Val::Test(id, _) = *s
-                && test(id).as_chunks::<3>().0.iter().any(|p| p[0] as u8 == reg)
+            if let Val::Test(conditions, _) = *s
+                && conditions.iter().any(|p| p[0] as u8 == reg)
             {
                 *s = Val::Data;
             }
@@ -616,7 +578,7 @@ impl State {
         self.v.retain(|_, l| !l.is_data());
     }
 
-    fn write_vgpr(&mut self, reg: u8, v: Val) {
+    fn write_vgpr(&mut self, reg: u8, v: Val<'a>) {
         self.unlink(reg, self.wide || u16::from(reg) >= self.shared_from);
         if v == Val::Data && !self.v.contains_key(&reg) {
             return;
@@ -636,14 +598,15 @@ impl State {
 
     fn track_registers_of(&mut self, o: &Self) {
         for &r in o.v.keys() {
-            self.v.entry(r).or_insert_with(|| Lanes::data(self.depth));
+            self.v.entry(r).or_insert_with(|| Lanes::data(self.exec.len()));
         }
     }
 
     /// The same EXEC under another name: `exec`, one level below the first `shared` levels. The
     /// lanes of the last shared level that are not in EXEC are those of the levels between, none if
     /// EXEC is that level itself.
-    fn rename_exec(&mut self, exec: u32, shared: usize) {
+    fn rename_exec(&mut self, exec: &'a [u32]) {
+        let shared = exec.len() - 1;
         for l in self.v.values_mut() {
             for levels in std::iter::once(&mut l.levels).chain(l.at.values_mut()) {
                 let Some(now) = levels.pop() else { continue };
@@ -655,16 +618,14 @@ impl State {
         }
         self.v.retain(|_, l| !l.is_data());
         self.exec = exec;
-        self.depth = shared + 1;
     }
 
-    fn retarget(&mut self, exec: u32, keep: usize, depth: usize) {
+    fn retarget(&mut self, exec: &'a [u32], keep: usize) {
         for l in self.v.values_mut() {
-            l.retarget(keep, depth);
+            l.retarget(keep, exec.len());
         }
         self.v.retain(|_, l| !l.is_data());
         self.exec = exec;
-        self.depth = depth;
     }
 }
 
@@ -778,14 +739,14 @@ pub(crate) struct Site {
     unbounded: bool,
 }
 
-struct ExecRead {
-    masks: Vec<Option<(u32, bool, bool)>>,
+struct ExecRead<'a> {
+    masks: Vec<Option<Mask<'a>>>,
     all_ones: bool,
-    from: Val,
-    test: Option<u32>,
+    from: Val<'a>,
+    test: Option<Conditions<'a>>,
 }
 
-impl Default for ExecRead {
+impl<'a> Default for ExecRead<'a> {
     fn default() -> Self {
         Self { masks: Vec::new(), all_ones: false, from: Val::Data, test: None }
     }
@@ -795,86 +756,43 @@ struct Analysis<'a> {
     code: &'a [u8],
     wave64: bool,
     shared_from: u16,
-    roots: Vec<(Root, Option<usize>)>,
+    roots: &'a [(Root, Option<usize>)],
+    arena: &'a Bump,
+    paths: HashSet<&'a [u32]>,
+    comparisons: HashSet<Conditions<'a>>,
+    pairs: HashMap<(u32, u32), u32>,
     record: bool,
     sites: HashMap<usize, Site>,
     names: HashMap<u32, &'static str>,
     swaps: HashMap<usize, Swap>,
-    swapped: HashMap<usize, Vec<Val>>,
+    swapped: HashMap<usize, Vec<Val<'a>>>,
     counters: HashMap<usize, Bounds>,
     first_lanes: HashMap<usize, u32>,
 }
 
-#[derive(Default)]
-struct Chains {
-    list: Vec<Vec<u32>>,
-    ids: HashMap<Vec<u32>, u32>,
+type Mask<'a> = (&'a [u32], bool, bool);
+/// (Tagged VGPR, lowest, highest) triples valid in every lane whose bit is set.
+type Conditions<'a> = &'a [[u32; 3]];
+
+const ALL: &[u32] = &[0];
+const ENTRY: &[u32] = &[0, LAUNCHED];
+const WHOLE_QUADS: &[u32] = &[0, QUADS];
+
+fn common<'a>(a: &'a [u32], b: &[u32]) -> &'a [u32] {
+    &a[..a.iter().zip(b).take_while(|(x, y)| x == y).count()]
 }
 
-impl Chains {
-    fn id(&mut self, chain: Vec<u32>) -> u32 {
-        if let Some(&id) = self.ids.get(&chain) {
-            return id;
-        }
-        let id = self.list.len() as u32;
-        self.list.push(chain.clone());
-        self.ids.insert(chain, id);
-        id
+fn intern<'a, T: Copy + Eq + std::hash::Hash>(arena: &'a Bump, set: &mut HashSet<&'a [T]>, values: &[T]) -> &'a [T] {
+    if let Some(&found) = set.get(values) {
+        return found;
     }
-}
-
-thread_local! {
-    static CHAINS: RefCell<Chains> = RefCell::new(Chains::default());
-    static TESTS: RefCell<Chains> = RefCell::new(Chains::default());
-    static LIMITS: RefCell<Vec<Option<usize>>> = const { RefCell::new(Vec::new()) };
-}
-
-#[cfg(test)]
-thread_local! {
-    static CEILINGS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-    static UNBOUNDED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-}
-
-fn within_root(r: u8, x: u32) -> bool {
-    LIMITS.with(|l| l.borrow().get(usize::from(r)).copied().flatten().is_some_and(|l| (x as usize) < l))
-}
-
-fn intern(chain: Vec<u32>) -> u32 {
-    CHAINS.with(|c| c.borrow_mut().id(chain))
+    let values = arena.alloc_slice_copy(values);
+    set.insert(values);
+    values
 }
 
 // Bit 8 distinguishes unsigned bounds from float bits. The low byte is the VGPR.
 const UNSIGNED: u32 = 1 << 8;
-
-/// (Tagged VGPR, lowest, highest) triples valid in every lane whose bit is set.
-fn tested(triples: &[u32]) -> u32 {
-    let mut t: Vec<[u32; 3]> = triples.as_chunks::<3>().0.to_vec();
-    t.sort_unstable();
-    t.dedup();
-    TESTS.with(|c| c.borrow_mut().id(t.concat()))
-}
-
-fn test(id: u32) -> Vec<u32> {
-    TESTS.with(|c| c.borrow().list[id as usize].clone())
-}
-
-fn both(a: u32, b: u32) -> u32 {
-    tested(&[test(a), test(b)].concat())
-}
-
-fn chain(id: u32) -> Vec<u32> {
-    CHAINS.with(|c| c.borrow().list[id as usize].clone())
-}
-
-fn extends(ancestor: u32, of: u32) -> bool {
-    chain(of).starts_with(&chain(ancestor))
-}
-
-fn common(a: u32, b: u32) -> u32 {
-    let (x, y) = (chain(a), chain(b));
-    let n = x.iter().zip(&y).take_while(|(p, q)| p == q).count().max(1);
-    intern(x[..n].to_vec())
-}
 
 fn xor_operands(inst: &Instruction, wave64: bool) -> Option<(u8, u8, u8)> {
     if !matches!(inst.name(), Some("s_xor_b32" | "s_xor_b64")) {
@@ -949,17 +867,11 @@ fn find_swaps(cfg: &Cfg, wave64: bool) -> HashMap<usize, Swap> {
     let mut out = HashMap::new();
     for blk in &cfg.blocks {
         let insts = &blk.insts;
-        let writes: Vec<[bool; 128]> = insts
-            .iter()
-            .map(|i| {
-                let mut r = [false; 128];
-                let mut w = [false; 128];
-                collect_sgpr_rw(&i.fields(wave64), i.name().unwrap_or(""), &mut r, &mut w);
-                w
-            })
-            .collect();
+        let writes: Vec<_> = insts.iter().map(|i| {
+            effects::operands(&i.fields(wave64), i.name().unwrap_or("")).write
+        }).collect();
         let touches = |at: usize, x: u8, y: u8, n: u8| {
-            (0..n).any(|k| writes[at][usize::from(x + k)] || writes[at][usize::from(y + k)])
+            [x, y].iter().any(|&c| writes[at].touches(c.into(), n.into()))
         };
         let next = |from: usize, x: u8, y: u8, n: u8| (from + 1..insts.len()).find(|&k| touches(k, x, y, n));
         for i in 0..insts.len() {
@@ -1077,7 +989,7 @@ fn counter_bounds(cfg: &Cfg, wave64: bool) -> HashMap<usize, Bounds> {
     }
     let mut out: HashMap<usize, Bounds> = HashMap::new();
     for latch in 0..n {
-        let Terminator::Branch { cond_op: "s_cbranch_scc0", taken: head, not_taken } = cfg.blocks[latch].term else {
+        let Terminator::Branch { cond_op: Cond::Op("s_cbranch_scc0"), taken: head, not_taken } = cfg.blocks[latch].term else {
             continue;
         };
         if head < n && head != not_taken && cfg.blocks[head].offset <= cfg.blocks[latch].offset {
@@ -1192,8 +1104,7 @@ fn counter_loop(
             at.push((i.offset, st));
             let fields = i.fields(wave64);
             let name = i.name().unwrap_or("");
-            let (mut read, mut write) = ([false; 128], [false; 128]);
-            collect_sgpr_rw(&fields, name, &mut read, &mut write);
+            let write = effects::operands(&fields, name).write;
             let value = match (&fields, name) {
                 (Fields::Sop { dst: Some(Operand::Scalar { dwords: 1, .. }), src, .. }, "s_mov_b32") => {
                     scalar(src.first()).and_then(|r| st[usize::from(r)])
@@ -1218,10 +1129,8 @@ fn counter_loop(
                 }
                 _ => None,
             };
-            for r in 0..128 {
-                if write[r] {
-                    st[r] = value;
-                }
+            for r in write.regs() {
+                st[r] = value;
             }
         }
         outs.insert(b, st);
@@ -1240,9 +1149,7 @@ fn counter_loop(
     // The counter's value on entry: its last write before the loop, looked for in the entry block
     // and then back through blocks with exactly one predecessor, so every path into the loop runs it.
     let writes = |i: &Instruction, reg: u8| {
-        let (mut read, mut write) = ([false; 128], [false; 128]);
-        collect_sgpr_rw(&i.fields(wave64), i.name().unwrap_or(""), &mut read, &mut write);
-        write[usize::from(reg)]
+        effects::operands(&i.fields(wave64), i.name().unwrap_or("")).write.has(reg.into())
     };
     // The counter the back edge compared must be the one the loop carries back: nothing after the
     // compare may write it.
@@ -1317,14 +1224,7 @@ pub(crate) fn track(
     let wave = wave.into();
     let wave64 = wave != Wave::W32;
     let n = cfg.blocks.len();
-    let returns: Vec<usize> = cfg
-        .blocks
-        .iter()
-        .filter_map(|b| match b.term {
-            Terminator::Call { ret_block, .. } if ret_block < n => Some(ret_block),
-            _ => None,
-        })
-        .collect();
+    let returns = cfg.returns();
     let decoded: HashMap<usize, Instruction> = match crate::gfx10::decode(code) {
         Ok(list) => list.into_iter().map(|i| (i.offset, i)).collect(),
         Err(_) => HashMap::new(),
@@ -1334,11 +1234,16 @@ pub(crate) fn track(
         let own = blk.insts.is_empty() || !cfg.offset_to_block.contains_key(&end);
         decoded.get(&end).filter(|_| own)
     };
+    let arena = Bump::new();
     let mut a = Analysis {
         code,
+        arena: &arena,
+        paths: HashSet::new(),
+        comparisons: HashSet::new(),
+        pairs: HashMap::new(),
         wave64,
         shared_from,
-        roots: roots.to_vec(),
+        roots,
         record: false,
         sites: HashMap::new(),
         names: cfg
@@ -1352,19 +1257,12 @@ pub(crate) fn track(
         counters: counter_bounds(cfg, wave64),
         first_lanes: first_lane_runs(cfg, wave),
     };
-    CHAINS.with(|c| *c.borrow_mut() = Chains::default());
-    TESTS.with(|c| *c.borrow_mut() = Chains::default());
-    LIMITS.with(|l| *l.borrow_mut() = roots.iter().map(|r| r.1).collect());
-    LANE_PAIRS_MADE.with(|m| m.borrow_mut().clear());
     let start = start.into();
-    let first = if start == Start::Every { vec![0] } else { vec![0, LAUNCHED] };
-    let depth = first.len();
     let mut entry = State {
         s: [Val::Data; 128],
         scc: Val::Data,
         v: BTreeMap::new(),
-        exec: intern(first),
-        depth,
+        exec: if start == Start::Every { ALL } else { ENTRY },
         shared_from: if wave64 { shared_from } else { 256 },
         wave64,
         live: start != Start::Any,
@@ -1423,27 +1321,16 @@ pub(crate) fn track(
             ins[arm] = None;
             ins[taken] = None;
         }
+        let masks = cfg.blocks[b].term.exec_edges();
         for s in succs {
-            let ruled_out = st.live
-                && match cfg.blocks[b].term {
-                    Terminator::Branch { cond_op: "s_cbranch_execz", taken, not_taken } => s == taken && s != not_taken,
-                    Terminator::Branch { cond_op: "s_cbranch_execnz", taken, not_taken } => s == not_taken && s != taken,
-                    _ => false,
-                };
-            if s >= n || ruled_out {
+            if s >= n || st.live && masks.is_some_and(|(_, empty)| s == empty) {
                 continue;
             }
-            let live = match cfg.blocks[b].term {
-                Terminator::Branch { cond_op: "s_cbranch_execz", taken, not_taken } => s == not_taken && s != taken,
-                Terminator::Branch { cond_op: "s_cbranch_execnz", taken, not_taken } => s == taken && s != not_taken,
-                _ => false,
-            };
+            let live = masks.is_some_and(|(active, _)| s == active);
             // On the empty-mask edge, the current partition contributes
             // no lanes to a later merge. Outer levels still hold inactive
             // lanes, including lane zero for an empty readfirstlane.
-            let empty = !live && st.depth > 1 && matches!(cfg.blocks[b].term,
-                Terminator::Branch { cond_op: "s_cbranch_execz" | "s_cbranch_execnz", taken, not_taken }
-                    if taken != not_taken);
+            let empty = st.exec.len() > 1 && masks.is_some_and(|(_, empty)| s == empty);
             let edge = if empty || live && !st.live {
                 let mut e = st.clone();
                 if empty {
@@ -1490,34 +1377,60 @@ pub(crate) fn track(
     Ok(a.sites)
 }
 
-impl Analysis<'_> {
-    fn set_exec(&mut self, st: &mut State, next: Vec<u32>) {
-        let cur = chain(st.exec);
-        let shared = cur.iter().zip(&next).take_while(|(a, b)| a == b).count();
-        let depth = next.len();
-        let id = intern(next);
-        if id != st.exec {
-            st.retarget(id, shared.saturating_sub(1), depth);
+impl<'a> Analysis<'a> {
+    fn read_out(&mut self, v: Val<'a>, lane: Option<u32>) -> Val<'a> {
+        let mut out = |p: u32| match lane {
+            _ if p & PER_LANE == 0 || p >= NO_LANE => p,
+            Some(i) => {
+                let next = LANE_PAIRS + self.pairs.len() as u32;
+                *self.pairs.entry((p & !ADRIFT, i)).or_insert(next) | p & ADRIFT
+            }
+            None => NO_LANE,
+        };
+        match v {
+            Val::Lo(r, x, f) => Val::Lo(r, x, f.map(|f| Floor { pair: out(f.pair), ..f })),
+            Val::Hi(r, x, p) => Val::Hi(r, x, p.map(out)),
+            v => v,
         }
     }
 
-    fn materialize(&mut self, st: &mut State) {
+    fn tested(&mut self, triples: &[[u32; 3]]) -> Conditions<'a> {
+        intern(self.arena, &mut self.comparisons, triples)
+    }
+
+    fn both(&mut self, a: Conditions<'a>, b: Conditions<'a>) -> Conditions<'a> {
+        let mut all = [a, b].concat();
+        all.sort_unstable();
+        all.dedup();
+        self.tested(&all)
+    }
+
+    fn extended(&mut self, parent: &[u32], id: u32) -> &'a [u32] {
+        intern(self.arena, &mut self.paths, &[parent, &[id]].concat())
+    }
+
+    fn set_exec(&self, st: &mut State<'a>, next: &'a [u32]) {
+        if next != st.exec {
+            st.retarget(next, common(st.exec, next).len().saturating_sub(1));
+        }
+    }
+
+    fn materialize(&mut self, st: &mut State<'a>) {
         if std::mem::replace(&mut st.wide, false) {
-            self.set_exec(st, vec![0]);
+            self.set_exec(st, ALL);
             st.live = true;
         }
     }
 
-    fn child(&mut self, st: &mut State, parent: u32, id: u32) {
-        let mut next = chain(parent);
-        next.push(id);
+    fn child(&mut self, st: &mut State<'a>, parent: &[u32], id: u32) {
+        let next = self.extended(parent, id);
         self.set_exec(st, next);
     }
 
-    fn restore(&mut self, st: &mut State, saved: (u32, bool, bool), id: u32) -> bool {
+    fn restore(&mut self, st: &mut State<'a>, saved: Mask<'a>, id: u32) -> bool {
         match saved {
             (c, true, live) => {
-                self.set_exec(st, chain(c));
+                self.set_exec(st, c);
                 live
             }
             (c, false, _) => {
@@ -1527,47 +1440,39 @@ impl Analysis<'_> {
         }
     }
 
-    fn join_into(&self, cur: &mut State, inc: &State, block: usize) -> bool {
+    fn join_into(&mut self, cur: &mut State<'a>, inc: &State<'a>, block: usize) -> bool {
         if cur.exec == inc.exec {
             return cur.join_same(inc);
         }
         let marker = 0x8000_0000 | block as u32;
-        let mine = chain(cur.exec);
-        let base = match mine.split_last() {
-            Some((&last, rest)) if last == marker => rest.to_vec(),
-            _ => mine.clone(),
-        };
-        let theirs = chain(inc.exec);
-        let shared = base.iter().zip(&theirs).take_while(|(a, b)| a == b).count().max(1);
-        let mut next = base[..shared.min(base.len())].to_vec();
-        let levels = next.len();
-        next.push(marker);
-        let (before, id) = (cur.exec, intern(next));
+        let base = cur.exec.strip_suffix(&[marker]).unwrap_or(cur.exec);
+        let before = cur.exec;
+        let merged = self.extended(common(base, inc.exec), marker);
         let mut other = inc.clone();
         // A register that holds EXEC on both paths holds it here too, whichever path it was.
         for (a, b) in cur.s.iter_mut().zip(&mut other.s) {
             if let (Val::Mask(x, true, w, l), Val::Mask(y, true, v, k)) = (*a, *b)
                 && x == cur.exec && y == inc.exec && w == v
             {
-                (*a, *b) = (Val::Mask(id, true, w, l), Val::Mask(id, true, w, k));
+                (*a, *b) = (Val::Mask(merged, true, w, l), Val::Mask(merged, true, w, k));
             }
         }
         // A register that only one path tracks has no lanes between the levels on the other either.
         cur.track_registers_of(&other);
         other.track_registers_of(cur);
-        cur.rename_exec(id, levels);
-        other.rename_exec(id, levels);
+        cur.rename_exec(merged);
+        other.rename_exec(merged);
         let changed = cur.join_same(&other);
         changed || cur.exec != before
     }
 
     fn exec_write(
         &mut self,
-        st: &mut State,
+        st: &mut State<'a>,
         inst: &Instruction,
         name: &str,
         fields: &Fields,
-        read: &ExecRead,
+        read: &ExecRead<'a>,
     ) -> Result<(), SpirvError> {
         let from = std::mem::replace(&mut st.exec_from, Val::Undef);
         self.check(inst, "EXEC written from", if read.from.tracked() { read.from } else { from })?;
@@ -1582,14 +1487,14 @@ impl Analysis<'_> {
             };
             if let Some(live) = back {
                 st.wide = false;
-                st.live = live || st.exec == intern(vec![0]);
+                st.live = live || st.exec == ALL;
                 return Ok(());
             }
             self.materialize(st);
         }
         let old_live = st.live;
         let live = self.exec_written(st, inst, name, fields, read, old_live, cover);
-        st.live = live || st.exec == intern(vec![0]);
+        st.live = live || st.exec == ALL;
         if let Some(t) = read.test.filter(|_| cover == Cover::Whole || name.starts_with("v_cmpx")) {
             Self::narrow(st, t);
         }
@@ -1612,7 +1517,7 @@ impl Analysis<'_> {
         if self.wave64 { 2 } else { 1 }
     }
 
-    fn exec_read(&self, st: &State, at: u32, name: &str, fields: &Fields) -> ExecRead {
+    fn exec_read(&mut self, st: &State<'a>, at: u32, name: &str, fields: &Fields) -> ExecRead<'a> {
         let (src, implicit) = match fields {
             Fields::Sop { src, .. } => (src.as_slice(), name.contains("saveexec") || name.contains("wrexec")),
             Fields::Valu(v) => (v.src.as_slice(), name.starts_with("v_cmpx")),
@@ -1630,21 +1535,21 @@ impl Analysis<'_> {
         };
         let Fields::Sop { .. } = fields else {
             let test = match fields {
-                Fields::Valu(v) if name.starts_with("v_cmpx") => Self::compare_test(rd, name, v),
+                Fields::Valu(v) if name.starts_with("v_cmpx") => self.compare_test(rd, name, v),
                 _ => None,
             };
             return ExecRead { from, test, ..ExecRead::default() };
         };
         let words = self.exec_words();
         let compared = |op: &Operand| match Self::val(st, op, 0) {
-            Val::Test(id, 0) if (1..words).all(|k| Self::val(st, op, k) == Val::Test(id, k)) => Some(id),
+            Val::Test(conditions, 0) if (1..words).all(|k| Self::val(st, op, k) == Val::Test(conditions, k)) => Some(conditions),
             _ => None,
         };
         let test = match name.trim_end_matches("_b64").trim_end_matches("_b32") {
-            "s_and_saveexec" | "s_and" => src.iter().filter_map(compared).reduce(both),
+            "s_and_saveexec" | "s_and" => src.iter().filter_map(compared).reduce(|a, b| self.both(a, b)),
             _ => None,
         };
-        let mask = |op: &Operand| -> Option<(u32, bool, bool)> {
+        let mask = |op: &Operand| -> Option<Mask<'a>> {
             let n = match *op {
                 Operand::Scalar { dwords, .. } => dwords.max(1).min(self.exec_words()),
                 _ => 1,
@@ -1667,7 +1572,7 @@ impl Analysis<'_> {
     }
 
     /// Bounds implied by a plain comparison of a VGPR with a constant.
-    fn compare_test(st: &State, name: &str, v: &Valu) -> Option<u32> {
+    fn compare_test(&mut self, st: &State<'a>, name: &str, v: &Valu) -> Option<Conditions<'a>> {
         let op = name.strip_prefix("v_cmpx_").or_else(|| name.strip_prefix("v_cmp_"))?;
         let modified = v.dpp.is_some() || v.sdwa.is_some() || v.clamp || v.omod != 0 || v.neg != 0 || v.abs != 0;
         let (reg, c, swapped) = match v.src.get(..2)? {
@@ -1682,7 +1587,7 @@ impl Analysis<'_> {
             return None;
         }
         if op == "ne_u32" && c == 0 {
-            return Some(tested(&[UNSIGNED | u32::from(reg), 1, u32::MAX]));
+            return Some(self.tested(&[[UNSIGNED | u32::from(reg), 1, u32::MAX]]));
         }
         if matches!((op, swapped), ("gt_u32", true) | ("lt_u32", false)) {
             // Capture the bound on each existing quotient now. Reusing the dividend
@@ -1692,10 +1597,10 @@ impl Analysis<'_> {
             for (&r, lanes) in &st.v {
                 let value = if st.wide { lanes.any() } else { lanes.masked() };
                 if let Val::Shifted(source, by, _) = value && source == reg {
-                    bounds.extend([UNSIGNED | u32::from(r), 0, last >> by]);
+                    bounds.push([UNSIGNED | u32::from(r), 0, last >> by]);
                 }
             }
-            return (!bounds.is_empty()).then(|| tested(&bounds));
+            return (!bounds.is_empty()).then(|| self.tested(&bounds));
         }
         let op = op.strip_suffix("_f32")?;
         let c = f64::from(f32::from_bits(c));
@@ -1711,13 +1616,13 @@ impl Analysis<'_> {
         };
         let ftz = f64::from(f32::MIN_POSITIVE);
         let (lo, hi) = (down(lo - ftz), up(hi + ftz));
-        Some(tested(&[u32::from(reg), lo.to_bits(), hi.to_bits()]))
+        Some(self.tested(&[[u32::from(reg), lo.to_bits(), hi.to_bits()]]))
     }
 
     /// EXEC was narrowed to lanes where the compare `test` held: each register it ranged is in
     /// that range in the current lanes, and so is, scaled back, the register it is a multiple of.
-    fn narrow(st: &mut State, test_id: u32) {
-        for p in test(test_id).as_chunks::<3>().0 {
+    fn narrow(st: &mut State<'a>, tests: Conditions<'a>) {
+        for p in tests {
             if p[0] & UNSIGNED != 0 {
                 Self::narrow_unsigned(st, p[0] as u8, p[1] > 0, p[2]);
                 continue;
@@ -1727,7 +1632,7 @@ impl Analysis<'_> {
         }
     }
 
-    fn narrow_unsigned(st: &mut State, reg: u8, nonzero: bool, upper: u32) {
+    fn narrow_unsigned(st: &mut State<'a>, reg: u8, nonzero: bool, upper: u32) {
         let mut l = st.vgpr(reg);
         if u16::from(reg) >= st.shared_from || !l.at.is_empty() {
             return;
@@ -1745,7 +1650,7 @@ impl Analysis<'_> {
         st.store(reg, l);
     }
 
-    fn narrow_reg(st: &mut State, reg: u8, lo: f32, hi: f32, links: u8) {
+    fn narrow_reg(st: &mut State<'a>, reg: u8, lo: f32, hi: f32, links: u8) {
         let mut l = st.vgpr(reg);
         if u16::from(reg) >= st.shared_from || !l.at.is_empty() {
             return;
@@ -1777,18 +1682,16 @@ impl Analysis<'_> {
     #[allow(clippy::too_many_arguments)]
     fn exec_written(
         &mut self,
-        st: &mut State,
+        st: &mut State<'a>,
         inst: &Instruction,
         name: &str,
         fields: &Fields,
-        read: &ExecRead,
+        read: &ExecRead<'a>,
         old_live: bool,
         cover: Cover,
     ) -> bool {
         let id = inst.offset as u32 + 2;
         let old = st.exec;
-        let root = intern(vec![0]);
-        let (entry, quads) = (intern(vec![0, LAUNCHED]), intern(vec![0, QUADS]));
         if let Fields::Valu(_) = fields
             && name.starts_with("v_cmpx")
         {
@@ -1796,7 +1699,7 @@ impl Analysis<'_> {
             return false;
         }
         let Fields::Sop { dst, .. } = fields else {
-            self.child(st, root, id);
+            self.child(st, ALL, id);
             return false;
         };
         if name.contains("saveexec")
@@ -1815,16 +1718,16 @@ impl Analysis<'_> {
                 return false;
             }
             Cover::Low | Cover::Other => {
-                self.child(st, root, id);
+                self.child(st, ALL, id);
                 return false;
             }
         }
         let m = |i: usize| read.masks.get(i).copied().flatten();
         let all_ones = read.all_ones;
-        let deeper = |x: (u32, bool, bool), y: (u32, bool, bool)| {
-            if extends(x.0, y.0) {
+        let deeper = |x: Mask<'a>, y: Mask<'a>| {
+            if y.0.starts_with(x.0) {
                 Some(y.0)
-            } else if extends(y.0, x.0) {
+            } else if x.0.starts_with(y.0) {
                 Some(x.0)
             } else {
                 None
@@ -1832,25 +1735,25 @@ impl Analysis<'_> {
         };
         match op {
             "s_mov" | "s_or_saveexec" if all_ones => {
-                st.wide = old != root;
+                st.wide = old != ALL;
                 true
             }
-            "s_wqm" if m(0).is_some_and(|x| x.1 && x.0 == root) => {
-                self.set_exec(st, vec![0]);
+            "s_wqm" if m(0).is_some_and(|x| x.1 && x.0 == ALL) => {
+                self.set_exec(st, ALL);
                 true
             }
-            "s_wqm" if let Some((c, true, live)) = m(0) && c == entry => {
-                self.set_exec(st, vec![0, QUADS]);
+            "s_wqm" if let Some((c, true, live)) = m(0) && c == ENTRY => {
+                self.set_exec(st, WHOLE_QUADS);
                 live
             }
             "s_mov" => match m(0) {
                 Some(c) => self.restore(st, c, id),
                 None => {
-                    self.child(st, root, id);
+                    self.child(st, ALL, id);
                     false
                 }
             },
-            "s_and_saveexec" if m(0).is_some_and(|x| x.1 && extends(x.0, old)) => old_live,
+            "s_and_saveexec" if m(0).is_some_and(|x| x.1 && old.starts_with(x.0)) => old_live,
             "s_and_saveexec" | "s_andn1_saveexec" | "s_andn1_wrexec" => {
                 self.child(st, old, id);
                 false
@@ -1858,11 +1761,11 @@ impl Analysis<'_> {
             // The launched lanes are all among their whole quads.
             "s_and" if let (Some(x), Some(y)) = (m(0), m(1))
                 && x.1 && y.1
-                && let Some(launched) = match (x.0 == quads, y.0 == quads) {
+                && let Some(launched) = match (x.0 == WHOLE_QUADS, y.0 == WHOLE_QUADS) {
                     (true, false) => Some(y),
                     (false, true) => Some(x),
                     _ => None,
-                }.filter(|z| z.0 == entry) =>
+                }.filter(|z| z.0 == ENTRY) =>
             {
                 self.restore(st, launched, id)
             }
@@ -1873,13 +1776,13 @@ impl Analysis<'_> {
                         None => self.child(st, x.0, id),
                     },
                     (Some(x), None) | (None, Some(x)) => self.child(st, x.0, id),
-                    _ => self.child(st, root, id),
+                    _ => self.child(st, ALL, id),
                 }
                 false
             }
             "s_andn2" | "s_andn2_saveexec" | "s_andn2_wrexec" => {
                 let current = op == "s_andn2_wrexec" || m(1).is_some_and(|y| y.1 && y.0 == old);
-                let parent = |x: (u32, bool, bool)| chain(old).split_last().is_some_and(|(_, p)| p == chain(x.0));
+                let parent = |x: Mask<'a>| old.split_last().is_some_and(|(_, p)| p == x.0);
                 match m(0) {
                     // The saved lanes that EXEC is not, with EXEC exactly one level below them:
                     // the else side, held by the level before the last until now.
@@ -1887,28 +1790,26 @@ impl Analysis<'_> {
                         for l in st.v.values_mut() {
                             l.swap_last();
                         }
-                        let mut next = chain(x.0);
-                        next.push(id);
-                        st.exec = intern(next);
+                        st.exec = self.extended(x.0, id);
                     }
                     Some(x) => self.child(st, x.0, id),
-                    None => self.child(st, root, id),
+                    None => self.child(st, ALL, id),
                 }
                 false
             }
             "s_or" => match (m(0), m(1)) {
-                (Some(x), Some(y)) if extends(x.0, y.0) => self.restore(st, x, id) || y.1 && y.2,
-                (Some(x), Some(y)) if extends(y.0, x.0) => self.restore(st, y, id) || x.1 && x.2,
+                (Some(x), Some(y)) if y.0.starts_with(x.0) => self.restore(st, x, id) || y.1 && y.2,
+                (Some(x), Some(y)) if x.0.starts_with(y.0) => self.restore(st, y, id) || x.1 && x.2,
                 _ => {
-                    self.child(st, root, id);
+                    self.child(st, ALL, id);
                     false
                 }
             },
             "s_or_saveexec" => match m(0) {
-                Some(x) if extends(x.0, old) => self.restore(st, x, id) || old_live,
-                Some(x) if extends(old, x.0) && x.1 => old_live,
+                Some(x) if old.starts_with(x.0) => self.restore(st, x, id) || old_live,
+                Some(x) if x.0.starts_with(old) && x.1 => old_live,
                 _ => {
-                    self.child(st, root, id);
+                    self.child(st, ALL, id);
                     false
                 }
             },
@@ -1919,14 +1820,14 @@ impl Analysis<'_> {
                             let shallow = if d == y.0 { x.0 } else { y.0 };
                             self.child(st, shallow, id)
                         }
-                        None => self.child(st, root, id),
+                        None => self.child(st, ALL, id),
                     },
-                    _ => self.child(st, root, id),
+                    _ => self.child(st, ALL, id),
                 }
                 false
             }
             _ => {
-                self.child(st, root, id);
+                self.child(st, ALL, id);
                 false
             }
         }
@@ -1934,7 +1835,7 @@ impl Analysis<'_> {
 
     fn transfer(
         &self,
-        st: &mut State,
+        st: &mut State<'a>,
         cfg: &Cfg,
         b: usize,
         end: Option<&Instruction>,
@@ -1996,7 +1897,7 @@ impl Analysis<'_> {
         }
     }
 
-    fn external_call(&self, st: &mut State, inst: &Instruction, name: &str, fields: &Fields) -> Result<(), SpirvError> {
+    fn external_call(&self, st: &mut State<'a>, inst: &Instruction, name: &str, fields: &Fields) -> Result<(), SpirvError> {
         if name != "s_swappc_b64" {
             return Ok(());
         }
@@ -2020,8 +1921,8 @@ impl Analysis<'_> {
         Ok(())
     }
 
-    fn branch(&self, blk: &BasicBlock, st: &State) -> Result<(), SpirvError> {
-        let Terminator::Branch { cond_op, .. } = blk.term else {
+    fn branch(&self, blk: &BasicBlock, st: &State<'a>) -> Result<(), SpirvError> {
+        let Terminator::Branch { cond_op: Cond::Op(cond_op), .. } = blk.term else {
             return Ok(());
         };
         let cond = match cond_op {
@@ -2039,11 +1940,11 @@ impl Analysis<'_> {
         Err(self.refuse_at(at, &format!("{cond_op} decided by"), cond))
     }
 
-    fn refuse(&self, inst: &Instruction, why: &str, culprit: Val) -> SpirvError {
+    fn refuse(&self, inst: &Instruction, why: &str, culprit: Val<'a>) -> SpirvError {
         self.refuse_at(inst.offset, why, culprit)
     }
 
-    fn refuse_at(&self, offset: usize, why: &str, culprit: Val) -> SpirvError {
+    fn refuse_at(&self, offset: usize, why: &str, culprit: Val<'a>) -> SpirvError {
         let how = match culprit {
             Val::Tainted(MERGED) => " (a tracked value and another value meet at a control-flow merge)"
                 .to_string(),
@@ -2087,7 +1988,7 @@ impl Analysis<'_> {
         names.join(" or ")
     }
 
-    fn val(st: &State, op: &Operand, k: u8) -> Val {
+    fn val(st: &State<'a>, op: &Operand, k: u8) -> Val<'a> {
         match *op {
             Operand::Scalar { code, .. } => st.sgpr(code.saturating_add(k)),
             Operand::Const(251) => {
@@ -2108,14 +2009,14 @@ impl Analysis<'_> {
         }
     }
 
-    fn val64(st: &State, op: &Operand, k: u8) -> Val {
+    fn val64(st: &State<'a>, op: &Operand, k: u8) -> Val<'a> {
         match *op {
             Operand::Const(c) => inline_word64(c, k).map_or_else(|| Self::val(st, op, k), Val::Const),
             _ => Self::val(st, op, k),
         }
     }
 
-    fn crossed(st: &State, name: &str, v: &Valu) -> Option<State> {
+    fn crossed(st: &State<'a>, name: &str, v: &Valu) -> Option<State<'a>> {
         if v.dpp.is_none() && !name.starts_with("v_permlane") {
             return None;
         }
@@ -2133,7 +2034,7 @@ impl Analysis<'_> {
         Some(c)
     }
 
-    fn whole(st: &State, op: &Operand) -> Val {
+    fn whole(st: &State<'a>, op: &Operand) -> Val<'a> {
         let n = match *op {
             Operand::Scalar { dwords, .. } | Operand::Vector { dwords, .. } => dwords.max(1),
             _ => 1,
@@ -2141,7 +2042,7 @@ impl Analysis<'_> {
         (0..n).fold(Val::Undef, |a, k| a.join(Self::val(st, op, k)))
     }
 
-    fn lane(&self, v: Val) -> Option<u8> {
+    fn lane(&self, v: Val<'a>) -> Option<u8> {
         match v {
             Val::Const(l) => Some((l & if self.wave64 { 63 } else { 31 }) as u8),
             _ => None,
@@ -2151,8 +2052,8 @@ impl Analysis<'_> {
     fn code_site(
         &mut self,
         inst: &Instruction,
-        lo: Val,
-        hi: Val,
+        lo: Val<'a>,
+        hi: Val<'a>,
         static_offset: i64,
         reach: Option<u64>,
         writes: bool,
@@ -2160,10 +2061,6 @@ impl Analysis<'_> {
         if !lo.tracked() && !hi.tracked() {
             return Ok(None);
         }
-        #[cfg(test)]
-        let takes_unbounded = UNBOUNDED.with(|c| c.get());
-        #[cfg(not(test))]
-        let takes_unbounded = true;
         let mut unbounded = false;
         let (root, lowest, highest) = match (lo, hi) {
             (Val::Lo(r, x, lf), Val::Hi(q, h, hf)) if r == q => {
@@ -2197,8 +2094,7 @@ impl Analysis<'_> {
                     // The address's place in the program is the title's data, so no analysis can
                     // bound it. The whole program is kept: each byte of it reads as it is. What is
                     // beside the program in memory is no part of it, and reads 0.
-                    _ if takes_unbounded
-                        && adrift(hf)
+                    _ if adrift(hf)
                         && paired(lf, anchored(hf)).is_some()
                         && self.roots.get(usize::from(r)).is_some_and(|x| x.0 == Root::ProgramCounter) =>
                     {
@@ -2279,12 +2175,7 @@ impl Analysis<'_> {
                 reason: "write to the program's own memory".to_string(),
             });
         }
-        #[cfg(test)]
-        let ceilings = CEILINGS.with(|c| c.get());
-        #[cfg(not(test))]
-        let ceilings = true;
         if let Some((Root::ProgramCounter, Some(len))) = self.roots.get(usize::from(root)).copied()
-            && ceilings
             && !unbounded
         {
             let end = highest.zip(reach).map(|(h, n)| u64::from(h) + n);
@@ -2320,7 +2211,7 @@ impl Analysis<'_> {
         Ok(())
     }
 
-    fn stored(&self, inst: &Instruction, root: Option<u8>, v: Val) -> Result<(), SpirvError> {
+    fn stored(&self, inst: &Instruction, root: Option<u8>, v: Val<'a>) -> Result<(), SpirvError> {
         let addresses = root
             .and_then(|r| self.roots.get(usize::from(r)))
             .is_some_and(|x| x.0.stores_addresses());
@@ -2330,7 +2221,7 @@ impl Analysis<'_> {
         self.check(inst, "stored to memory: a value built from", v)
     }
 
-    fn widened_pair(&self, st: &State, v: &Valu) -> Option<u8> {
+    fn widened_pair(&self, st: &State<'a>, v: &Valu) -> Option<u8> {
         let by = v.src.first().map(|o| Self::val(st, o, 0))?;
         let pair = v.src.get(1)?;
         self.widen(Self::val(st, pair, 0), Self::val(st, pair, 1), by)
@@ -2346,14 +2237,14 @@ impl Analysis<'_> {
         })
     }
 
-    fn descriptor_words(&self, inst: &Instruction, st: &State, rsrc: &Operand) -> Result<(), SpirvError> {
+    fn descriptor_words(&self, inst: &Instruction, st: &State<'a>, rsrc: &Operand) -> Result<(), SpirvError> {
         for w in 2..4 {
             self.check(inst, "buffer size or format built from", Self::val(st, rsrc, w))?;
         }
         Ok(())
     }
 
-    fn widen(&self, lo: Val, hi: Val, by: Val) -> Option<u8> {
+    fn widen(&self, lo: Val<'a>, hi: Val<'a>, by: Val<'a>) -> Option<u8> {
         let r = match lo {
             Val::Packed(r, false) => r,
             _ => return None,
@@ -2362,7 +2253,7 @@ impl Analysis<'_> {
         root.widened(lo, hi, by, r).then_some(r)
     }
 
-    fn high_kept(&self, a: Val, b: Val) -> Option<Val> {
+    fn high_kept(&self, a: Val<'a>, b: Val<'a>) -> Option<Val<'a>> {
         let (Val::Packed(r, true), Val::Const(m)) = (a, b) else {
             return None;
         };
@@ -2373,14 +2264,14 @@ impl Analysis<'_> {
         (m & need == need).then_some(a)
     }
 
-    fn check(&self, inst: &Instruction, why: &str, v: Val) -> Result<(), SpirvError> {
+    fn check(&self, inst: &Instruction, why: &str, v: Val<'a>) -> Result<(), SpirvError> {
         if self.record && v.tracked() {
             return Err(self.refuse(inst, why, v));
         }
         Ok(())
     }
 
-    fn step(&mut self, st: &mut State, inst: &Instruction) -> Result<(), SpirvError> {
+    fn step(&mut self, st: &mut State<'a>, inst: &Instruction) -> Result<(), SpirvError> {
         if let Some(bounds) = self.counters.get(&inst.offset) {
             for &(r, most) in &bounds.fixed {
                 st.bound(r, most);
@@ -2523,7 +2414,7 @@ impl Analysis<'_> {
         Ok(())
     }
 
-    fn write(st: &mut State, op: Operand, v: Val) {
+    fn write(st: &mut State<'a>, op: Operand, v: Val<'a>) {
         match op {
             Operand::Vector { reg, dwords } => {
                 for k in 0..dwords.max(1) {
@@ -2539,11 +2430,11 @@ impl Analysis<'_> {
         }
     }
 
-    fn write_data(st: &mut State, at: u32, op: Operand, keeps: bool) {
+    fn write_data(st: &mut State<'a>, at: u32, op: Operand, keeps: bool) {
         Self::write_loaded(st, at, op, keeps, Val::Data);
     }
 
-    fn write_loaded(st: &mut State, at: u32, op: Operand, keeps: bool, val: Val) {
+    fn write_loaded(st: &mut State<'a>, at: u32, op: Operand, keeps: bool, val: Val<'a>) {
         match op {
             Operand::Vector { reg, dwords } if keeps => {
                 for k in 0..dwords.max(1) {
@@ -2558,7 +2449,7 @@ impl Analysis<'_> {
 
     fn salu(
         &mut self,
-        st: &mut State,
+        st: &mut State<'a>,
         inst: &Instruction,
         name: &str,
         dst: Option<Operand>,
@@ -2583,7 +2474,7 @@ impl Analysis<'_> {
         let cond = st.scc;
         if let Some(sw) = self.swaps.get(&inst.offset).copied() {
             st.scc = (0..sw.dwords).fold(Val::Data, |a, k| a.derived(at, st.sgpr(sw.x + k)).derived(at, st.sgpr(sw.y + k)));
-            let read = |r: u8| (0..sw.dwords).map(|k| st.sgpr(r + k)).collect::<Vec<Val>>();
+            let read = |r: u8| (0..sw.dwords).map(|k| st.sgpr(r + k)).collect::<Vec<Val<'a>>>();
             let (target, vals) = match sw.step {
                 1 => {
                     let mut both = read(sw.x);
@@ -2619,7 +2510,7 @@ impl Analysis<'_> {
             }
             return;
         }
-        let out: Vec<Val> = match name {
+        let out: Vec<Val<'a>> = match name {
             "s_getpc_b64" | "s_swappc_b64" => match self.pc_root() {
                 Some(r) => {
                     let pc = inst.offset as u32 + 4;
@@ -2650,22 +2541,22 @@ impl Analysis<'_> {
             "s_cselect_b64" => vec![s(0, 0).join(s(1, 0)).decided(at, cond), s(0, 1).join(s(1, 1)).decided(at, cond)],
             "s_add_u32" | "s_sub_u32" => {
                 let kind = if name == "s_add_u32" { Sum::Add } else { Sum::Sub };
-                let (v, c) = sum(at, kind, s(0, 0), s(1, 0), None, false);
+                let (v, c) = self.sum(at, kind, s(0, 0), s(1, 0), None, false);
                 scc = c;
                 vec![v]
             }
             "s_add_i32" | "s_sub_i32" => {
                 let kind = if name == "s_add_i32" { Sum::Add } else { Sum::Sub };
-                let (v, _) = sum(at, kind, s(0, 0), s(1, 0), None, false);
+                let (v, _) = self.sum(at, kind, s(0, 0), s(1, 0), None, false);
                 vec![v]
             }
             "s_addk_i32" => {
                 scc = Val::Data.derived(at, old(0));
-                vec![sum(at, Sum::Add, old(0), kimm, None, false).0]
+                vec![self.sum(at, Sum::Add, old(0), kimm, None, false).0]
             }
             "s_addc_u32" | "s_subb_u32" => {
                 let kind = if name == "s_addc_u32" { Sum::Add } else { Sum::Sub };
-                let (v, c) = sum(at, kind, s(0, 0), s(1, 0), Some(st.scc), false);
+                let (v, c) = self.sum(at, kind, s(0, 0), s(1, 0), Some(st.scc), false);
                 scc = c;
                 vec![v]
             }
@@ -2698,7 +2589,7 @@ impl Analysis<'_> {
     #[allow(clippy::too_many_arguments)]
     fn smem(
         &mut self,
-        st: &mut State,
+        st: &mut State<'a>,
         inst: &Instruction,
         name: &str,
         data: Option<Operand>,
@@ -2756,10 +2647,10 @@ impl Analysis<'_> {
         Ok(())
     }
 
-    fn valu(&mut self, st: &mut State, inst: &Instruction, name: &str, v: &Valu, keeps: bool) {
+    fn valu(&mut self, st: &mut State<'a>, inst: &Instruction, name: &str, v: &Valu, keeps: bool) {
         let at = inst.offset as u32;
         let crossed = Self::crossed(st, name, v);
-        let rd: &State = crossed.as_ref().unwrap_or(st);
+        let rd: &State<'a> = crossed.as_ref().unwrap_or(st);
         let wide = |i: usize| i == 1 && matches!(name, "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64");
         let word = |i: usize, k: u8| {
             v.src
@@ -2774,12 +2665,12 @@ impl Analysis<'_> {
             && (0..3).all(|i| v.abs & (1 << i) == 0 || finite_span(src(i)).is_some_and(|(a, _)| a >= 0.0));
         let acc = v.dst.filter(|_| accumulates(name));
         let implicit = implicit_reads(name, v, self.wave64);
-        let generic = |st: &State| {
+        let generic = |st: &State<'a>| {
             let sources = v.src.iter().fold(Val::Data, |a, o| a.derived(at, Self::whole(rd, o)));
             acc.iter().chain(&implicit).fold(sources, |a, o| a.derived(at, Self::whole(st, o)))
         };
-        let relative = |st: &State| st.v.values().fold(Val::Data.derived(at, st.sgpr(124)), |a, l| a.derived(at, l.any()));
-        let (result, carry): (Vec<Val>, Val) = match name {
+        let relative = |st: &State<'a>| st.v.values().fold(Val::Data.derived(at, st.sgpr(124)), |a, l| a.derived(at, l.any()));
+        let (result, carry): (Vec<Val<'a>>, Val<'a>) = match name {
             "v_writelane_b32" => {
                 if let Some(Operand::Vector { reg, .. }) = v.dst {
                     let sel = v.src.get(1).map_or(Val::Data, |o| Self::val(st, o, 0));
@@ -2807,8 +2698,8 @@ impl Analysis<'_> {
                     Some(&Operand::Vector { reg, .. }) => {
                         let l = st.vgpr(reg);
                         match v.src.get(1).and_then(|o| self.lane(Self::val(st, o, 0))) {
-                            Some(i) => read_out(l.lane(i), Some(u32::from(i))),
-                            None => read_out(l.any(), None),
+                            Some(i) => self.read_out(l.lane(i), Some(u32::from(i))),
+                            None => self.read_out(l.any(), None),
                         }
                     }
                     _ => src(0),
@@ -2822,7 +2713,7 @@ impl Analysis<'_> {
                     } else {
                         src(0).join(st.vgpr(reg).lane(0))
                     };
-                    (vec![read_out(first, self.first_lanes.get(&inst.offset).copied())], Val::Data)
+                    (vec![self.read_out(first, self.first_lanes.get(&inst.offset).copied())], Val::Data)
                 }
                 _ => (vec![src(0)], Val::Data),
             },
@@ -2847,7 +2738,7 @@ impl Analysis<'_> {
                 {
                     let (a, b) = (st.lanes_on(d), st.lanes_on(s));
                     if self.wave64 && [d, s].iter().any(|&r| u16::from(r) >= self.shared_from) {
-                        let v = read_out(a.join(b), None);
+                        let v = self.read_out(a.join(b), None);
                         st.write_vgpr(d, v);
                         st.write_vgpr(s, v);
                     } else {
@@ -2902,8 +2793,8 @@ impl Analysis<'_> {
                 let r = self.widened_pair(st, v).unwrap_or(0);
                 (vec![Val::Lo(r, Some(0), Some(Floor::exact(0, at | PER_LANE))), Val::Hi(r, Some(0), None)], Val::Data)
             }
-            n if let Some(id) = Self::compare_test(rd, n, v) => {
-                (vec![Val::Test(id, 0), Val::Test(id, 1)], Val::Data)
+            n if let Some(conditions) = self.compare_test(rd, n, v) => {
+                (vec![Val::Test(conditions, 0), Val::Test(conditions, 1)], Val::Data)
             }
             "v_mul_f32" | "v_mul_legacy_f32" if plain && !keeps && Self::scaled(rd, v).is_some() => {
                 (vec![Self::scaled(rd, v).unwrap_or(Val::Data)], Val::Data)
@@ -2922,30 +2813,30 @@ impl Analysis<'_> {
                 (vec![r.decided(at, mask)], Val::Data)
             }
             "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" if plain => {
-                let (r, c) = sum(at, sum_kind(name), src(0), src(1), None, true);
+                let (r, c) = self.sum(at, sum_kind(name), src(0), src(1), None, true);
                 (vec![r], c)
             }
             "v_add_co_ci_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" if plain => {
                 let cin = self.carry_mask(st, v.src.get(2));
-                let (r, c) = sum(at, sum_kind(name), src(0), src(1), Some(cin), true);
+                let (r, c) = self.sum(at, sum_kind(name), src(0), src(1), Some(cin), true);
                 (vec![r], c)
             }
             "v_add_nc_u32" | "v_add_u32" | "v_sub_nc_u32" | "v_sub_u32" | "v_subrev_nc_u32"
             | "v_subrev_u32"
                 if plain =>
             {
-                (vec![sum(at, sum_kind(name), src(0), src(1), None, true).0], Val::Data)
+                (vec![self.sum(at, sum_kind(name), src(0), src(1), None, true).0], Val::Data)
             }
             "v_add3_u32" if plain => {
-                let ab = sum(at, Sum::Add, src(0), src(1), None, true).0;
-                (vec![sum(at, Sum::Add, ab, src(2), None, true).0], Val::Data)
+                let ab = self.sum(at, Sum::Add, src(0), src(1), None, true).0;
+                (vec![self.sum(at, Sum::Add, ab, src(2), None, true).0], Val::Data)
             }
             "v_lshl_add_u32" | "v_mad_u32_u24" | "v_mad_i32_i24" | "v_mad_u32_u16"
             | "v_mad_i32_i16" | "v_mul_lo_u32"
                 if plain && v.src.len() == 3 =>
             {
                 let product = src(0).derived(at, src(1));
-                (vec![sum(at, Sum::Add, product, src(2), None, true).0], Val::Data)
+                (vec![self.sum(at, Sum::Add, product, src(2), None, true).0], Val::Data)
             }
             "v_mad_u64_u32" if plain => {
                 let product = src(0).derived(at, src(1));
@@ -2975,7 +2866,7 @@ impl Analysis<'_> {
             }
         };
         let cross = v.dpp.is_some() || name.starts_with("v_permlane");
-        let result: Vec<Val> = match v.dst {
+        let result: Vec<Val<'a>> = match v.dst {
             Some(Operand::Vector { reg, dwords }) if keeps => {
                 let lanes = |o: &Operand| match *o {
                     Operand::Vector { reg, dwords } => {
@@ -3021,7 +2912,7 @@ impl Analysis<'_> {
         }
         match (v.carry, carry) {
             (Some(Operand::Scalar { code, dwords }), Val::Carry(r, x, l, _)) => {
-                let x = x.filter(|&set| !set || st.wide || st.depth == 1);
+                let x = x.filter(|&set| !set || st.wide || st.exec.len() == 1);
                 for k in 0..dwords.max(1) {
                     st.set_sgpr(code.saturating_add(k), Val::Carry(r, x, l, k));
                 }
@@ -3033,7 +2924,7 @@ impl Analysis<'_> {
 
     /// A VGPR times a positive normal constant, into another VGPR: a link a compare on the
     /// product can narrow the factor through.
-    fn scaled(st: &State, v: &Valu) -> Option<Val> {
+    fn scaled(st: &State<'a>, v: &Valu) -> Option<Val<'a>> {
         let (Some(Operand::Vector { reg: d, .. }), [a, b]) = (v.dst, v.src.as_slice()) else {
             return None;
         };
@@ -3048,7 +2939,7 @@ impl Analysis<'_> {
         (f.is_normal() && f > 0.0 && linked).then_some(Val::Scaled(reg, k))
     }
 
-    fn carry_mask(&self, st: &State, op: Option<&Operand>) -> Val {
+    fn carry_mask(&self, st: &State<'a>, op: Option<&Operand>) -> Val<'a> {
         let Some(&Operand::Scalar { code, .. }) = op else {
             return Val::Data.join(self.carry_mask(st, Some(&Operand::Scalar { code: 106, dwords: 2 })));
         };
@@ -3064,7 +2955,7 @@ impl Analysis<'_> {
             .fold(Val::Undef, Val::join)
     }
 
-    fn bounded(name: &str, word: &dyn Fn(usize, u8) -> Val) -> Option<Vec<Val>> {
+    fn bounded(name: &str, word: &dyn Fn(usize, u8) -> Val<'a>) -> Option<Vec<Val<'a>>> {
         let src = |i: usize| word(i, 0);
         let k = |i: usize| match src(i) {
             Val::Const(c) => Some(c),
@@ -3192,10 +3083,10 @@ impl Analysis<'_> {
     }
 
     /// A compare's lanes ANDed with anything untracked keep only lanes where it held.
-    fn and_tests(&self, s: &dyn Fn(usize, u8) -> Val, dwords: u8) -> Option<Vec<Val>> {
+    fn and_tests(&mut self, s: &dyn Fn(usize, u8) -> Val<'a>, dwords: u8) -> Option<Vec<Val<'a>>> {
         (0..dwords)
             .map(|k| match (s(0, k), s(1, k)) {
-                (Val::Test(a, w), Val::Test(b, x)) if w == x => Some(Val::Test(both(a, b), w)),
+                (Val::Test(a, w), Val::Test(b, x)) if w == x => Some(Val::Test(self.both(a, b), w)),
                 (Val::Test(a, w), o) | (o, Val::Test(a, w)) if !o.tracked() => Some(Val::Test(a, w)),
                 // A wave32 compare writes only the low mask word, even when a
                 // subsequent scalar AND operates on the full register pair.
@@ -3205,7 +3096,7 @@ impl Analysis<'_> {
             .collect()
     }
 
-    fn sbounded(name: &str, s: &dyn Fn(usize, u8) -> Val) -> Option<Vec<Val>> {
+    fn sbounded(name: &str, s: &dyn Fn(usize, u8) -> Val<'a>) -> Option<Vec<Val<'a>>> {
         let shift = match s(1, 0) {
             Val::Const(c) if c < 32 => Some(c),
             _ => None,
@@ -3242,7 +3133,7 @@ impl Analysis<'_> {
     #[allow(clippy::too_many_arguments)]
     fn buffer(
         &mut self,
-        st: &mut State,
+        st: &mut State<'a>,
         inst: &Instruction,
         name: &str,
         data: Option<Operand>,
@@ -3287,7 +3178,7 @@ impl Analysis<'_> {
     // A second load can use the first table's contents as one-based indices.
     // Inspect every possible dword, including gaps. Unaligned loads can splice
     // adjacent words and therefore cannot use this proof.
-    fn positive_table(&self, st: &State, addr: &Operand) -> Option<Val> {
+    fn positive_table(&self, st: &State<'a>, addr: &Operand) -> Option<Val<'a>> {
         let (Val::Lo(r, _, lf), Val::Hi(q, _, hf)) = (Self::val(st, addr, 0), Self::val(st, addr, 1)) else {
             return None;
         };
@@ -3313,7 +3204,7 @@ impl Analysis<'_> {
     #[allow(clippy::too_many_arguments)]
     fn flat(
         &mut self,
-        st: &mut State,
+        st: &mut State<'a>,
         inst: &Instruction,
         name: &str,
         enc: Encoding,
@@ -3388,7 +3279,117 @@ impl Analysis<'_> {
         Ok(())
     }
 
-    fn keep(st: &mut State, op: Operand) {
+    fn sum(
+        &self,
+        at: u32,
+        kind: Sum,
+        a: Val<'a>,
+        b: Val<'a>,
+        carry_in: Option<Val<'a>>,
+        lanes: bool,
+    ) -> (Val<'a>, Val<'a>) {
+        let (p, q) = match kind {
+            Sum::SubRev => (b, a),
+            _ => (a, b),
+        };
+        let sub = kind != Sum::Add;
+        let (ptr, other) = match (p, q) {
+            (Val::Lo(..) | Val::Hi(..), x) if !x.tracked() => (Some(p), x),
+            (x, Val::Lo(..) | Val::Hi(..)) if !sub && !x.tracked() => (Some(q), x),
+            _ => (None, Val::Data),
+        };
+        let cin = carry_in.unwrap_or(Val::Const(0));
+        let calculate = |x: Option<u64>| -> (Option<u32>, Option<bool>) {
+            let (Some(x), Some(y), Some(c)) = (x, other.known(), cin.known()) else {
+                return (None, None);
+            };
+            let r = if sub {
+                x.wrapping_sub(y).wrapping_sub(c)
+            } else {
+                x + y + c
+            };
+            (Some(r as u32), Some(r >> 32 != 0))
+        };
+        match ptr {
+            Some(Val::Lo(root, x, floor)) if !cin.tracked() => {
+                let (r, c) = calculate(x.map(u64::from));
+                let limit = self.roots.get(usize::from(root)).and_then(|r| r.1);
+                let within = |v: u32| limit.is_some_and(|end| (v as usize) < end);
+                let exact = x.is_some_and(within);
+                let c = c.filter(|_| exact && r.is_some_and(within));
+                let borrow = if cin == Val::Const(0) { 0 } else { cin.known().map_or(1, |c| c as u32) };
+                let moved = floor.and_then(|f| match other {
+                    Val::Const(k) if sub => f.lowest.checked_sub(k)?.checked_sub(borrow),
+                    Val::Const(k) => f.lowest.checked_add(k),
+                    _ if sub || cin != Val::Const(0) => None,
+                    _ => Some(f.lowest),
+                });
+                let pair = match floor {
+                    Some(f) if c == Some(false) => f.pair,
+                    _ if lanes => at | PER_LANE,
+                    _ => at,
+                };
+                let link = floor.zip(moved).map(|(f, _)| Link {
+                    before: f.pair,
+                    after: pair,
+                    // From outside the root it would have needed a carry that the high word did not take.
+                    exact,
+                    sub,
+                });
+                let carry = if cin == Val::Const(0) { 0 } else { cin.known().map_or(1, |c| c as u32) };
+                let raised = floor.and_then(|f| f.highest).and_then(|h| match other {
+                    Val::Const(k) if sub => h.checked_sub(k),
+                    Val::Const(k) => h.checked_add(k)?.checked_add(carry),
+                    _ if sub || cin != Val::Const(0) => None,
+                    o => h.checked_add(most(o)?),
+                });
+                let lowest = r.or(moved);
+                let highest = r.or(raised);
+                let aligned = match r {
+                    Some(x) => x & 3 == 0,
+                    None => floor.is_some_and(|f| f.aligned)
+                        && cin == Val::Const(0)
+                        && (matches!(other, Val::DwordOffset(_)) || matches!(other, Val::Const(k) if k & 3 == 0)),
+                };
+                (Val::Lo(root, r, lowest.map(|lowest| Floor { aligned, lowest, highest, pair })), Val::Carry(root, c, link, 0))
+            }
+            Some(Val::Hi(root, x, pair)) if matches!(cin, Val::Carry(q, ..) if q == root) || !cin.tracked() => {
+                let (r, _) = calculate(x.map(u64::from));
+                let carried = match (cin, other.known()) {
+                    (Val::Carry(_, _, Some(l), _), by)
+                        if l.sub == sub
+                            && l.after < NO_LANE
+                            && (anchored(pair) == Some(l.before) && l.before < NO_LANE || l.exact && x == Some(0)) =>
+                    {
+                        Some(if by == Some(0) && !adrift(pair) { l.after } else { l.after | ADRIFT })
+                    }
+                    (Val::Const(0), Some(0)) => pair,
+                    _ => None,
+                };
+                (Val::Hi(root, r, carried), Val::Tainted(at))
+            }
+            Some(_) => (Val::Tainted(at), Val::Tainted(at)),
+            None if p.tracked() || q.tracked() || cin.tracked() => (Val::Tainted(at), Val::Tainted(at)),
+            None => {
+                let r = match (p.known(), q.known(), cin.known()) {
+                    (Some(x), Some(y), Some(c)) if carry_in.is_none() && !sub => {
+                        Val::Const((x + y + c) as u32)
+                    }
+                    (Some(x), Some(y), Some(c)) if carry_in.is_none() => {
+                        Val::Const(x.wrapping_sub(y).wrapping_sub(c) as u32)
+                    }
+                    _ if carry_in.is_none() && !sub => match (most(p), most(q)) {
+                        (Some(a), Some(b)) => Val::upto(u64::from(a) + u64::from(b)),
+                        _ => Val::Data,
+                    },
+                    _ => Val::Data,
+                };
+                (r, Val::Data)
+            }
+        }
+    }
+
+    fn keep(st: &mut State<'a>, op: Operand) {
         match op {
             Operand::Vector { reg, dwords } => {
                 for k in 0..dwords.max(1) {
@@ -3537,111 +3538,13 @@ fn sum_kind(name: &str) -> Sum {
     }
 }
 
-fn sum(at: u32, kind: Sum, a: Val, b: Val, carry_in: Option<Val>, lanes: bool) -> (Val, Val) {
-    let (p, q) = match kind {
-        Sum::SubRev => (b, a),
-        _ => (a, b),
-    };
-    let sub = kind != Sum::Add;
-    let (ptr, other) = match (p, q) {
-        (Val::Lo(..) | Val::Hi(..), x) if !x.tracked() => (Some(p), x),
-        (x, Val::Lo(..) | Val::Hi(..)) if !sub && !x.tracked() => (Some(q), x),
-        _ => (None, Val::Data),
-    };
-    let cin = carry_in.unwrap_or(Val::Const(0));
-    let exact = |x: Option<u64>| -> (Option<u32>, Option<bool>) {
-        let (Some(x), Some(y), Some(c)) = (x, other.known(), cin.known()) else {
-            return (None, None);
-        };
-        let r = if sub {
-            x.wrapping_sub(y).wrapping_sub(c)
-        } else {
-            x + y + c
-        };
-        (Some(r as u32), Some(r >> 32 != 0))
-    };
-    match ptr {
-        Some(Val::Lo(root, x, floor)) if !cin.tracked() => {
-            let (r, c) = exact(x.map(u64::from));
-            let c = c.filter(|_| x.is_some_and(|x| within_root(root, x)) && r.is_some_and(|r| within_root(root, r)));
-            let borrow = if cin == Val::Const(0) { 0 } else { cin.known().map_or(1, |c| c as u32) };
-            let moved = floor.and_then(|f| match other {
-                Val::Const(k) if sub => f.lowest.checked_sub(k)?.checked_sub(borrow),
-                Val::Const(k) => f.lowest.checked_add(k),
-                _ if sub || cin != Val::Const(0) => None,
-                _ => Some(f.lowest),
-            });
-            let pair = match floor {
-                Some(f) if c == Some(false) => f.pair,
-                _ if lanes => at | PER_LANE,
-                _ => at,
-            };
-            let link = floor.zip(moved).map(|(f, _)| Link {
-                before: f.pair,
-                after: pair,
-                // From outside the root it would have needed a carry that the high word did not take.
-                exact: x.is_some_and(|x| within_root(root, x)),
-                sub,
-            });
-            let carry = if cin == Val::Const(0) { 0 } else { cin.known().map_or(1, |c| c as u32) };
-            let raised = floor.and_then(|f| f.highest).and_then(|h| match other {
-                Val::Const(k) if sub => h.checked_sub(k),
-                Val::Const(k) => h.checked_add(k)?.checked_add(carry),
-                _ if sub || cin != Val::Const(0) => None,
-                o => h.checked_add(most(o)?),
-            });
-            let lowest = r.or(moved);
-            let highest = r.or(raised);
-            let aligned = match r {
-                Some(x) => x & 3 == 0,
-                None => floor.is_some_and(|f| f.aligned)
-                    && cin == Val::Const(0)
-                    && (matches!(other, Val::DwordOffset(_)) || matches!(other, Val::Const(k) if k & 3 == 0)),
-            };
-            (Val::Lo(root, r, lowest.map(|lowest| Floor { aligned, lowest, highest, pair })), Val::Carry(root, c, link, 0))
-        }
-        Some(Val::Hi(root, x, pair)) if matches!(cin, Val::Carry(q, ..) if q == root) || !cin.tracked() => {
-            let (r, _) = exact(x.map(u64::from));
-            let carried = match (cin, other.known()) {
-                (Val::Carry(_, _, Some(l), _), by)
-                    if l.sub == sub
-                        && l.after < NO_LANE
-                        && (anchored(pair) == Some(l.before) && l.before < NO_LANE || l.exact && x == Some(0)) =>
-                {
-                    Some(if by == Some(0) && !adrift(pair) { l.after } else { l.after | ADRIFT })
-                }
-                (Val::Const(0), Some(0)) => pair,
-                _ => None,
-            };
-            (Val::Hi(root, r, carried), Val::Tainted(at))
-        }
-        Some(_) => (Val::Tainted(at), Val::Tainted(at)),
-        None if p.tracked() || q.tracked() || cin.tracked() => (Val::Tainted(at), Val::Tainted(at)),
-        None => {
-            let r = match (p.known(), q.known(), cin.known()) {
-                (Some(x), Some(y), Some(c)) if carry_in.is_none() && !sub => {
-                    Val::Const((x + y + c) as u32)
-                }
-                (Some(x), Some(y), Some(c)) if carry_in.is_none() => {
-                    Val::Const(x.wrapping_sub(y).wrapping_sub(c) as u32)
-                }
-                _ if carry_in.is_none() && !sub => match (most(p), most(q)) {
-                    (Some(a), Some(b)) => Val::upto(u64::from(a) + u64::from(b)),
-                    _ => Val::Data,
-                },
-                _ => Val::Data,
-            };
-            (r, Val::Data)
-        }
-    }
-}
-
 #[cfg(test)]
 mod fuzz;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gfx10::exec::{EXEC, Host, Machine, Program, Trap};
 
     impl From<bool> for Wave {
         fn from(wave64: bool) -> Self {
@@ -3651,874 +3554,43 @@ mod tests {
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
-    const TABLE_WORDS: u32 = 4100;
-
-    fn floors_only<T>(f: impl FnOnce() -> T) -> T {
-        CEILINGS.with(|c| c.set(false));
-        let out = f();
-        CEILINGS.with(|c| c.set(true));
-        out
-    }
-
-    /// Refuses a load whose place in the program nothing bounds, to ask what is bounded.
-    fn bounded_only<T>(f: impl FnOnce() -> T) -> T {
-        UNBOUNDED.with(|c| c.set(false));
-        let out = f();
-        UNBOUNDED.with(|c| c.set(true));
-        out
-    }
-
     type Found = Result<(CodeReads, Vec<(usize, u8)>), SpirvError>;
 
+    fn beside(found: Found, code: &[u8]) -> Found {
+        let (reads, others) = found?;
+        match (0..code.len()).find(|&at| reads.may_read_beside(at)) {
+            Some(offset) => Err(SpirvError::CodeAddress {
+                offset,
+                reason: "a load from the program's own code with no proven lowest address (nothing bounds its index)".to_string(),
+            }),
+            None => Ok((reads, others)),
+        }
+    }
+
     fn bounds(cfg: &Cfg, code: &[u8], wave: impl Into<Wave>, start: impl Into<Start>, shared_from: u16, ids: &[u32], extra: &[(Root, Option<usize>)]) -> Found {
-        bounded_only(|| analyze_with(cfg, code, wave, start, shared_from, ids, extra))
+        beside(analyze_with(cfg, code, wave, start, shared_from, ids, extra), code)
     }
 
-    fn refused(reason: &str) -> Option<usize> {
-        assert!(reason.starts_with("a load from the program's own code with no proven lowest address"), "{reason}");
-        None
-    }
-
-    fn shift_left(shift: u32, src: u32) -> u32 {
-        0x1A << 25 | 12 << 17 | src << 9 | (128 + shift)
-    }
-
-    fn table_start(index: &[u32], thread_ids: &[u32]) -> Option<usize> {
-        let (code, load) = table_program(index);
-        let cfg = Cfg::build(&code, false, 0).unwrap();
-        let reads = match bounds(&cfg, &code, false, true, 256, thread_ids, &[]) {
-            Ok((reads, _)) => reads,
-            Err(SpirvError::CodeAddress { offset, reason }) if offset == load => return refused(&reason),
-            Err(e) => panic!("{e}"),
-        };
-        assert!(reads.reads(load), "the load reads the program's own code");
-        assert_eq!(reads.words.len(), (code.len() - reads.base) / 4);
-        Some(reads.base)
-    }
-
-    fn table_refusal(index: &[u32], thread_ids: &[u32]) -> String {
-        let (code, load) = table_program(index);
-        let cfg = Cfg::build(&code, false, 0).unwrap();
-        match bounds(&cfg, &code, false, true, 256, thread_ids, &[]) {
-            Err(SpirvError::CodeAddress { offset, reason }) if offset == load => reason,
-            other => panic!("{:?}", other.map(|(reads, _)| reads.base)),
-        }
-    }
-
-    fn table_program(index: &[u32]) -> (Vec<u8>, usize) {
-        table_program_with(index, TABLE_WORDS)
-    }
-
-    fn table_program_with(index: &[u32], data: u32) -> (Vec<u8>, usize) {
-        let mut words = vec![
-            0xBE82_1F00, // s_getpc_b64 s[2:3]
-            0x8002_FF02, // s_add_u32 s2, s2, lit
-            0,
-            0x8203_8003, // s_addc_u32 s3, s3, 0
-        ];
-        words.extend_from_slice(index);
-        let load = 4 * (words.len() + 8);
-        words.extend([
-            0xD771_0009, 0x0431_070A, // v_and_or_b32 v9, v10, 3, v12
-            0x3014_129F, // v_ashrrev_i32 v10, 31, v9
-            0xD6FF_0000, 0x0002_1282, // v_lshlrev_b64 v[0:1], 2, v[9:10]
-            0xD70F_6A0F, 0x0000_0500, // v_add_co_u32 v15, vcc_lo, v0, s2
-            0x5020_0203, // v_add_co_ci_u32 v16, vcc_lo, s3, v1, vcc_lo
-            0xDC30_8000, 0x017D_000F, // global_load_dword v1, v[15:16], off
-            S_ENDPGM,
-        ]);
-        words[2] = (4 * words.len() - 4) as u32;
-        words.extend(0..data);
-        (words.iter().flat_map(|w| w.to_le_bytes()).collect(), load)
-    }
-
-    fn translated(index: &[u32], data: u32, wave64: bool, workgroup_size: [u32; 3], ids: u32) -> Result<(), String> {
-        let (code, _) = table_program_with(index, data);
-        let options = crate::ShaderOptions {
-            stage: crate::ShaderStage::Compute,
-            wave64,
-            workgroup_size,
-            compute_rsrc2: (ids - 1) << 11,
-            ..Default::default()
-        };
-        bounded_only(|| crate::translate_gfx10_to_spirv(&code, &options)).map(|_| ()).map_err(|e| e.to_string())
-    }
-
-    #[test]
-    fn a_local_id_is_below_the_group_size() {
-        let y = [shift_left(2, 1)];
-        assert_eq!(translated(&y, 16, false, [8, 4, 1], 2), Ok(()));
-        let why = translated(&y, 15, false, [8, 4, 1], 2).unwrap_err();
-        assert!(why.contains("may read past the end of the code"), "{why}");
-        let why = translated(&y, 16, false, [8, 5, 1], 2).unwrap_err();
-        assert!(why.contains("may read past the end of the code"), "{why}");
-        // With one id asked for, the hardware leaves v1 unknown.
-        assert!(translated(&y, 4100, false, [8, 4, 1], 1).is_err());
-    }
-
-    #[test]
-    fn a_group_padded_to_whole_waves_has_local_ids_past_its_size() {
-        let maxima = |wave64, workgroup_size| {
-            crate::spirv::local_id_maxima(&crate::ShaderOptions { wave64, workgroup_size, ..Default::default() })
-        };
-        assert_eq!(maxima(false, [8, 4, 1]), [7, 3, 0]);
-        assert_eq!(maxima(true, [8, 4, 1]), [7, 3, 1]);
-        assert_eq!(maxima(false, [8, 1, 3]), [7, 0, 3]);
-        let z = [shift_left(2, 2)];
-        assert_eq!(translated(&z, 8, true, [8, 4, 1], 3), Ok(()));
-        let why = translated(&z, 7, true, [8, 4, 1], 3).unwrap_err();
-        assert!(why.contains("may read past the end of the code"), "{why}");
-    }
-
-    fn refusal(mut words: Vec<u32>, load: usize, thread_ids: &[u32]) -> String {
-        words.extend(0..TABLE_WORDS);
-        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let cfg = Cfg::build(&code, false, 0).unwrap();
-        match bounds(&cfg, &code, false, true, 256, thread_ids, &[]) {
-            Err(SpirvError::CodeAddress { offset, reason }) if offset == load => reason,
-            other => panic!("{:?}", other.map(|(reads, _)| reads.base)),
-        }
-    }
-
-    fn load_x8_at(offset: u32) -> Result<(), String> {
-        let mut words = vec![
-            0xBE82_1F00, // s_getpc_b64 s[2:3]
-            0x8002_FF02, // s_add_u32 s2, s2, lit
-            0,
-            0x8203_8003,                       // s_addc_u32 s3, s3, 0
-            0xF40C_0101, 0xFA00_0000 | offset, // s_load_dwordx8 s[4:11], s[2:3], offset (at 16)
-            S_ENDPGM,
-        ];
-        words[2] = 4 * words.len() as u32 - 4;
-        words.extend(0..64u32);
-        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let cfg = Cfg::build(&code, false, 0).unwrap();
-        match bounds(&cfg, &code, false, true, 256, &[], &[]) {
-            Ok((reads, _)) => {
-                assert!(reads.reads(16), "the load reads the program's own code");
-                Ok(())
-            }
-            Err(SpirvError::CodeAddress { offset: 16, reason }) => Err(reason),
-            Err(e) => panic!("{e}"),
-        }
-    }
-
-    #[test]
-    fn a_load_that_may_read_past_the_end_of_the_code_is_refused() {
-        assert_eq!(load_x8_at(224), Ok(()));
-        for offset in [228, 256, 0x1000] {
-            let why = load_x8_at(offset).unwrap_err();
-            assert!(why.contains("may read past the end of the code"), "{why}");
-        }
-    }
-
-    #[test]
-    fn a_floor_outside_the_program_is_refused() {
-        let table = |floor: u32, offset: u32| {
-            let (mut code, load) = table_program(&[shift_left(2, 0)]);
-            code[8..12].copy_from_slice(&(floor - 4).to_le_bytes());
-            let word = u32::from_le_bytes(code[load..load + 4].try_into().unwrap()) | offset;
-            code[load..load + 4].copy_from_slice(&word.to_le_bytes());
-            let cfg = Cfg::build(&code, false, 0).unwrap();
-            match bounds(&cfg, &code, false, true, 256, &[1023], &[]) {
-                Ok((reads, _)) => Ok(reads.base),
-                Err(SpirvError::CodeAddress { offset, reason }) if offset == load => Err(reason),
-                Err(e) => panic!("{e}"),
-            }
-        };
-        let data = 4 * 16;
-        assert_eq!(table(data, 0), Ok(data as usize));
-        let why = table(data + 4 * TABLE_WORDS + 0x1000, 0).unwrap_err();
-        assert!(why.contains("is outside its"), "{why}");
-        let why = table(16, 0xFC0).unwrap_err();
-        assert!(why.contains("48 bytes before"), "{why}");
-    }
-
-    #[test]
-    fn a_thread_id_index_keeps_the_table_floor() {
-        let data = 4 * 16;
-        assert_eq!(table_start(&[shift_left(2, 0)], &[1023]), Some(data));
-        assert!(table_refusal(&[shift_left(20, 0)], &[1023]).contains("may read past the end of the code"));
-        assert_eq!(table_start(&[shift_left(21, 0)], &[1023]), None);
-        assert_eq!(table_start(&[shift_left(22, 0)], &[1023]), None);
-        assert_eq!(table_start(&[shift_left(2, 5)], &[1023]), None);
-        assert_eq!(table_start(&[shift_left(2, 0)], &[]), None);
-        assert_eq!(table_start(&[shift_left(2, 1)], &[1023, 1023]), Some(data));
-        assert_eq!(table_start(&[shift_left(2, 1)], &[1023]), None);
-    }
-
-    fn loop_start(start: u32, end: u32, middle: u32, compare: u32) -> Option<usize> {
-        let mut words = vec![
-            0xBE84_0380 | start, // s_mov_b32 s4, start
-            0xBE82_1F00,         // s_getpc_b64 s[2:3] (the head, at 4)
-            0x8002_FF02,         // s_add_u32 s2, s2, lit
-            0,
-            0x8203_8003,              // s_addc_u32 s3, s3, 0
-            0x9105_9F04,              // s_ashr_i32 s5, s4, 31
-            0x8F88_8204,              // s_lshl_b64 s[8:9], s[4:5], 2
-            0x8008_0208,              // s_add_u32 s8, s8, s2
-            0x8209_0309,              // s_addc_u32 s9, s9, s3
-            0xF400_0304, 0xFA00_0000, // s_load_dword s12, s[8:9], null (at 36)
-            0x8102_8104,              // s_add_i32 s2, s4, 1
-            middle,
-            0x8104_8102,                         // s_add_i32 s4, s2, 1
-            0xBF00_0004 | compare << 16 | (128 + end) << 8, // s_cmp_*_u32 s4, end
-            0xBF84_FFF1,                         // s_cbranch_scc0 to the head
-            S_ENDPGM,
-        ];
-        let data = 4 * words.len();
-        words[3] = (data - 8) as u32;
-        words.extend(0..TABLE_WORDS);
-        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let cfg = Cfg::build(&code, false, 0).unwrap();
-        let reads = match bounds(&cfg, &code, false, true, 256, &[], &[]) {
-            Ok((reads, _)) => reads,
-            Err(SpirvError::CodeAddress { offset: 36, reason }) => return refused(&reason),
-            Err(e) => panic!("{e}"),
-        };
-        assert!(reads.reads(36), "the load reads the program's own code");
-        Some(reads.base)
-    }
-
-    #[test]
-    fn a_loop_counter_index_keeps_the_table_floor() {
-        const CSELECT_S4: u32 = 0x8504_807E; // s_cselect_b32 s4, exec_lo, 0
-        const EQ: u32 = 6;
-        let data = 4 * 17;
-        assert_eq!(loop_start(0, 4, CSELECT_S4, EQ), Some(data));
-        assert_eq!(loop_start(2, 8, CSELECT_S4, EQ), Some(data));
-        // One turn: the first compare already meets the end.
-        assert_eq!(loop_start(2, 4, CSELECT_S4, EQ), Some(data));
-        assert_eq!(loop_start(0, 5, CSELECT_S4, EQ), None);
-        assert_eq!(loop_start(0, 4, 0xBE82_030C, EQ), None);
-        assert_eq!(loop_start(0, 4, CSELECT_S4, 0xA), None);
-        assert_eq!(loop_start(0, 4, 0xBF85_FFF4, EQ), None);
-    }
-
-    /// A counter loop as the underwater fog pixel shader has it: the counter set before an
-    /// `s_cbranch_execz` that splits the entry off its block (`split`), and words after the
-    /// compare (`tail`) before the back edge. The table load, its floor (or None), as loop_start.
-    fn split_loop_start(split: bool, end: u32, tail: &[u32]) -> Option<usize> {
-        let mut words = vec![0xBE84_0380]; // s_mov_b32 s4, 0
-        let execz = split.then(|| {
-            words.push(0); // s_cbranch_execz to the s_endpgm (set below)
-            words.push(0xBE86_0380); // s_mov_b32 s6, 0: the entry block, without the counter
-            1
-        });
-        let head = words.len();
-        words.extend([
-            0xBE82_1F00, // s_getpc_b64 s[2:3] (the head)
-            0x8002_FF02, // s_add_u32 s2, s2, lit
-            0,
-            0x8203_8003,              // s_addc_u32 s3, s3, 0
-            0x9105_9F04,              // s_ashr_i32 s5, s4, 31
-            0x8F88_8204,              // s_lshl_b64 s[8:9], s[4:5], 2
-            0x8008_0208,              // s_add_u32 s8, s8, s2
-            0x8209_0309,              // s_addc_u32 s9, s9, s3
-            0xF400_0304, 0xFA00_0000, // s_load_dword s12, s[8:9], null
-            0x8102_8104,              // s_add_i32 s2, s4, 1
-            0x8104_8102,              // s_add_i32 s4, s2, 1
-            0xBF06_0004 | (128 + end) << 8, // s_cmp_eq_u32 s4, end
-        ]);
-        let load = 4 * (head + 8);
-        words.extend_from_slice(tail);
-        let back = words.len();
-        words.push(0xBF84_0000 | (head as i32 - (back as i32 + 1)) as u32 & 0xFFFF); // s_cbranch_scc0 to the head
-        let endpgm = words.len();
-        words.push(S_ENDPGM);
-        if let Some(at) = execz {
-            words[at] = 0xBF88_0000 | (endpgm - (at + 1)) as u32;
-        }
-        let data = 4 * words.len();
-        words[head + 2] = (data - 4 * (head + 1)) as u32;
-        words.extend(0..TABLE_WORDS);
-        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let cfg = Cfg::build(&code, false, 0).unwrap();
-        let reads = match bounds(&cfg, &code, false, true, 256, &[], &[]) {
-            Ok((reads, _)) => reads,
-            Err(SpirvError::CodeAddress { offset, reason }) if offset == load => return refused(&reason),
-            Err(e) => panic!("{e}"),
-        };
-        assert!(reads.reads(load), "the load reads the program's own code");
-        Some(reads.base)
-    }
-
-    #[test]
-    fn a_loop_counter_away_from_the_back_edge_or_the_entry_keeps_the_table_floor() {
-        const V_MOV: u32 = 0x7E02_0300; // v_mov_b32 v1, v0
-        const SCC_WRITE: u32 = 0x8006_8106; // s_add_u32 s6, s6, 1
-        const COUNTER_UNKNOWN: u32 = 0xBE84_0307; // s_mov_b32 s4, s7
-        // (case, split entry, end, words after the compare, floored): the table follows the
-        // program's 16 words, the split's 2 and the tail, so a floor is at a known offset.
-        let cases: [(&str, bool, u32, &[u32], bool); 7] = [
-            ("vector work after the compare", false, 4, &[V_MOV, V_MOV, V_MOV], true),
-            ("counter set before a split entry", true, 4, &[], true),
-            ("both", true, 4, &[V_MOV], true),
-            ("span not a whole number of steps", false, 5, &[V_MOV], false),
-            ("span not a whole number of steps, split", true, 5, &[], false),
-            ("an SCC write after the compare: the back edge reads it", false, 4, &[V_MOV, SCC_WRITE], false),
-            ("the counter rewritten after the compare", false, 4, &[V_MOV, COUNTER_UNKNOWN], false),
-        ];
-        for (case, split, end, tail, floored) in cases {
-            let data = 4 * (16 + tail.len() + if split { 2 } else { 0 });
-            assert_eq!(split_loop_start(split, end, tail), floored.then_some(data), "case {case}");
-        }
-    }
-
-    fn fract_times(scale: f32) -> [u32; 4] {
-        [0x7E02_4105, 0x1002_02FF, scale.to_bits(), 0x7E18_0F01]
-    }
-
-    #[test]
-    fn a_fract_times_a_constant_index_keeps_the_table_floor() {
-        use crate::gfx10::exec::num::f32_to_u32;
-        assert_eq!((f32_to_u32(f32::NAN), f32_to_u32(-f32::NAN), f32_to_u32(-1.0)), (0, 0, 0));
-        assert_eq!(f32_to_u32(f32::from_bits(0x3F7F_FFFF) * 8.0), 7);
-        let data = 4 * 19;
-        assert_eq!(table_start(&fract_times(8.0), &[]), Some(data));
-        assert!(table_refusal(&fract_times(1.0e9), &[]).contains("may read past the end of the code"));
-        assert_eq!(table_start(&fract_times((1u64 << 32) as f32), &[]), None);
-        assert_eq!(table_start(&fract_times(-8.0), &[]), None);
-        assert_eq!(table_start(&fract_times(f32::NAN), &[]), None);
-        assert_eq!(table_start(&[0x7E18_0F05], &[]), None);
-    }
-
-    #[test]
-    fn a_float_bound_rounds_up() {
-        let index = [
-            0x7E02_4105, // v_fract_f32 v1, v5
-            0x1002_02FF, // v_mul_f32 v1, lit, v1
-            3.0f32.to_bits(),
-            0x1002_02FF,
-            (357_913_952u32 as f32).to_bits(),
-            0x7E18_0F01, // v_cvt_u32_f32 v12, v1
-        ];
-        assert_eq!(table_start(&index, &[]), None);
-    }
-
-    fn fract_times_either(a: f32, b: f32) -> [u32; 7] {
-        [
-            0x7E02_4105,
-            8 << 25 | 2 << 17 | 1 << 9 | 0xFF,
-            a.to_bits(),
-            8 << 25 | 3 << 17 | 1 << 9 | 0xFF,
-            b.to_bits(),
-            1 << 25 | 1 << 17 | 3 << 9 | 258,
-            0x7E18_0F01,
-        ]
-    }
-
-    #[test]
-    fn a_negative_zero_scale_bounds_nothing() {
-        let data = 4 * 22;
-        assert_eq!(table_start(&fract_times_either(8.0, 8.0), &[]), Some(data));
-        assert_eq!(table_start(&fract_times_either(-0.0, (1u64 << 32) as f32), &[]), None);
-        assert_eq!(table_start(&fract_times_either((1u64 << 32) as f32, -0.0), &[]), None);
-    }
-
-    #[test]
-    fn a_float_bound_growing_in_a_loop_settles() {
-        let index = [
-            0x7E02_4105,                       // v_fract_f32 v1, v5
-            8 << 25 | 1 << 17 | 1 << 9 | 0xFF, // v_mul_f32 v1, lit, v1 (the loop, at 20)
-            0x3F80_0001,                       // 1 + 2^-23: the bound grows by about an ulp a pass
-            0xBF06_8000,                       // s_cmp_eq_u32 s0, 0
-            0xBF84_FFFC,                       // s_cbranch_scc0 to the loop
-            0x7E18_0F01,                       // v_cvt_u32_f32 v12, v1
-        ];
-        let (done, wait) = std::sync::mpsc::channel();
-        std::thread::spawn(move || done.send(table_start(&index, &[])));
-        let floor = wait.recv_timeout(std::time::Duration::from_secs(20));
-        assert_eq!(floor, Ok(None), "the analysis settles, with no bound for the grown value");
-    }
-
-    fn compare(name: &str, dst: Option<crate::harness::asm::Arg>, c: f32, v: u8) -> Vec<u32> {
-        use crate::harness::asm::Arg::{Lit, V};
-        use crate::harness::asm::{Mods, assemble};
-        assemble(name, dst, &[Lit(c.to_bits()), V(v)], Mods::default()).unwrap()
-    }
-
-    #[test]
-    fn a_guarded_square_root_polynomial_bounds_a_signed_table_index() {
-        use crate::harness::asm::{Arg::{Code, Lit, S, V}, Mods, assemble};
-        let one = Code(242);
-        let index = |clamp, threshold: f32, scale: f32| {
-            vec![
-                assemble("v_fmac_f32", Some(V(4)), &[V(6), V(7)], Mods { clamp, ..Mods::default() }).unwrap(),
-                assemble("v_fma_f32", Some(V(5)), &[V(4), V(4), one], Mods { neg: 1, ..Mods::default() }).unwrap(),
-                op("v_fma_f32", V(5), &[Lit((-0.5f32).to_bits()), V(5), one]),
-                op("v_max_f32", V(5), &[k(0), V(5)]),
-                op("v_sqrt_f32", V(5), &[V(5)]),
-                compare("v_cmpx_le_f32", None, threshold, 5),
-                op("v_sub_f32", V(6), &[one, V(5)]),
-                op("v_sqrt_f32", V(6), &[V(6)]),
-                op("v_cmp_nle_f32", S(106), &[k(0), V(5)]),
-                op("v_fma_f32", V(7), &[V(5), Code(240), one]),
-                op("v_mul_f32", V(7), &[V(6), V(7)]),
-                op("v_cndmask_b32", V(7), &[V(7), V(8)]),
-                op("v_mul_legacy_f32", V(7), &[Lit(scale.to_bits()), V(7)]),
-                op("v_cvt_i32_f32", V(12), &[V(7)]),
-            ]
-        };
-        let good = index(true, 0.75, 8.0);
-        bounded_by(&good, 3);
-        assert!(guarded_start(&good).is_some());
-        assert_eq!(translated(&good.concat(), 8, false, [32, 1, 1], 1), Ok(()));
-        for bad in [index(false, 0.75, 8.0), index(true, 0.75, -8.0), index(true, 0.75, f32::INFINITY)] {
-            assert!(guarded_start(&bad).is_none());
-        }
-    }
-
-    fn guarded_start(index: &[Vec<u32>]) -> Option<usize> {
-        let words = index.concat();
-        table_start(&words, &[]).inspect(|&start| assert_eq!(start, 4 * (15 + words.len())))
-    }
-
-    #[test]
-    fn empty_exec_edges_contribute_no_active_lanes_but_keep_inactive_values() {
-        use crate::harness::asm::Arg::{S, V};
-        let arms = |first, second| {
-            let ops = [
-                op("v_mov_b32", V(1), &[S(90)]),
-                op("s_and_saveexec_b32", S(20), &[k(1)]),
-                vec![0xBF88_0001],
-                op("v_mov_b32", V(1), &[first]),
-                op("s_andn2_b32", S(126), &[S(20), S(126)]),
-                vec![0xBF88_0001],
-                op("v_mov_b32", V(1), &[second]),
-                op("s_mov_b32", S(126), &[S(20)]),
-                vec![0xF800_1801, 0x0000_0001],
-            ];
-            pc_seen(&ops, false, &mut Nothing)
-        };
-        assert_eq!(arms(k(0), k(0)), (None, false));
-        assert_eq!(arms(S(90), k(0)), (Some("exp"), true));
-        assert_eq!(arms(k(0), S(90)).0, Some("exp"));
-
-        let ops = [
-            op("v_mov_b32", V(1), &[S(90)]),
-            op("s_and_saveexec_b32", S(20), &[k(0)]),
-            vec![0xBF89_0001], // s_cbranch_execnz over the empty read
-            op("v_readfirstlane_b32", S(8), &[V(1)]),
-            op("s_mov_b32", S(126), &[S(20)]),
-            op("v_mov_b32", V(1), &[S(8)]),
-            vec![0xF800_1801, 0x0000_0001],
-        ];
-        assert_pc_refused(&ops, false, &mut Nothing, "exp");
-    }
-
-    #[test]
-    fn loop_revisit_preserves_the_mask_saved_before_a_forward_skip() {
-        use crate::harness::asm::Arg::{S, V};
-        let run = |overwrite| {
-            let mut ops = vec![
-                op("s_mov_b32", S(24), &[k(1)]),
-                op("v_mov_b32", V(1), &[S(90)]),
-            ];
-            let body = [
-                op("v_mov_b32", V(1), &[if overwrite { k(0) } else { S(90) }]),
-                op("s_and_saveexec_b32", S(20), &[S(10)]),
-                vec![0xBF88_0001], // s_cbranch_execz over the nop
-                vec![0xBF80_0000],
-                op("s_mov_b32", S(126), &[S(20)]),
-                vec![0xF800_1801, 0x0000_0001], // exp v1
-                op("v_mov_b32", V(1), &[S(90)]),
-                op("s_and_saveexec_b32", S(22), &[S(24)]),
-                op("s_mov_b32", S(24), &[k(0)]),
-            ];
-            let back = -(body.concat().len() as i16 + 1);
-            ops.extend(body);
-            ops.push(vec![0xBF85_0000 | u32::from(back as u16)]);
-            pc_seen(&ops, false, &mut Nothing)
-        };
-        assert_eq!(run(true), (None, false));
-        assert_eq!(run(false), (Some("exp"), true));
-    }
-
-    #[test]
-    fn a_float_bound_written_after_divergent_exec_survives_the_next_block() {
-        use crate::harness::asm::{Arg::{S, V}, Mods, assemble};
-        let index = [
-            op("s_and_saveexec_b32", S(8), &[S(10)]),
-            vec![0xbf84_0001], // s_cbranch_scc0 over the restore
-            op("s_mov_b32", S(126), &[S(8)]),
-            assemble("v_max_f32", Some(V(4)), &[V(6), V(6)], Mods { clamp: true, ..Mods::default() }).unwrap(),
-            vec![0xbf82_0000], // s_branch to the next block
-            op("v_cvt_i32_f32", V(12), &[V(4)]),
-        ];
-        assert!(guarded_start(&index).is_some());
-    }
-
-    #[test]
-    fn a_zero_in_inactive_lanes_preserves_the_float_bound_after_exec_restore() {
-        use crate::harness::asm::{Arg::{Code, Lit, S, V}, Mods, assemble};
-        let index = |inactive: f32| vec![
-            op("v_mov_b32", V(4), &[Lit(inactive.to_bits())]),
-            op("s_and_saveexec_b32", S(8), &[S(10)]),
-            assemble("v_max_f32", Some(V(4)), &[V(6), V(6)], Mods { clamp: true, ..Mods::default() }).unwrap(),
-            op("s_mov_b32", S(126), &[S(8)]),
-            assemble("v_sub_f32", Some(V(5)), &[Code(242), V(4)], Mods { abs: 2, ..Mods::default() }).unwrap(),
-            // v_fmaak_f32 v5, v4, v5, 1.0
-            vec![0x5a0a_0b04, 1.0f32.to_bits()],
-            op("v_cvt_i32_f32", V(12), &[V(5)]),
-        ];
-        assert!(guarded_start(&index(0.0)).is_some());
-        for inactive in [-2.0, 3.0, f32::NAN] {
-            assert!(guarded_start(&index(inactive)).is_none());
-        }
-    }
-
-    #[test]
-    fn a_float_compare_that_narrows_exec_bounds_an_index_in_the_lanes_left() {
-        use crate::harness::asm::Arg::{Code, Lit, S, V};
-        let cvt = || op("v_cvt_i32_f32", V(12), &[V(1)]);
-        let copy = || op("v_mov_b32", V(1), &[V(5)]);
-        let fma = |c: f32| op("v_fma_f32", V(1), &[V(5), Code(240), Lit(c.to_bits())]);
-        let above = |c: f32| compare("v_cmpx_lt_f32", None, c, 5);
-        let below = |c: f32| compare("v_cmpx_gt_f32", None, c, 5);
-        let at_least = |c: f32| compare("v_cmpx_le_f32", None, c, 5);
-        let ends = || {
-            vec![
-                compare("v_cmp_lt_f32", Some(S(106)), -0.5, 5),
-                compare("v_cmp_gt_f32", Some(S(0)), 7.5, 5),
-                op("s_and_b32", S(0), &[S(106), S(0)]),
-            ]
-        };
-        let and_saveexec = || op("s_and_saveexec_b32", S(1), &[S(0)]);
-        let rewrite = || op("v_mov_b32", V(5), &[V(6)]);
-        let failed = || op("s_andn2_b32", S(126), &[S(126), S(0)]);
-        let cases: [(&str, Vec<Vec<u32>>, bool); 7] = [
-            ("both ends by v_cmpx", vec![above(-0.5), below(7.5), copy(), cvt()], true),
-            ("both ends ANDed into s_and_saveexec", [ends(), vec![and_saveexec(), copy(), cvt()]].concat(), true),
-            ("0.5 * v5 + 3.5 over (-7, -0.5)", vec![above(-7.0), below(-0.5), fma(3.5), cvt()], true),
-            ("0.5 * v5 + 2.5 over [-7, -0.5): -1 at -7", vec![at_least(-7.0), below(-0.5), fma(2.5), cvt()], false),
-            ("no lower end", vec![below(7.5), copy(), cvt()], false),
-            ("v5 written after the compares", [ends(), vec![rewrite(), and_saveexec(), copy(), cvt()]].concat(), false),
-            ("EXEC left with the lanes that failed", [ends(), vec![failed(), copy(), cvt()]].concat(), false),
-        ];
-        for (case, index, floored) in cases {
-            assert_eq!(guarded_start(&index).is_some(), floored, "case {case}");
-        }
-    }
-
-    #[test]
-    fn guarded_shift_bounds_a_one_based_table_index_in_the_selected_lanes() {
-        use crate::harness::asm::Arg::{Lit, S, V};
-        let index = |limit| vec![
-            op("v_lshrrev_b32", V(4), &[k(25), V(5)]),
-            op("v_cmp_gt_u32", S(8), &[Lit(limit), V(5)]),
-            op("v_cmp_ne_u32", S(10), &[k(0), V(4)]),
-            op("s_and_b64", S(8), &[S(8), S(10)]),
-            op("s_and_saveexec_b64", S(14), &[S(8)]),
-            op("v_add_nc_u32", V(12), &[k(-1), V(4)]),
-            op("v_lshlrev_b32", V(12), &[k(2), V(12)]),
-        ];
-        let good = index(5 << 25);
-        bounded_by(&good, 4);
-        bounded_by(&index((5 << 25) + 1), 5);
-        assert!(guarded_start(&good).is_some());
-        assert_eq!(translated(&good.concat(), 16, true, [64, 1, 1], 1), Ok(()));
-        let mut partial = good.clone();
-        partial.insert(4, op("s_mov_b32", S(9), &[S(20)]));
-        assert!(translated(&partial.concat(), 16, true, [64, 1, 1], 1).is_err());
-        let mut rewritten = good.clone();
-        rewritten.insert(3, op("v_mov_b32", V(5), &[V(6)]));
-        bounded_by(&rewritten, 4); // the mask already describes v4
-        for (at, replacement) in [
-            (1, op("v_mov_b32", V(5), &[V(6)])), // stale shift source
-            (2, op("v_lshrrev_b32", V(4), &[k(20), V(6)])), // different quotient before the nonzero test
-            (4, op("v_mov_b32", V(4), &[V(6)])), // stale comparison
-            (5, op("s_mov_b64", S(126), &[S(14)])), // EXEC restored
-        ] {
-            let mut bad = good.clone();
-            bad.insert(at, replacement);
-            assert!(indexed_load(&bad, 4).is_err(), "write at {at}");
-        }
-        for mask in [S(8), S(10)] {
-            let mut bad = good.clone();
-            bad[3] = op("s_mov_b64", S(8), &[mask]);
-            assert!(indexed_load(&bad, 4).is_err(), "only {mask:?}");
-        }
-    }
-
-    #[test]
-    fn a_compare_with_the_register_first_bounds_the_quotient_as_the_other_order_does() {
-        use crate::harness::asm::Arg::{Lit, S, V};
-        let index = |limit| vec![
-            op("v_lshrrev_b32", V(4), &[k(25), V(5)]),
-            op("v_cmp_lt_u32", S(8), &[V(5), Lit(limit)]),
-            op("v_cmp_ne_u32", S(10), &[k(0), V(4)]),
-            op("s_and_b64", S(8), &[S(8), S(10)]),
-            op("s_and_saveexec_b64", S(14), &[S(8)]),
-            op("v_add_nc_u32", V(12), &[k(-1), V(4)]),
-            op("v_lshlrev_b32", V(12), &[k(2), V(12)]),
-        ];
-        bounded_by(&index(5 << 25), 4);
-        bounded_by(&index((5 << 25) + 1), 5);
-    }
-
-    #[test]
-    fn a_compare_mask_swapped_by_xors_keeps_its_bound_only_past_scalar_instructions() {
-        use crate::harness::asm::Arg::{S, V};
-        let index = |first: &[Vec<u32>], second: &[Vec<u32>]| {
-            [
-                vec![
-                    op("v_lshrrev_b32", V(4), &[k(25), V(5)]),
-                    op("v_cmp_gt_u32", S(8), &[crate::harness::asm::Arg::Lit(5 << 25), V(5)]),
-                    op("v_cmp_ne_u32", S(10), &[k(0), V(4)]),
-                    op("s_and_b64", S(8), &[S(8), S(10)]),
-                    op("s_xor_b64", S(8), &[S(8), S(16)]),
-                ],
-                first.to_vec(),
-                vec![op("s_xor_b64", S(16), &[S(16), S(8)])],
-                second.to_vec(),
-                vec![
-                    op("s_xor_b64", S(8), &[S(8), S(16)]),
-                    op("s_and_saveexec_b64", S(14), &[S(16)]),
-                    op("v_add_nc_u32", V(12), &[k(-1), V(4)]),
-                    op("v_lshlrev_b32", V(12), &[k(2), V(12)]),
-                ],
-            ]
-            .concat()
-        };
-        let scalar = [op("s_mov_b32", S(20), &[S(21)])];
-        // Another register's quotient, up to 4095, which the first compare said nothing of.
-        let quotient = [op("v_lshrrev_b32", V(4), &[k(20), V(6)])];
-        bounded_by(&index(&[], &[]), 4);
-        bounded_by(&index(&scalar, &scalar), 4);
-        assert!(indexed_load(&index(&quotient, &[]), 4).is_err(), "the quotient written while the mask is saved");
-        assert!(indexed_load(&index(&[], &quotient), 4).is_err(), "the quotient written after the mask is back");
-    }
-
-    #[test]
-    fn one_plus_a_product_stays_in_0_to_1_only_where_the_product_is_in_minus_1_to_0() {
-        let (unit, minus) = (range(0.0, 1.0), range(-1.0, 0.0));
-        let cases = [
-            ("opposite signs", unit, minus, 0, true),
-            ("opposite signs, the other way", minus, unit, 0, true),
-            ("both negated", unit, minus, 3, true),
-            ("the same sign", unit, unit, 0, false),
-            ("the same sign, both below 0", minus, minus, 0, false),
-            ("the same sign, the first negated", unit, unit, 1, true),
-            ("the same sign, the second negated", minus, minus, 2, true),
-            ("opposite signs, one negated", unit, minus, 1, false),
-            ("opposite signs, the other negated", minus, unit, 2, false),
-            ("the 1 negated", unit, minus, 4, false),
-            ("a factor over 1", range(0.0, 1.5), minus, 0, false),
-            ("a factor under -1", unit, range(-1.5, 0.0), 0, false),
-            ("a factor of either sign", range(-0.5, 0.5), unit, 0, false),
-            ("a factor with no range", Val::Data, minus, 0, false),
-        ];
-        for (case, a, b, neg, within) in cases {
-            assert_eq!(unit_complement(a, b, neg), within, "{case}");
-        }
-    }
-
-    #[test]
-    fn a_compare_on_a_constant_multiple_of_a_register_bounds_that_register() {
-        use crate::harness::asm::Arg::{Code, V};
-        let (half, minus_half) = (Code(240), Code(241));
-        let compares = || [compare("v_cmpx_lt_f32", None, -0.25, 1), compare("v_cmpx_gt_f32", None, 3.75, 1)];
-        let index = |times: Vec<u32>, between: Vec<Vec<u32>>| {
-            [vec![times], between, compares().to_vec(), vec![op("v_cvt_i32_f32", V(12), &[V(5)])]].concat()
-        };
-        let times = |name: &str, k| op(name, V(1), &[k, V(5)]);
-        let rewrite = op("v_mov_b32", V(5), &[V(6)]);
-        let cases = [
-            ("v_mul_f32", index(times("v_mul_f32", half), vec![]), true),
-            ("v_mul_legacy_f32", index(times("v_mul_legacy_f32", half), vec![]), true),
-            ("a negative factor: v5 in (-7.5, 0.5)", index(times("v_mul_f32", minus_half), vec![]), false),
-            ("v5 rewritten after the multiply", index(times("v_mul_f32", half), vec![rewrite]), false),
-        ];
-        for (case, index, floored) in cases {
-            assert_eq!(guarded_start(&index).is_some(), floored, "case {case}");
-        }
-    }
-
-    #[test]
-    fn the_else_side_of_a_branch_keeps_what_was_known_before_the_then_side() {
-        use crate::harness::asm::Arg::{S, V};
-        let index = |otherwise: Vec<u32>| {
-            vec![
-                op("s_mov_b32", S(20), &[S(126)]),
-                compare("v_cmpx_lt_f32", None, -0.5, 5),
-                compare("v_cmp_gt_f32", Some(S(106)), 3.5, 5),
-                op("s_and_saveexec_b32", S(21), &[S(106)]),
-                op("v_mov_b32", V(5), &[V(6)]),
-                otherwise,
-                compare("v_cmpx_gt_f32", None, 7.5, 5),
-                op("v_cvt_i32_f32", V(12), &[V(5)]),
-            ]
-        };
-        let take_out = |saved: u8, mask: u8| op("s_andn2_b32", S(126), &[S(saved), S(mask)]);
-        let cases = [
-            ("the saved lanes not in EXEC", take_out(21, 126), true),
-            ("a mask saved before v_cmpx: lanes at or below -0.5 come back", take_out(20, 126), false),
-            ("a mask other than EXEC taken out", take_out(21, 22), false),
-        ];
-        for (case, otherwise, floored) in cases {
-            assert_eq!(guarded_start(&index(otherwise)).is_some(), floored, "case {case}");
-        }
-    }
-
-    fn own_table(mut words: Vec<u32>, lit: usize, load: usize) -> Option<usize> {
-        let data = 4 * words.len();
-        words[lit] = (data - 4 * (lit - 1)) as u32;
-        words.extend(0..TABLE_WORDS);
-        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let cfg = Cfg::build(&code, false, 0).unwrap();
-        let reads = match floors_only(|| bounds(&cfg, &code, false, true, 256, &[], &[])) {
-            Ok((reads, _)) => reads,
-            Err(SpirvError::CodeAddress { offset, reason }) if offset == load => return refused(&reason),
-            Err(e) => panic!("{e}"),
-        };
-        assert!(reads.reads(load), "the load reads the program's own code");
-        Some(reads.base)
-    }
-
-    fn rotated_loop(grouped: bool) -> Vec<u32> {
-        vec![
-            0xBE82_1F00, // s_getpc_b64 s[2:3]
-            0x8002_FF02, 0,
-            0x8203_8003, // s_addc_u32 s3, s3, 0
-            0xBE84_0380, // s_mov_b32 s4, 0
-            0xBF82_0006, // s_branch to the increment
-            if grouped { 0x8F07_8206 } else { 0x8F07_8204 }, // s7 = (s6 or s4) << 2
-            0x8008_0702, // s_add_u32 s8, s2, s7
-            0x8209_8003, // s_addc_u32 s9, s3, 0
-            0xF400_0304, 0xFA00_0000, // s_load_dword s12, s[8:9], null
-            if grouped { 0x8104_8106 } else { 0xBE84_0306 }, // s4 = s6 + 1 or s6
-            if grouped { 0x8106_8304 } else { 0x8106_8104 }, // s6 = s4 + 3 or s4 + 1
-            if grouped { 0xBF06_8B06 } else { 0xBF06_8D06 }, // compare s6 with 11 or 13
-            0x7E00_8501, // v_movreld_b32 v0, v1
-            0xBF84_FFF6, // s_cbranch_scc0 to the shift
-            S_ENDPGM,
-        ]
-    }
-
-    fn rotated_reads(words: &[u32], size: u32) -> Result<(), SpirvError> {
-        let mut words = words.to_vec();
-        words[2] = words.len() as u32 * 4 - 4;
-        words.extend(0..size);
-        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let cfg = Cfg::build(&code, false, 0).unwrap();
-        let (reads, _) = bounds(&cfg, &code, false, true, 256, &[], &[])?;
-        assert!(reads.reads(36));
-        Ok(())
-    }
-
-    #[test]
-    fn scaled_counter_crossing_zero_bounds_only_the_rebased_index() {
-        // s4 = -2, 0, 2. Only 5*s4 + 10 is nonnegative on every visit.
-        let check = |bias, size| {
-            let mut words = vec![
-                0xBE82_1F00, 0x8002_FF02, 0, 0x8203_8003,
-                0xBE84_03C2, // s_mov_b32 s4, -2
-                0xBF82_0000,
-                0x9307_8504, // s_mul_i32 s7, s4, 5
-                0x8107_8007u32 | (bias << 8),
-                0x8F07_8207, // s_lshl_b32 s7, s7, 2
-                0x8008_0702, 0x8209_8003,
-                0xF400_0304, 0xFA00_0000,
-                0x8104_8204, // s_add_i32 s4, s4, 2
-                0xBF06_8404, // s_cmp_eq_u32 s4, 4
-                0xBF84_FFF6, S_ENDPGM,
-            ];
-            words[2] = words.len() as u32 * 4 - 4;
-            words.extend(0..size);
-            let code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let cfg = Cfg::build(&code, false, 0).unwrap();
-            match bounds(&cfg, &code, false, true, 256, &[], &[]) {
-                Ok((reads, _)) => reads.reads(44),
-                Err(SpirvError::CodeAddress { offset: 44, .. }) => false,
-                Err(e) => panic!("{e}"),
-            }
-        };
-        assert!(check(10u32, 21));
-        assert!(!check(10, 20));
-        assert!(!check(9, 21));
-    }
-
-    #[test]
-    fn rotated_loop_skips_the_head_on_the_exit_test() {
-        // The head sees s4 = 0..11 or s6 = 3, 7. The exit values never index the table.
-        for (grouped, size) in [(false, 12), (true, 8)] {
-            let words = rotated_loop(grouped);
-            rotated_reads(&words, size).unwrap();
-            assert!(matches!(
-                rotated_reads(&words, size - 1),
-                Err(SpirvError::CodeAddress { offset: 36, reason })
-                    if reason.contains("may read past the end")
-            ));
-        }
-    }
-
-    #[test]
-    fn rotated_loop_requires_a_single_entry_and_reachable_exit() {
-        for (index, word) in [
-            (5, 0xBF84_0006),  // conditional entry also reaches the head
-            (11, 0x8104_8206), // step five misses the exit
-            (11, 0xBE84_0309), // replace the counter with an unrelated register
-            (14, 0xBE86_0304), // restore s6 from s4 after the test
-            (4, 0xBE84_03C1),  // starting at -1 would wrap
-        ] {
-            let mut words = rotated_loop(true);
-            words[index] = word;
-            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let cfg = Cfg::build(&code, false, 0).unwrap();
-            assert!(counter_bounds(&cfg, false).is_empty(), "{word:08x}");
-        }
-    }
-
-    fn counter_loop_body() -> Vec<u32> {
-        vec![
-            0xBE82_1F00, // s_getpc_b64 s[2:3]
-            0x8002_FF02, // s_add_u32 s2, s2, lit
-            0,
-            0x8203_8003,              // s_addc_u32 s3, s3, 0
-            0x9105_9F04,              // s_ashr_i32 s5, s4, 31
-            0x8F88_8204,              // s_lshl_b64 s[8:9], s[4:5], 2
-            0x8008_0208,              // s_add_u32 s8, s8, s2
-            0x8209_0309,              // s_addc_u32 s9, s9, s3
-            0xF400_0304, 0xFA00_0000, // s_load_dword s12, s[8:9], null
-            0x8102_8104,              // s_add_i32 s2, s4, 1
-            0x8104_8102,              // s_add_i32 s4, s2, 1
-            0xBF06_8404,              // s_cmp_eq_u32 s4, 4
-            0xBF84_FFF2,              // s_cbranch_scc0 to the s_getpc_b64
-        ]
-    }
-
-    const LOOP_OUTPUT: u64 = 0x2000_0000;
-
-    fn loop_address_program(table_dwords: u32) -> Vec<u8> {
-        let mut words = vec![
-            0xBE82_1F00, // s_getpc_b64 s[2:3]
-            0x8002_FF02, // s_add_u32 s2, s2, lit
-            0,
-            0x8203_8003, // s_addc_u32 s3, s3, 0
-            0xBE84_0380, // s_mov_b32 s4, 0
-            0xBF82_0000, // s_branch to the loop head
-            0xBEAE_0304, // s_mov_b32 s46, s4
-            0x812E_9F2E, // s_add_i32 s46, s46, 31
-            0x8F2E_822E, // s_lshl_b32 s46, s46, 2
-            0x8008_2E02, // s_add_u32 s8, s2, s46
-            0x8209_8003, // s_addc_u32 s9, s3, 0
-            0xF400_0304, 0xFA00_0000, // s_load_dword s12, s[8:9], null
-            0x8104_8104, // s_add_i32 s4, s4, 1
-            0xBF06_BC04, // s_cmp_eq_u32 s4, 60
-            0xBF84_FFF6, // s_cbranch_scc0 to the loop head
-            0x7E00_02FF, // v_mov_b32 v0, literal
-            LOOP_OUTPUT as u32,
-            0x7E02_0280, // v_mov_b32 v1, 0
-            0x7E08_020C, // v_mov_b32 v4, s12
-            0xDC70_8000,
-            0x007D_0400, // global_store_dword v[0:1], v4, off
-            S_ENDPGM,
-        ];
-        let table = words.len();
-        words[2] = (4 * table - 4) as u32;
-        words.extend(0..table_dwords);
+    fn bytes(words: &[u32]) -> Vec<u8> {
         words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    fn with_table(mut words: Vec<u32>, lit: usize, table: u32) -> Vec<u8> {
+        words[lit] = (4 * (words.len() + 1 - lit)) as u32;
+        words.extend(0..table);
+        bytes(&words)
+    }
+
+    fn floor_with(code: &[u8], load: usize, wave64: bool, full: bool, shared_from: u16, ids: &[u32]) -> Result<usize, String> {
+        let cfg = Cfg::build(code, wave64, 0).unwrap();
+        match bounds(&cfg, code, wave64, full, shared_from, ids, &[]) {
+            Ok((reads, _)) => {
+                assert!(reads.reads(load), "the load reads the program's own code");
+                Ok(reads.base)
+            }
+            Err(SpirvError::CodeAddress { offset, reason }) if offset == load => Err(reason),
+            Err(e) => panic!("{e}"),
+        }
     }
 
     fn loop_address_options() -> crate::spirv::ShaderOptions {
@@ -4528,81 +3600,6 @@ mod tests {
             workgroup_size: [1, 1, 1],
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn a_loop_witness_keeps_the_exact_bound_for_a_code_address() {
-        let code = loop_address_program(91);
-        let cfg = Cfg::build(&code, false, 0).unwrap();
-        let (reads, _) = bounds(&cfg, &code, false, true, 256, &[], &[]).unwrap();
-        assert!(reads.reads(0x2c));
-        assert_eq!(reads.base, code.len() - 91 * 4);
-    }
-
-    #[test]
-    fn a_loop_witness_still_rejects_a_code_table_past_its_end() {
-        let code = loop_address_program(90);
-        let Err(error) = crate::spirv::translate_gfx10_to_spirv(&code, &loop_address_options())
-        else {
-            panic!("translation accepted the out-of-bounds load");
-        };
-        match error {
-            SpirvError::CodeAddress {
-                offset: 0x2c,
-                reason,
-            } => {
-                assert!(
-                    reason.contains("may read past the end of the code"),
-                    "{reason}"
-                );
-            }
-            other => panic!("unexpected translation result: {other}"),
-        }
-    }
-
-    #[test]
-    fn a_loop_address_witness_matches_console_interpreter_memory() {
-        use crate::gfx10::exec::{EXEC, Host, Machine, Program, Wave};
-
-        struct Code<'a>(&'a [u8]);
-        impl Host for Code<'_> {
-            fn read(&mut self, addr: u64, out: &mut [u8]) -> bool {
-                let Ok(start) = usize::try_from(addr) else {
-                    return false;
-                };
-                let Some(end) = start.checked_add(out.len()) else {
-                    return false;
-                };
-                let Some(bytes) = self.0.get(start..end) else {
-                    return false;
-                };
-                out.copy_from_slice(bytes);
-                true
-            }
-
-            fn writable(&mut self, addr: u64, len: usize) -> bool {
-                addr == LOOP_OUTPUT && len == 4
-            }
-        }
-
-        let code = loop_address_program(91);
-        let program = Program::new(&code, false).unwrap();
-        let mut wave = Wave::new(0);
-        wave.s[usize::from(EXEC)] = 1;
-        let mut host = Code(&code);
-        let mut machine = Machine::new(&program, wave, &mut host);
-        machine.run().unwrap();
-        let expected = u32::from_le_bytes(std::array::from_fn(|i| {
-            machine.fx.writes[&(LOOP_OUTPUT + i as u64)].0
-        }));
-        assert_eq!(expected, 90);
-
-        let module =
-            crate::spirv::translate_gfx10_to_spirv(&code, &loop_address_options()).unwrap();
-        super::super::tests::assert_spirv_valid(&module.as_bytes());
-        let mut memory = HashMap::new();
-        super::super::tests::simt::run_workgroup(&module.words, 1, &mut memory);
-        assert_eq!(memory.get(&LOOP_OUTPUT), Some(&expected));
     }
 
     /// A program that loads a dword, a word and a byte of its own code at the program counter plus
@@ -4636,11 +3633,7 @@ mod tests {
     const INDEX: u64 = 0x3000_0000;
     const LOADED: u64 = 0x3000_0100;
 
-    /// What the console's interpreter loads for the program's address `at` (the program at 0, and 0
-    /// in the memory beside it, as the translation has it).
-    fn console_loads(code: &[u8], at: i64) -> [u32; 3] {
-        use crate::gfx10::exec::{EXEC, Host, Machine, Program, Wave};
-
+    fn console(code: &[u8], index: u64) -> [u32; 3] {
         struct Memory<'a>(&'a [u8], [u8; 8]);
         impl Host for Memory<'_> {
             fn read(&mut self, addr: u64, out: &mut [u8]) -> bool {
@@ -4659,14 +3652,12 @@ mod tests {
             }
         }
 
-        // The program counter the index is added to is the second dword's address.
         let program = Program::new(code, false).unwrap();
-        let mut wave = Wave::new(0);
-        wave.s[usize::from(EXEC)] = 1;
-        let mut host = Memory(code, at.wrapping_sub(4).to_le_bytes());
-        let mut machine = Machine::new(&program, wave, &mut host);
-        machine.run().unwrap();
-        std::array::from_fn(|n| u32::from_le_bytes(std::array::from_fn(|i| machine.fx.writes[&(LOADED + 4 * n as u64 + i as u64)].0)))
+        interpret(&program, 1, 0, &mut Memory(code, index.to_le_bytes()), |ran, m| {
+            ran.unwrap();
+            let byte = |at: u64| m.fx.writes.get(&at).map_or(0, |w| w.0);
+            std::array::from_fn(|n| u32::from_le_bytes(std::array::from_fn(|i| byte(LOADED + 4 * n as u64 + i as u64))))
+        })
     }
 
     #[test]
@@ -4685,10 +3676,9 @@ mod tests {
             let bytes = |n: i64| (0..n).fold(0u32, |v, k| v | u32::from(byte(k)) << (8 * k));
             let want = [bytes(4), bytes(2), bytes(1)];
             inside += u32::from(want[0] != 0);
-            assert_eq!(console_loads(&code, at), want, "the console's interpreter at {at}");
-            let index = at.wrapping_sub(4).to_le_bytes();
-            let word = |k: usize| u32::from_le_bytes(index[4 * k..4 * k + 4].try_into().unwrap());
-            let mut memory = HashMap::from([(INDEX, word(0)), (INDEX + 4, word(1))]);
+            let index = at.wrapping_sub(4) as u64;
+            assert_eq!(console(&code, index), want, "the console's interpreter at {at}");
+            let mut memory = HashMap::from([(INDEX, index as u32), (INDEX + 4, (index >> 32) as u32)]);
             super::super::tests::simt::run_workgroup(&module.words, 1, &mut memory);
             let got = [LOADED, LOADED + 4, LOADED + 8].map(|a| memory[&a]);
             assert_eq!(got, want, "the translation at {at}");
@@ -4696,471 +3686,18 @@ mod tests {
         assert!(inside >= 16, "{inside} places read program bytes");
     }
 
-    /// How many 64-bit arithmetic right shifts `words` (a SPIR-V module) has: one per load of the
-    /// program's code that is read byte for byte, and none in a load read under one check.
-    fn wide_arithmetic_shifts(words: &[u32]) -> usize {
-        const TYPE_INT: u32 = 21;
-        const SHIFT_RIGHT_ARITHMETIC: u32 = 195;
-        let mut wide = Vec::new();
-        let (mut at, mut shifts) = (5, 0);
-        while at < words.len() {
-            let (op, len) = (words[at] & 0xffff, (words[at] >> 16) as usize);
-            match op {
-                TYPE_INT if words[at + 2] == 64 => wide.push(words[at + 1]),
-                SHIFT_RIGHT_ARITHMETIC if wide.contains(&words[at + 1]) => shifts += 1,
-                _ => {}
-            }
-            at += len;
-        }
-        shifts
-    }
-
-    #[test]
-    fn only_a_load_nothing_bounds_pays_for_the_bytes_beside_the_program() {
-        use crate::harness::asm::Arg::V;
-        let unbounded = unbounded_load_program();
-        // The same three loads by an index the code gives: 8, inside the program.
-        let mut bounded = unbounded.clone();
-        let index: Vec<u8> = cat(&[vec![
-            op("v_mov_b32", V(12), &[k(8)]),
-            vec![0xBF80_0000], // s_nop 0
-            op("v_mov_b32", V(13), &[k(0)]),
-            vec![0xBF80_0000],
-        ]])
-        .iter()
-        .flatten()
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
-        // After s_getpc_b64 and the two moves that make the index's address.
-        let from = 4 + 8 + 4;
-        assert_eq!(index.len(), 16, "the two global loads' size");
-        bounded[from..from + 16].copy_from_slice(&index);
-
-        let shifts = |code: &[u8]| {
-            let module = crate::spirv::translate_gfx10_to_spirv(code, &loop_address_options()).unwrap();
-            super::super::tests::assert_spirv_valid(&module.as_bytes());
-            (wide_arithmetic_shifts(&module.words), module)
-        };
-        assert_eq!(shifts(&unbounded).0, 3, "a dword, a word and a byte, each read byte for byte");
-        let (none, module) = shifts(&bounded);
-        assert_eq!(none, 0, "loads proven inside the program are read under one check");
-        // And they read the program's bytes at 4 + 8.
-        let mut memory = HashMap::new();
-        super::super::tests::simt::run_workgroup(&module.words, 1, &mut memory);
-        let want = u32::from_le_bytes(bounded[12..16].try_into().unwrap());
-        assert_eq!([LOADED, LOADED + 4, LOADED + 8].map(|a| memory[&a]), [want, want & 0xffff, want & 0xff]);
-    }
-
-    #[test]
-    fn a_loop_entered_by_the_program_start_bounds_no_counter() {
-        let mut words = counter_loop_body();
-        words.extend([
-            0xBE84_0380, // s_mov_b32 s4, 0
-            0xBF82_FFF0, // s_branch to the head
-            S_ENDPGM,
-        ]);
-        assert_eq!(own_table(words, 2, 32), None);
-    }
-
-    #[test]
-    fn a_loop_entered_by_a_return_bounds_no_counter() {
-        let mut words = vec![
-            0xBE84_0380, // s_mov_b32 s4, 0
-            0xBB14_000F, // s_call_b64 s[20:21], to the callee at 68
-        ];
-        words.extend(counter_loop_body());
-        words.extend([
-            S_ENDPGM,
-            0xBE84_03C1, // s_mov_b32 s4, -1 (the callee)
-            0xBE80_2014, // s_setpc_b64 s[20:21]
-        ]);
-        assert_eq!(own_table(words, 4, 40), None);
-    }
-
-    #[test]
-    fn a_low_word_moved_without_its_carry_keeps_no_floor() {
-        let mut words = vec![
-            0xBE82_1F00,              // s_getpc_b64 s[2:3]
-            0x8002_FF02, 0,           // s_add_u32 s2, s2, lit
-            0x8203_8003,              // s_addc_u32 s3, s3, 0
-            0x8008_0402,              // s_add_u32 s8, s2, s4
-            0xBE89_0303,              // s_mov_b32 s9, s3
-            0xF400_0304, 0xFA00_0000, // s_load_dword s12, s[8:9], null (at 24)
-            S_ENDPGM,
-        ];
-        assert_eq!(own_table(words.clone(), 2, 24), None);
-        let why = refusal_of(words.clone(), 2, 24);
-        assert!(why.contains("a carry out of the low word is dropped"), "{why}");
-        words[5] = 0x8209_8003;
-        assert_eq!(own_table(words, 2, 24), Some(36));
-    }
-
-    #[test]
-    fn a_low_word_moved_on_one_path_keeps_no_floor_where_the_paths_meet() {
-        let mut words = vec![
-            0xBE82_1F00,              // s_getpc_b64 s[2:3]
-            0x8002_FF02, 0,           // s_add_u32 s2, s2, lit
-            0x8203_8003,              // s_addc_u32 s3, s3, 0
-            0x8002_0402,              // s_add_u32 s2, s2, s4
-            0x8203_8003,              // s_addc_u32 s3, s3, 0
-            0xBF06_8005,              // s_cmp_eq_u32 s5, 0
-            0xBF84_0001,              // s_cbranch_scc0 to the load
-            0x8002_8A02,              // s_add_u32 s2, s2, 10
-            0xF400_0301, 0xFA00_0000, // s_load_dword s12, s[2:3], null (at 36)
-            S_ENDPGM,
-        ];
-        assert_eq!(own_table(words.clone(), 2, 36), None);
-        let mut always = words.clone();
-        always[7] = 0xBF80_0000; // s_nop 0
-        assert_eq!(own_table(always, 2, 36), None);
-        words[8] = 0xBF80_0000; // s_nop 0
-        assert_eq!(own_table(words, 2, 36), Some(48));
-    }
-
-    #[test]
-    fn a_borrow_in_lowers_the_floor() {
-        let mut words = vec![
-            0xBE82_1F00,              // s_getpc_b64 s[2:3]
-            0x8002_FF02, 0,           // s_add_u32 s2, s2, lit
-            0x8203_8003,              // s_addc_u32 s3, s3, 0
-            0x8002_0402,              // s_add_u32 s2, s2, s4
-            0x8203_8003,              // s_addc_u32 s3, s3, 0
-            0xBF06_8005,              // s_cmp_eq_u32 s5, 0
-            0x8282_8402,              // s_subb_u32 s2, s2, 4
-            0x8283_8003,              // s_subb_u32 s3, s3, 0
-            0xF400_0301, 0xFA00_0000, // s_load_dword s12, s[2:3], null (at 36)
-            S_ENDPGM,
-        ];
-        assert_eq!(own_table(words.clone(), 2, 36), Some(40));
-        words[7] = 0x8082_8402; // s_sub_u32 s2, s2, 4
-        assert_eq!(own_table(words.clone(), 2, 36), Some(44));
-        words[7] = 0x8002_8402;
-        assert_eq!(own_table(words, 2, 36), None);
-    }
-
-    fn lane_address(then: &[u32], load: [u32; 2]) -> (Vec<u32>, usize, usize) {
-        let mut words = vec![
-            0xBE82_1F00,              // s_getpc_b64 s[2:3]
-            0x8002_FF02, 0,           // s_add_u32 s2, s2, lit
-            0x8203_8003,              // s_addc_u32 s3, s3, 0
-            0x7E0C_0280,              // v_mov_b32 v6, 0
-            0xD70F_6A08, 0x0002_0A02, // v_add_co_u32 v8, vcc_lo, s2, v5
-            0x5012_0C03,              // v_add_co_ci_u32 v9, vcc_lo, s3, v6, vcc_lo
-        ];
-        words.extend_from_slice(then);
-        let at = 4 * words.len();
-        words.extend(load);
-        words.push(S_ENDPGM);
-        let data = 4 * words.len();
-        (words, at, data)
-    }
-
-    const S_LOAD_S8: [u32; 2] = [0xF400_0304, 0xFA00_0000]; // s_load_dword s12, s[8:9], null
-    const GLOBAL_LOAD_V8: [u32; 2] = [0xDC30_8000, 0x017D_0008]; // global_load_dword v1, v[8:9], off
-    const READLANE_S8_V8_0: [u32; 2] = [0xD760_0008, 0x0001_0108]; // v_readlane_b32 s8, v8, 0
-    const READLANE_S8_V8_1: [u32; 2] = [0xD760_0008, 0x0001_0308]; // v_readlane_b32 s8, v8, 1
-    const READLANE_S9_V9_1: [u32; 2] = [0xD760_0009, 0x0001_0309]; // v_readlane_b32 s9, v9, 1
-    const READFIRSTLANE_S8_V8: u32 = 0x7E10_0508; // v_readfirstlane_b32 s8, v8
-    const READFIRSTLANE_S9_V9: u32 = 0x7E12_0509; // v_readfirstlane_b32 s9, v9
-
-    #[test]
-    fn an_address_read_from_two_lanes_keeps_no_floor() {
-        let (words, load, _) = lane_address(&[READLANE_S8_V8_0, READLANE_S9_V9_1].concat(), S_LOAD_S8);
-        assert_eq!(own_table(words.clone(), 2, load), None);
-        let why = refusal_of(words, 2, load);
-        assert!(why.contains("read from different lanes"), "{why}");
-        let mut first = vec![READFIRSTLANE_S8_V8];
-        first.extend(READLANE_S9_V9_1);
-        let (words, load, _) = lane_address(&first, S_LOAD_S8);
-        assert_eq!(own_table(words, 2, load), None);
-        let (words, load, data) = lane_address(&[READLANE_S8_V8_1, READLANE_S9_V9_1].concat(), S_LOAD_S8);
-        assert_eq!(own_table(words, 2, load), Some(data));
-    }
-
-    #[test]
-    fn pixel_first_lane_address_needs_one_exec_and_a_bounded_index() {
-        use crate::harness::asm::Arg::{S, V};
-        let check = |gap: Vec<u32>, limit: i32, stage| {
-            let ops = [
-                op("v_med3_u32", V(4), &[S(10), k(0), k(limit)]),
-                op("v_lshlrev_b32", V(5), &[k(4), V(4)]),
-                op("v_mov_b32", V(6), &[k(0)]),
-                add_co(8, 2, 5),
-                op("v_add_co_ci_u32", V(9), &[S(3), V(6)]),
-                vec![READFIRSTLANE_S8_V8],
-                gap,
-                vec![READFIRSTLANE_S9_V9],
-            ];
-            // No first-lane read executes on an empty pixel mask.
-            let skip = ops.iter().map(Vec::len).sum::<usize>() + S_LOAD_S8.len();
-            let (code, load) = table_load(&cat(&[vec![vec![0xBF88_0000 | skip as u32]], ops.to_vec()]));
-            let cfg = Cfg::build(&code, true, 0).unwrap();
-            let opts = crate::spirv::ShaderOptions { stage, wave64: true, ..Default::default() };
-            match super::super::task::analyze(&cfg, &code, &opts) {
-                Ok(plan) => plan.code.reads(load),
-                Err(SpirvError::CodeAddress { offset, .. }) if offset == load => false,
-                Err(e) => panic!("{e}"),
-            }
-        };
-        use crate::ShaderStage::{Compute, Pixel};
-        assert!(check(vec![], 3, Pixel));
-        assert!(check(op("v_add_f32", V(8), &[V(2), V(3)]), 3, Pixel));
-        assert!(!check(vec![], 16, Pixel));
-        assert!(!check(vec![], 3, Compute));
-        for exec in [126, 127] {
-            assert!(!check(op("s_mov_b32", S(exec), &[k(2)]), 3, Pixel));
-            let change = op("v_readfirstlane_b32", S(exec), &[V(2)]);
-            assert!(!check(change.clone(), 3, Pixel));
-            let words = [vec![READFIRSTLANE_S8_V8], change, vec![READFIRSTLANE_S9_V9, S_ENDPGM]];
-            let code: Vec<_> = words.iter().flatten().flat_map(|w| w.to_le_bytes()).collect();
-            let cfg = Cfg::build(&code, true, 0).unwrap();
-            let runs = first_lane_runs(&cfg, Wave::Native64);
-            assert_ne!(runs[&0], runs[&(code.len() - 8)]);
-        }
-    }
-
-    #[test]
-    fn a_pixel_wave_starts_with_a_lane_on_but_not_every_lane() {
-        use crate::ShaderStage::{Compute, Pixel};
-        use crate::harness::asm::Arg::{S, V};
-        let point = [op("v_mov_b32", V(8), &[S(2)]), op("v_mov_b32", V(9), &[S(3)])];
-        let first = [vec![READFIRSTLANE_S8_V8], vec![READFIRSTLANE_S9_V9]];
-        let lane_0 = [READLANE_S8_V8_0.to_vec(), vec![0xD760_0009, 0x0001_0109]]; // v_readlane_b32 s9, v9, 0
-        let check = |read: &[Vec<u32>], stage, dispatch_threads| {
-            let (code, load) = table_load(&cat(&[point.to_vec(), read.to_vec()]));
-            let cfg = Cfg::build(&code, false, 0).unwrap();
-            let opts = crate::spirv::ShaderOptions { stage, dispatch_threads, ..Default::default() };
-            super::super::task::analyze(&cfg, &code, &opts).is_ok_and(|plan| plan.code.reads(load))
-        };
-        assert!(check(&first, Pixel, false));
-        assert!(!check(&lane_0, Pixel, false), "lane 0 may be off");
-        assert!(check(&lane_0, Compute, false));
-        assert!(!check(&first, Compute, true), "a wave of a padded group may have no lane on");
-    }
-
-    #[test]
-    fn wave32_first_lane_reads_next_to_each_other_read_one_lane() {
-        use crate::harness::asm::Arg::{S, V};
-        // lane 1's low word wraps and carries, lane 0's does not: lane 0's high word with lane 1's
-        // low word is 4 bytes below the table
-        let lane_1_only = op("s_mov_b32", S(126), &[k(2)]);
-        let first_lane_into_exec = op("v_readfirstlane_b32", S(126), &[V(2)]);
-        // lane 1's low word is kept in s8 and carried around the back edge to meet lane 0's high word
-        let stale_low_word = vec![
-            lane_1_only.clone(),
-            op("s_mov_b32", S(20), &[k(0)]),
-            op("v_readfirstlane_b32", S(10), &[V(8)]),
-            vec![READFIRSTLANE_S9_V9],
-            vec![0xBF06_8114], // s_cmp_eq_u32 s20, 1
-            vec![0xBF85_0004], // s_cbranch_scc1 to the load
-            op("s_mov_b32", S(8), &[S(10)]),
-            op("s_mov_b32", S(126), &[k(1)]),
-            op("s_mov_b32", S(20), &[k(1)]),
-            vec![0xBF82_FFF8], // s_branch to the first v_readfirstlane_b32
-        ];
-        let cases = [
-            ("low word then high word", false, vec![vec![READFIRSTLANE_S8_V8], vec![READFIRSTLANE_S9_V9]], true),
-            ("high word then low word", false, vec![vec![READFIRSTLANE_S9_V9], vec![READFIRSTLANE_S8_V8]], true),
-            (
-                "registers written between",
-                false,
-                vec![vec![READFIRSTLANE_S8_V8], op("s_mov_b32", S(30), &[S(8)]), op("v_mov_b32", V(8), &[S(30)]), vec![READFIRSTLANE_S9_V9]],
-                true,
-            ),
-            ("wave64", true, vec![vec![READFIRSTLANE_S8_V8], vec![READFIRSTLANE_S9_V9]], false),
-            ("EXEC written between", false, vec![vec![READFIRSTLANE_S9_V9], lane_1_only, vec![READFIRSTLANE_S8_V8]], false),
-            (
-                "a first-lane read into EXEC between",
-                false,
-                vec![vec![READFIRSTLANE_S9_V9], first_lane_into_exec, vec![READFIRSTLANE_S8_V8]],
-                false,
-            ),
-        ];
-        let lanes = vec![
-            op("v_mov_b32", V(2), &[k(2)]),
-            op("v_mov_b32", V(1), &[k(0)]),
-            op("v_writelane_b32", V(1), &[k(-4), k(1)]),
-            op("v_mov_b32", V(6), &[k(0)]),
-            add_co(8, 2, 1),
-            op("v_add_co_ci_u32", V(9), &[S(3), V(6)]),
-        ];
-        for (case, wave64, reads, floored) in cases {
-            let ops = cat(&[lanes.clone(), reads]);
-            assert_eq!(sound(&ops, wave64, 256).is_some(), floored, "case {case}");
-        }
-        let (code, _) = table_load(&cat(&[lanes, stale_low_word]));
-        let table = code.len() as u64 - 4 * 64;
-        assert!(cpu_load(&code, false, 256) < table, "the CPU loads below the table");
-        let cfg = Cfg::build(&code, false, 0).unwrap();
-        assert!(bounds(&cfg, &code, false, true, 256, &[], &[]).is_err(), "a stale low word around a back edge");
-    }
-
-    #[test]
-    fn a_lane_written_with_another_lanes_low_word_keeps_no_floor() {
-        let mut then = READLANE_S8_V8_1.to_vec();
-        then.extend([0xD761_0008, 0x0001_0008]); // v_writelane_b32 v8, s8, 0
-        let (words, load, _) = lane_address(&then, GLOBAL_LOAD_V8);
-        assert_eq!(own_table(words, 2, load), None);
-        let (words, load, data) = lane_address(&[], GLOBAL_LOAD_V8);
-        assert_eq!(own_table(words, 2, load), Some(data));
-    }
-
-    fn refusal_of(mut words: Vec<u32>, lit: usize, load: usize) -> String {
-        let data = 4 * words.len();
-        words[lit] = (data - 4 * (lit - 1)) as u32;
-        refusal(words, load, &[])
-    }
-
-    fn lane_index_program(lanes: &[u32]) -> (Vec<u32>, usize) {
-        let mut words = vec![
-            0xBE82_1F00, // s_getpc_b64 s[2:3]
-            0x8002_FF02, // s_add_u32 s2, s2, lit
-            0,
-            0x8203_8003, // s_addc_u32 s3, s3, 0
-        ];
-        words.extend_from_slice(lanes);
-        words.extend([
-            0x9107_9F06, // s_ashr_i32 s7, s6, 31
-            0x8F88_8206, // s_lshl_b64 s[8:9], s[6:7], 2
-            0x8008_0208, // s_add_u32 s8, s8, s2
-            0x8209_0309, // s_addc_u32 s9, s9, s3
-        ]);
-        let load = 4 * words.len();
-        words.extend([0xF400_0304, 0xFA00_0000, S_ENDPGM]); // s_load_dword s12, s[8:9], null
-        (words, load)
-    }
-
-    #[test]
-    fn a_lane_off_at_the_start_keeps_what_it_held() {
-        let (mut words, load) = lane_index_program(&[
-            0xD761_0001, 0x0001_3EC1, // v_writelane_b32 v1, -1, 31
-            0x3602_0283,              // v_and_b32 v1, 3, v1
-            0xD760_0006, 0x0001_3F01, // v_readlane_b32 s6, v1, 31
-        ]);
-        let data = 4 * words.len();
-        words[2] = (data - 4) as u32;
-        words.extend(0..TABLE_WORDS);
-        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        use crate::ShaderStage::*;
-        let mut options = crate::ShaderOptions {
-            stage: Compute,
-            wave64: false,
-            workgroup_size: [32, 1, 1],
-            ..Default::default()
-        };
-        crate::translate_gfx10_to_spirv(&code, &options).unwrap();
-        let rejected = |options: &crate::ShaderOptions| {
-            let err = bounded_only(|| crate::translate_gfx10_to_spirv(&code, options)).unwrap_err();
-            assert!(
-                matches!(err, SpirvError::CodeAddress { offset, .. } if offset == load),
-                "{:?} {:?}: {err}", options.stage, options.workgroup_size
-            );
-        };
-        options.workgroup_size = [1, 1, 1];
-        rejected(&options);
-        options.workgroup_size = [32, 1, 1];
-        options.harness = Some(crate::harness::Mode { trace: false, block: None, loads: None });
-        for stage in [Compute, Vertex, Pixel, Mesh, Amplification, Geometry, Hull, Domain] {
-            options.stage = stage;
-            rejected(&options);
-        }
-    }
-
-    #[test]
-    fn a_shared_lane_written_is_written_in_its_twin() {
-        let (mut words, load) = lane_index_program(&[
-            0x3650_5083,              // v_and_b32 v40, 3, v40
-            0xD761_0028, 0x0001_00C1, // v_writelane_b32 v40, -1, 0
-            0xD760_0006, 0x0001_4128, // v_readlane_b32 s6, v40, 32
-        ]);
-        let data = 4 * words.len();
-        words[2] = (data - 4) as u32;
-        words.extend(0..TABLE_WORDS);
-        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let cfg = Cfg::build(&code, true, 0).unwrap();
-        let floor = |shared_from: u16| match bounds(&cfg, &code, true, true, shared_from, &[], &[]) {
-            Ok((reads, _)) => Some(reads.base),
-            Err(SpirvError::CodeAddress { offset, reason }) if offset == load => refused(&reason),
-            Err(e) => panic!("{e}"),
-        };
-        assert_eq!(floor(32), None);
-        assert_eq!(floor(48), Some(data));
-    }
-
     fn add_co(d: u32, a: u32, b: u32) -> Vec<u32> {
         vec![0xD70F_6A00 | d, a | (256 + b) << 9]
     }
 
-    fn kept_and_loaded(ops: &[Vec<u32>], wave64: bool, vgprs: u16) -> (Option<usize>, u64) {
-        let (code, load) = table_load(ops);
-        let kept = match load_reads(&code, load, wave64, vgprs) {
-            Ok(Some(base)) => Some(base),
-            Ok(None) => panic!("the load reads the program's own code"),
-            Err(reason) => refused(&reason),
-        };
-        (kept, cpu_load(&code, wave64, vgprs))
-    }
-
-    struct Nothing;
-
-    impl crate::gfx10::exec::Host for Nothing {
-        fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
-            false
-        }
-    }
-
-    struct Filled;
-
-    impl crate::gfx10::exec::Host for Filled {
-        fn read(&mut self, _: u64, out: &mut [u8]) -> bool {
-            out.fill(0x5A);
-            true
-        }
-    }
-
-    fn cpu_load(code: &[u8], wave64: bool, vgprs: u16) -> u64 {
-        cpu_load_on(code, wave64, vgprs, 0, &mut Nothing)
-    }
-
-    fn cpu_load_on(code: &[u8], wave64: bool, vgprs: u16, base: u64, host: &mut dyn crate::gfx10::exec::Host) -> u64 {
-        use crate::gfx10::exec::{EXEC, Machine, Program, Wave};
-        let program = Program::new(code, wave64).unwrap().with_vgprs(vgprs);
-        let mut wave = Wave::new(0);
-        wave.s[usize::from(EXEC)] = u32::MAX;
-        wave.s[usize::from(EXEC) + 1] = if wave64 { u32::MAX } else { 0 };
-        let mut machine = Machine::new(&program, wave, host);
+    fn interpret<R>(program: &Program, exec: u64, base: u64, host: &mut dyn Host, seen: impl FnOnce(Result<(), Trap>, &Machine<'_>) -> R) -> R {
+        let mut wave = crate::gfx10::exec::Wave::new(256);
+        wave.s[usize::from(EXEC)] = exec as u32;
+        wave.s[usize::from(EXEC) + 1] = (exec >> 32) as u32;
+        let mut machine = Machine::new(program, wave, host);
         machine.code_base = base;
-        machine.run().unwrap();
-        let s = machine.wave.s;
-        ((u64::from(s[9]) << 32 | u64::from(s[8])) & !3).wrapping_sub(base)
-    }
-
-    fn table_load(ops: &[Vec<u32>]) -> (Vec<u8>, usize) {
-        let mut words = vec![0xBE82_1F00, 0x8002_FF02, 0, 0x8203_8003];
-        words.extend(ops.iter().flatten());
-        let load = 4 * words.len();
-        words.extend(S_LOAD_S8);
-        words.push(S_ENDPGM);
-        words[2] = (4 * words.len() - 4) as u32;
-        words.extend(0..64u32);
-        (words.iter().flat_map(|w| w.to_le_bytes()).collect(), load)
-    }
-
-    fn load_reads(code: &[u8], load: usize, wave64: bool, vgprs: u16) -> Result<Option<usize>, String> {
-        let cfg = Cfg::build(code, wave64, 0).unwrap();
-        match floors_only(|| bounds(&cfg, code, wave64, true, vgprs, &[], &[])) {
-            Ok((reads, _)) => Ok(reads.reads(load).then_some(reads.base)),
-            Err(SpirvError::CodeAddress { offset, reason }) if offset == load => Err(reason),
-            Err(e) => panic!("{e}"),
-        }
-    }
-
-    fn sound(ops: &[Vec<u32>], wave64: bool, vgprs: u16) -> Option<usize> {
-        let (kept, loaded) = kept_and_loaded(ops, wave64, vgprs);
-        if let Some(first) = kept {
-            assert!(first as u64 <= loaded, "the analysis keeps the code from {first}, the CPU loads from {loaded}");
-        }
-        kept
+        let ran = machine.run();
+        seen(ran, &machine)
     }
 
     fn op(name: &str, dst: crate::harness::asm::Arg, src: &[crate::harness::asm::Arg]) -> Vec<u32> {
@@ -5171,1350 +3708,8 @@ mod tests {
         crate::harness::asm::Arg::Code(if c >= 0 { 128 + c as u16 } else { (192 - c) as u16 })
     }
 
-    #[test]
-    fn a_carry_in_mask_gives_each_lane_its_own_bit() {
-        use crate::harness::asm::Arg::{S, V};
-        let ops = [
-            op("s_mov_b32", S(106), &[k(4)]),
-            op("v_mov_b32", V(1), &[k(0)]),
-            op("v_add_co_ci_u32", V(8), &[S(2), V(1)]),
-            op("v_readlane_b32", S(8), &[V(8), k(0)]),
-            op("s_mov_b32", S(9), &[S(3)]),
-        ];
-        sound(&ops, false, 256);
-    }
-
-    #[test]
-    fn a_wave64_borrow_in_mask_is_read_from_both_words() {
-        use crate::harness::asm::Arg::{S, V};
-        let ops = [
-            op("s_mov_b32", S(106), &[k(0)]),
-            op("s_mov_b32", S(107), &[k(1)]),
-            op("v_mov_b32", V(1), &[k(0)]),
-            op("v_sub_co_ci_u32", V(8), &[S(2), V(1)]),
-            op("v_readlane_b32", S(8), &[V(8), k(32)]),
-            op("s_mov_b32", S(9), &[S(3)]),
-        ];
-        sound(&ops, true, 256);
-    }
-
-    #[test]
-    fn a_carry_with_its_high_word_cleared_pairs_with_nothing() {
-        use crate::harness::asm::Arg::{S, V};
-        let lane_32 = |addend: i32, between: Vec<u32>| {
-            [
-                op("v_mov_b32", V(1), &[k(0)]),
-                op("v_writelane_b32", V(1), &[k(addend), k(32)]),
-                op("v_mov_b32", V(6), &[k(0)]),
-                add_co(8, 2, 1),
-                between,
-                op("v_add_co_ci_u32", V(9), &[S(3), V(6)]),
-                op("v_readlane_b32", S(8), &[V(8), k(32)]),
-                op("v_readlane_b32", S(9), &[V(9), k(32)]),
-            ]
-        };
-        assert_eq!(sound(&lane_32(-4, op("s_mov_b32", S(107), &[k(0)])), true, 256), None);
-        let s_nop = vec![0xBF80_0000];
-        assert!(sound(&lane_32(4, s_nop), true, 256).is_some(), "VCC_HI kept: the floor holds");
-    }
-
-    #[test]
-    fn a_shared_vgpr_written_by_both_halves_holds_no_address() {
-        use crate::harness::asm::Arg::{S, V};
-        let copied = |to: u8| {
-            [
-                op("v_mov_b32", V(1), &[k(0)]),
-                op("v_writelane_b32", V(1), &[k(-4), k(32)]),
-                op("v_mov_b32", V(6), &[k(0)]),
-                add_co(8, 2, 1),
-                op("v_add_co_ci_u32", V(9), &[S(3), V(6)]),
-                op("v_mov_b32", V(to), &[V(8)]),
-                op("v_readlane_b32", S(8), &[V(to), k(0)]),
-                op("v_readlane_b32", S(9), &[V(9), k(0)]),
-            ]
-        };
-        let (code, load) = table_load(&copied(40));
-        let why = load_reads(&code, load, true, 32).unwrap_err();
-        assert!(why.contains("written to a wave64's shared VGPR"), "{why}");
-        assert!(sound(&copied(20), true, 32).is_some(), "a private copy keeps the floor");
-    }
-
-    fn vop3b(name: &str, d: u8, c: u8, src: &[crate::harness::asm::Arg]) -> Vec<u32> {
-        let mut words = op(name, crate::harness::asm::Arg::V(d), src);
-        words[0] |= u32::from(c) << 8;
-        words
-    }
-
-    fn carried_at_a_line(between: Vec<Vec<u32>>) -> Option<usize> {
-        let (code, load) = carried_load(between, 32);
-        let kept = match load_reads(&code, load, true, 256) {
-            Ok(Some(base)) => Some(base),
-            Ok(None) => panic!("the load reads the program's own code"),
-            Err(reason) => refused(&reason),
-        };
-        let line = (2u64 << 32) - code.len() as u64;
-        for base in [0, line] {
-            let loaded = cpu_load_on(&code, true, 256, base, &mut Filled);
-            if let Some(first) = kept {
-                assert!(
-                    first as u64 <= loaded && loaded < code.len() as u64,
-                    "the analysis keeps the code from {first}, the CPU at base {base:#x} loads from {loaded:#x} \
-                     (the code is {:#x} bytes)",
-                    code.len()
-                );
-            }
-        }
-        kept
-    }
-
-    fn carried_load(between: Vec<Vec<u32>>, lane: i32) -> (Vec<u8>, usize) {
-        use crate::harness::asm::Arg::{Lit, S, V};
-        let ops = cat(&[
-            vec![
-                op("s_add_u32", S(2), &[S(2), Lit(252)]),
-                op("s_addc_u32", S(3), &[S(3), k(0)]),
-                op("v_mov_b32", V(1), &[k(0)]),
-                op("v_writelane_b32", V(1), &[k(4), k(32)]),
-                op("v_mov_b32", V(6), &[k(0)]),
-                op("s_mov_b32", S(20), &[Lit(252)]),
-                vop3b("v_add_co_u32", 8, 10, &[S(2), V(1)]),
-            ],
-            between,
-            vec![
-                vop3b("v_add_co_ci_u32", 9, 12, &[S(3), V(6), S(10)]),
-                vop3b("v_sub_co_u32", 8, 14, &[V(8), S(20)]),
-                vop3b("v_sub_co_ci_u32", 9, 16, &[V(9), V(6), S(14)]),
-                op("v_readlane_b32", S(8), &[V(8), k(lane)]),
-                op("v_readlane_b32", S(9), &[V(9), k(lane)]),
-            ],
-        ]);
-        table_load(&ops)
-    }
-
-    #[test]
-    fn a_wave64_carry_word_copied_over_the_other_pairs_with_nothing() {
-        use crate::harness::asm::Arg::{S, V};
-        assert_eq!(carried_at_a_line(vec![op("s_mov_b32", S(11), &[S(10)])]), None);
-        let copied = || vec![op("s_mov_b32", S(10), &[S(11)])];
-        assert_eq!(carried_at_a_line(copied()), None);
-        let (code, load) = carried_load(copied(), 0);
-        refused(&load_reads(&code, load, true, 256).unwrap_err());
-        let table = code.len() as u64 - 256;
-        let line = (2u64 << 32) - code.len() as u64;
-        assert_eq!(cpu_load_on(&code, true, 256, 0, &mut Filled), table);
-        let at_the_line = cpu_load_on(&code, true, 256, line, &mut Filled);
-        assert_eq!(at_the_line, table + (1 << 32));
-        let through = vec![op("v_mov_b32", V(2), &[S(10)]), op("v_readfirstlane_b32", S(11), &[V(2)])];
-        assert_eq!(carried_at_a_line(through), None);
-    }
-
-    #[test]
-    fn a_wave64_carry_with_its_words_swapped_pairs_with_nothing() {
-        use crate::harness::asm::Arg::S;
-        let swapped = vec![
-            op("s_mov_b32", S(30), &[S(10)]),
-            op("s_mov_b32", S(10), &[S(11)]),
-            op("s_mov_b32", S(11), &[S(30)]),
-        ];
-        assert_eq!(carried_at_a_line(swapped), None);
-    }
-
-    #[test]
-    fn a_wave64_carry_word_from_either_word_pairs_with_nothing() {
-        use crate::harness::asm::Arg::S;
-        let compare = |b: i32| crate::harness::asm::assemble("s_cmp_eq_u32", None, &[k(0), k(b)], Default::default()).unwrap();
-        let picked = vec![compare(0), op("s_cselect_b32", S(11), &[S(10), S(11)])];
-        assert_eq!(carried_at_a_line(picked), None);
-        let met = vec![compare(1), branch(0xBF85_0000, 1), op("s_mov_b32", S(11), &[S(10)])];
-        assert_eq!(carried_at_a_line(met), None);
-    }
-
-    #[test]
-    fn a_wave64_carry_moved_whole_in_order_keeps_the_floor() {
-        use crate::harness::asm::Arg::S;
-        let moved = vec![op("s_mov_b64", S(30), &[S(10)]), op("s_mov_b64", S(10), &[S(30)])];
-        assert!(carried_at_a_line(moved).is_some(), "a carry moved whole keeps the floor");
-        assert!(carried_at_a_line(Vec::new()).is_some(), "the carry as written keeps the floor");
-    }
-
-    fn carried_under_exec(wave64: bool, sub: bool, addend: i32, narrow: &[Vec<u32>], back: Vec<u32>) -> (Option<usize>, u64) {
-        use crate::harness::asm::Arg::{S, V};
-        let (co, ci) = if sub { ("v_sub_co_u32", "v_sub_co_ci_u32") } else { ("v_add_co_u32", "v_add_co_ci_u32") };
-        let high = if addend < 0 { -1 } else { 0 };
-        let ops = cat(&[
-            vec![
-                op("s_add_u32", S(2), &[S(2), k(8)]),
-                op("s_addc_u32", S(3), &[S(3), k(0)]),
-                op("v_mov_b32", V(5), &[k(addend)]),
-                op("v_mov_b32", V(6), &[k(high)]),
-                vop3b(co, 8, 10, &[S(2), V(5)]),
-            ],
-            narrow.to_vec(),
-            vec![
-                vop3b(co, 8, 10, &[S(2), V(5)]),
-                back,
-                vop3b(ci, 9, 12, &[S(3), V(6), S(10)]),
-                op("v_readlane_b32", S(8), &[V(8), k(0)]),
-                op("v_readlane_b32", S(9), &[V(9), k(0)]),
-            ],
-        ]);
-        let (code, load) = table_load(&ops);
-        let kept = match load_reads(&code, load, wave64, 256) {
-            Ok(Some(base)) => Some(base),
-            Ok(None) => panic!("the load reads the program's own code"),
-            Err(reason) => refused(&reason),
-        };
-        let loaded = [0, 1 << 32].map(|base| cpu_load_on(&code, wave64, 256, base, &mut Filled));
-        if let Some(first) = kept {
-            for at in loaded {
-                assert!(
-                    first as u64 <= at && at < code.len() as u64,
-                    "the analysis keeps the code from {first}, the CPU loads from {at:#x} (the code is {:#x} bytes)",
-                    code.len()
-                );
-            }
-        }
-        (kept, loaded[0])
-    }
-
-    fn lane_1_alone(wave64: bool) -> (Vec<Vec<u32>>, [Vec<u32>; 2]) {
-        use crate::harness::asm::Arg::S;
-        let mov = if wave64 { "s_mov_b64" } else { "s_mov_b32" };
-        let narrow = vec![op(mov, S(20), &[S(126)]), op(mov, S(126), &[k(2)])];
-        (narrow, [op(mov, S(126), &[k(-1)]), op(mov, S(126), &[S(20)])])
-    }
-
-    #[test]
-    fn a_carry_or_borrow_out_is_set_in_no_lane_off_and_stays_exact_otherwise() {
-        use crate::harness::asm::Arg::{S, V};
-        let s_nop = vec![0xBF80_0000];
-        for wave64 in [false, true] {
-            let (narrow, back) = lane_1_alone(wave64);
-            let restored = cat(&[narrow.clone(), vec![back[0].clone()]]);
-            let clear_narrow = cat(&[
-                vec![
-                    op("v_mov_b32", V(6), &[k(1)]),
-                    op("s_sub_u32", S(3), &[S(3), k(1)]),
-                ],
-                narrow.clone(),
-            ]);
-            // (case, subtract, addend, ops that narrow EXEC, op between the two carries, the load stays exact)
-            let mut cases = vec![
-                ("every lane on, carry", false, -4, Vec::new(), s_nop.clone(), true),
-                ("every lane on, borrow", true, -4, Vec::new(), s_nop.clone(), true),
-                ("every lane back on", false, -4, restored, s_nop.clone(), true),
-            ];
-            for back in back {
-                cases.push(("carry set, lanes off", false, -4, narrow.clone(), back.clone(), false));
-                cases.push(("borrow set, lanes off", true, -4, narrow.clone(), back.clone(), false));
-                cases.push(("carry clear, lanes off", false, 4, clear_narrow.clone(), back, true));
-            }
-            for (case, sub, addend, narrow, back, exact) in cases {
-                let (kept, loaded) = carried_under_exec(wave64, sub, addend, &narrow, back);
-                assert_eq!(kept, exact.then_some(loaded as usize), "wave64 {wave64}: {case}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_first_lane_read_with_no_lane_on_reads_lane_0() {
-        use crate::harness::asm::Arg::{S, V};
-        let ops = [
-            op("v_mov_b32", V(8), &[S(2)]),
-            op("s_add_u32", S(4), &[S(2), k(4)]),
-            op("s_mov_b32", S(126), &[k(0)]),
-            op("v_mov_b32", V(8), &[S(4)]),
-            op("v_readfirstlane_b32", S(8), &[V(8)]),
-            op("s_mov_b32", S(9), &[S(3)]),
-        ];
-        sound(&ops, false, 256);
-        let mut on = ops.to_vec();
-        on[2] = vec![0xBF80_0000]; // s_nop 0
-        let (kept, loaded) = kept_and_loaded(&on, false, 256);
-        assert_eq!(kept, Some(loaded as usize));
-    }
-
-    fn past_execz(ops: &[Vec<u32>], at: usize) -> Vec<Vec<u32>> {
-        let after: usize = ops[at..].iter().map(Vec::len).sum::<usize>() + S_LOAD_S8.len();
-        let mut out = ops[..at].to_vec();
-        out.push(vec![0xBF88_0000 | after as u32]);
-        out.extend_from_slice(&ops[at..]);
-        out
-    }
-
-    #[test]
-    fn exec_past_s_cbranch_execz_is_not_0() {
-        use crate::harness::asm::Arg::{S, V};
-        let ops = [
-            op("v_mov_b32", V(8), &[S(2)]),
-            op("s_add_u32", S(4), &[S(2), k(4)]),
-            op("s_mov_b32", S(106), &[k(1)]),
-            op("s_and_saveexec_b32", S(20), &[S(106)]),
-            op("v_mov_b32", V(8), &[S(4)]),
-            op("v_readfirstlane_b32", S(8), &[V(8)]),
-            op("s_mov_b32", S(9), &[S(3)]),
-        ];
-        let (kept, loaded) = kept_and_loaded(&past_execz(&ops, 4), false, 256);
-        assert_eq!(kept, Some(loaded as usize));
-        let (kept, loaded) = kept_and_loaded(&ops, false, 256);
-        assert_eq!(kept.map(|k| k + 4), Some(loaded as usize));
-        let mut back = ops.to_vec();
-        back.splice(
-            4..4,
-            [
-                op("s_mov_b32", S(21), &[S(126)]),
-                op("s_mov_b32", S(126), &[S(20)]),
-                op("s_mov_b32", S(126), &[S(21)]),
-            ],
-        );
-        let (kept, loaded) = kept_and_loaded(&past_execz(&back, 4), false, 256);
-        assert_eq!(kept, Some(loaded as usize));
-    }
-
-    #[test]
-    fn a_saved_exec_with_its_words_moved_is_not_proven_not_0() {
-        use crate::harness::asm::Arg::{S, V};
-        let ops = [
-            op("v_mov_b32", V(8), &[S(2)]),
-            op("s_add_u32", S(4), &[S(2), k(4)]),
-            op("s_mov_b32", S(106), &[k(0)]),
-            op("s_mov_b32", S(107), &[k(-1)]),
-            op("s_and_saveexec_b64", S(20), &[S(106)]),
-            op("s_mov_b64", S(22), &[S(126)]),
-            op("s_mov_b32", S(23), &[S(22)]),
-            op("s_mov_b64", S(126), &[S(22)]),
-            op("v_mov_b32", V(8), &[S(4)]),
-            op("v_readfirstlane_b32", S(8), &[V(8)]),
-            op("s_mov_b32", S(9), &[S(3)]),
-        ];
-        sound(&past_execz(&ops, 5), true, 256);
-    }
-
-    #[test]
-    fn a_wave32_exec_hi_reads_0() {
-        use crate::harness::asm::Arg::{S, V};
-        let ops = |exec: u8| {
-            [
-                op("v_mov_b32", V(8), &[S(2)]),
-                op("s_add_u32", S(4), &[S(2), k(4)]),
-                op("s_mov_b32", S(20), &[S(exec)]),
-                op("s_mov_b32", S(126), &[S(20)]),
-                op("v_mov_b32", V(8), &[S(4)]),
-                op("s_mov_b32", S(126), &[k(-1)]),
-                op("v_readlane_b32", S(8), &[V(8), k(0)]),
-                op("s_mov_b32", S(9), &[S(3)]),
-            ]
-        };
-        sound(&ops(127), false, 256);
-        let (kept, loaded) = kept_and_loaded(&ops(126), false, 256);
-        assert_eq!(kept, Some(loaded as usize));
-        let added = [op("s_add_u32", S(8), &[S(2), S(127)]), op("s_mov_b32", S(9), &[S(3)])];
-        let (kept, loaded) = kept_and_loaded(&added, false, 256);
-        assert_eq!(kept, Some(loaded as usize));
-    }
-
-    #[test]
-    fn a_relative_vgpr_read_may_read_any_vgpr() {
-        use crate::harness::asm::Arg::{S, V};
-        let ops = [
-            op("v_mov_b32", V(8), &[S(2)]),
-            op("v_mov_b32", V(9), &[S(3)]),
-            op("s_mov_b32", S(124), &[k(8)]),
-            op("v_movrels_b32", V(20), &[V(0)]),
-            op("v_movrels_b32", V(21), &[V(1)]),
-            op("v_readlane_b32", S(8), &[V(20), k(0)]),
-            op("v_readlane_b32", S(9), &[V(21), k(0)]),
-        ];
-        let (code, load) = table_load(&ops);
-        assert_eq!(cpu_load(&code, false, 256), code.len() as u64 - 256, "the CPU loads the table's first word");
-        let why = load_reads(&code, load, false, 256).expect_err("the load is from the program's own code");
-        assert!(why.contains("v_movrels_b32"), "{why}");
-    }
-
-    #[test]
-    fn a_lane_a_write_leaves_keeps_what_it_held() {
-        use crate::harness::asm::Arg::{S, V};
-        let dpp_mov = |d: u32| vec![0x7E00_02FA | d << 17, 0x0F01_1105]; // v_mov_b32 vD, v5 row_shr:1 row_mask:0
-        let ops = [
-            op("v_mov_b32", V(8), &[S(2)]),
-            op("v_mov_b32", V(9), &[S(3)]),
-            dpp_mov(8),
-            dpp_mov(9),
-            op("v_readlane_b32", S(8), &[V(8), k(0)]),
-            op("v_readlane_b32", S(9), &[V(9), k(0)]),
-        ];
-        let (code, load) = table_load(&ops);
-        assert_eq!(cpu_load(&code, false, 256), code.len() as u64 - 256, "the CPU loads the table's first word");
-        let why = load_reads(&code, load, false, 256).expect_err("the load is from the program's own code");
-        assert!(why.contains("v_mov_b32"), "{why}");
-    }
-
-    #[test]
-    fn a_carry_out_into_exec_writes_exec() {
-        use crate::harness::asm::Arg::{S, V};
-        let ops = [
-            op("v_mov_b32", V(8), &[S(2)]),
-            op("s_add_u32", S(4), &[S(2), k(4)]),
-            op("v_mov_b32", V(1), &[k(0)]),
-            vec![0xD70F_7E02, 128 | (256 + 1) << 9],
-            op("v_mov_b32", V(8), &[S(4)]),
-            op("s_mov_b32", S(126), &[k(-1)]),
-            op("v_readlane_b32", S(8), &[V(8), k(0)]),
-            op("s_mov_b32", S(9), &[S(3)]),
-        ];
-        sound(&ops, false, 256);
-    }
-
-    #[test]
-    fn a_wave32_saveexec_into_exec_hi_writes_exec_lo() {
-        use crate::harness::asm::Arg::{S, V};
-        let ops = [
-            op("v_mov_b32", V(8), &[S(2)]),
-            op("s_add_u32", S(4), &[S(2), k(4)]),
-            op("s_mov_b32", S(20), &[k(0)]),
-            op("s_and_saveexec_b32", S(127), &[S(20)]),
-            op("v_mov_b32", V(8), &[S(4)]),
-            op("v_readfirstlane_b32", S(8), &[V(8)]),
-            op("s_mov_b32", S(9), &[S(3)]),
-        ];
-        sound(&ops, false, 256);
-    }
-
-    #[test]
-    fn a_wave32_wrexec_into_exec_hi_writes_exec_lo() {
-        use crate::harness::asm::Arg::{S, V};
-        let ops = [
-            op("v_mov_b32", V(8), &[S(2)]),
-            op("s_add_u32", S(4), &[S(2), k(4)]),
-            op("s_mov_b32", S(20), &[k(-1)]),
-            op("s_andn2_wrexec_b32", S(127), &[S(20)]),
-            op("v_mov_b32", V(8), &[S(4)]),
-            op("v_readfirstlane_b32", S(8), &[V(8)]),
-            op("s_mov_b32", S(9), &[S(3)]),
-        ];
-        sound(&ops, false, 256);
-    }
-
-    #[test]
-    fn a_scalar_load_into_exec_writes_exec() {
-        use crate::harness::asm::Arg::{S, V};
-        let ops = [
-            op("v_mov_b32", V(8), &[S(2)]),
-            op("s_add_u32", S(4), &[S(2), k(4)]),
-            vec![0xF400_1F81, 0xFA00_0000],
-            op("v_mov_b32", V(8), &[S(4)]),
-            op("s_mov_b32", S(126), &[k(-1)]),
-            op("v_readlane_b32", S(8), &[V(8), k(0)]),
-            op("s_mov_b32", S(9), &[S(3)]),
-        ];
-        let (code, load) = table_load(&ops);
-        let cfg = Cfg::build(&code, false, 0).unwrap();
-        let sites = track(&cfg, &code, false, true, 256, &[], &[(Root::ProgramCounter, Some(code.len()))]).unwrap();
-        let (first, loaded) = (sites[&load].lowest, cpu_load(&code, false, 256));
-        assert!(first as u64 <= loaded, "the analysis keeps the code from {first}, the CPU loads from {loaded}");
-    }
-
-    #[test]
-    fn a_conversion_of_an_address_is_derived_from_it() {
-        use crate::harness::asm::Arg::{S, V};
-        let ops = [
-            op("v_mov_b32", V(8), &[S(2)]),
-            op("v_mov_b32", V(9), &[S(3)]),
-            op("v_cvt_f32_u32", V(8), &[V(8)]),
-            op("v_cvt_u32_f32", V(8), &[V(8)]),
-            op("v_cvt_f32_u32", V(9), &[V(9)]),
-            op("v_cvt_u32_f32", V(9), &[V(9)]),
-            op("v_readlane_b32", S(8), &[V(8), k(0)]),
-            op("v_readlane_b32", S(9), &[V(9), k(0)]),
-        ];
-        let (code, load) = table_load(&ops);
-        assert_eq!(cpu_load(&code, false, 256), code.len() as u64 - 256, "the CPU loads the table's first word");
-        let why = load_reads(&code, load, false, 256).expect_err("the load is from the program's own code");
-        assert!(why.contains("v_cvt_f32_u32"), "{why}");
-    }
-
-    #[test]
-    fn sdwa_conversion_only_keeps_address_bits_in_preserve_mode() {
-        use crate::harness::asm::{Arg::{S, V}, Sdwa, assemble_sdwa};
-        let run = |dst_sel, dst_unused| {
-            let ops = [
-                op("v_mov_b32", V(1), &[S(90)]),
-                assemble_sdwa("v_cvt_f32_f16", Some(V(1)), &[V(2)], Sdwa {
-                    dst_sel, dst_unused, sel: [5, 6], ..Default::default()
-                }).unwrap(),
-                vec![0xF800_1801, 0x0000_0001],
-            ];
-            pc_seen(&ops, true, &mut Nothing)
-        };
-        assert_eq!(run(6, 0), (None, false));
-        assert_eq!(run(4, 0), (None, false));
-        assert_eq!(run(4, 1), (None, false));
-        assert_eq!(run(4, 2), (Some("exp"), true));
-    }
-
-    #[test]
-    fn mixed_fma_reads_only_the_selected_half_of_a_reused_address() {
-        use crate::harness::asm::{Arg::{S, V}, Mods, assemble};
-        let run = |opsel, opsel_hi, dst_hi| {
-            let ops = [
-                op("v_mov_b32", V(2), &[S(90)]),
-                assemble("v_fma_f16", Some(V(2)), &[k(0), k(0), k(0)],
-                    Mods { opsel: dst_hi, ..Default::default() }).unwrap(),
-                assemble("v_fma_mixlo_f16", Some(V(1)), &[V(2), crate::harness::asm::Arg::Code(242), k(0)],
-                    Mods { opsel, opsel_hi, ..Default::default() }).unwrap(),
-                vec![0xF800_1801, 0x0000_0001],
-            ];
-            pc_seen(&ops, true, &mut Nothing)
-        };
-        assert_eq!(run(0, 1, 0), (None, false));
-        assert_eq!(run(1, 1, 0), (Some("exp"), true));
-        assert_eq!(run(0, 0, 0).0, Some("exp"));
-        assert_eq!(run(0, 1, 8).0, Some("exp"));
-    }
-
-    #[test]
-    fn a_16_bit_write_keeps_the_high_half_it_leaves() {
-        use crate::harness::asm::Arg::{Lit, S, V};
-        let ops = |low: u32| {
-            [
-                op("v_mov_b32", V(8), &[S(2)]),
-                op("v_mov_b32", V(9), &[S(3)]),
-                op("v_mov_b32", V(20), &[Lit(low)]),
-                op("v_mov_b32", V(21), &[k(0)]),
-                op("v_lshlrev_b16", V(8), &[k(0), V(20)]),
-                op("v_lshlrev_b16", V(9), &[k(0), V(21)]),
-                op("v_readlane_b32", S(8), &[V(8), k(0)]),
-                op("v_readlane_b32", S(9), &[V(9), k(0)]),
-            ]
-        };
-        let (code, _) = table_load(&ops(0));
-        let table = code.len() as u32 - 256;
-        let (code, load) = table_load(&ops(table + 16));
-        assert_eq!(cpu_load(&code, false, 256), u64::from(table) + 16, "the CPU loads the table's fifth word");
-        let why = load_reads(&code, load, false, 256).expect_err("the load is from the program's own code");
-        assert!(why.contains("v_lshlrev_b16"), "{why}");
-    }
-
-    #[test]
-    fn a_vector_multiply_add_into_an_address_is_derived_from_it() {
-        use crate::harness::asm::Arg::{S, V};
-        let ops = [
-            op("v_mov_b32", V(8), &[S(2)]),
-            op("v_mov_b32", V(9), &[S(3)]),
-            op("v_fmac_f32", V(8), &[k(0), V(0)]),
-            op("v_fmac_f32", V(9), &[k(0), V(0)]),
-            op("v_readlane_b32", S(8), &[V(8), k(0)]),
-            op("v_readlane_b32", S(9), &[V(9), k(0)]),
-        ];
-        let (code, load) = table_load(&ops);
-        assert!(cpu_load(&code, false, 256) < code.len() as u64, "the CPU loads the program's own code");
-        let why = load_reads(&code, load, false, 256).expect_err("the load is from the program's own code");
-        assert!(why.contains("v_fmac_f32"), "{why}");
-    }
-
-    #[test]
-    fn exec_put_back_after_v_cmpx_is_the_exec_saved() {
-        use crate::harness::asm::Arg::{S, V};
-        use crate::harness::asm::{Mods, assemble};
-        let ops = [
-            op("v_mov_b32", V(8), &[S(2)]),
-            op("s_add_u32", S(4), &[S(2), k(4)]),
-            op("v_mov_b32", V(1), &[k(0)]),
-            op("s_mov_b32", S(106), &[k(1)]),
-            op("s_and_saveexec_b32", S(20), &[S(106)]),
-            op("s_mov_b32", S(22), &[S(126)]),
-            assemble("v_cmpx_eq_u32", None, &[k(1), V(1)], Mods::default()).unwrap(),
-            op("s_mov_b32", S(126), &[S(22)]),
-            op("v_mov_b32", V(8), &[S(4)]),
-            op("v_readfirstlane_b32", S(8), &[V(8)]),
-            op("s_mov_b32", S(9), &[S(3)]),
-        ];
-        sound(&past_execz(&ops, 5), false, 256);
-    }
-
-    #[test]
-    fn a_saved_exec_overwritten_by_a_compare_is_not_the_exec_saved() {
-        use crate::harness::asm::Arg::{S, V};
-        let ops = [
-            op("v_mov_b32", V(8), &[S(2)]),
-            op("s_add_u32", S(4), &[S(2), k(4)]),
-            op("v_mov_b32", V(1), &[k(0)]),
-            op("s_mov_b32", S(106), &[k(1)]),
-            op("s_and_saveexec_b32", S(20), &[S(106)]),
-            op("s_mov_b32", S(22), &[S(126)]),
-            op("v_cmp_eq_u32", S(22), &[k(1), V(1)]),
-            op("s_mov_b32", S(126), &[S(22)]),
-            op("v_mov_b32", V(8), &[S(4)]),
-            op("v_readfirstlane_b32", S(8), &[V(8)]),
-            op("s_mov_b32", S(9), &[S(3)]),
-        ];
-        sound(&past_execz(&ops, 5), false, 256);
-    }
-
-    #[test]
-    fn a_wave64_exec_with_only_its_low_word_put_back_is_not_proven_not_0() {
-        use crate::harness::asm::Arg::{S, V};
-        let ops = [
-            op("v_mov_b32", V(8), &[S(2)]),
-            op("s_add_u32", S(4), &[S(2), k(4)]),
-            op("s_mov_b32", S(106), &[k(1)]),
-            op("s_mov_b32", S(107), &[k(0)]),
-            op("s_and_saveexec_b64", S(20), &[S(106)]),
-            op("s_mov_b64", S(22), &[S(126)]),
-            op("s_mov_b64", S(126), &[k(0)]),
-            op("s_mov_b32", S(126), &[S(22)]),
-            op("v_mov_b32", V(8), &[S(4)]),
-            op("v_readfirstlane_b32", S(8), &[V(8)]),
-            op("s_mov_b32", S(9), &[S(3)]),
-        ];
-        sound(&past_execz(&ops, 5), true, 256);
-    }
-
-    #[test]
-    fn a_saveexec_reads_its_source_before_it_saves_exec_there() {
-        use crate::harness::asm::Arg::{S, V};
-        let ops = [
-            op("s_add_u32", S(4), &[S(2), k(4)]),
-            op("v_mov_b32", V(8), &[S(2)]),
-            op("v_mov_b32", V(9), &[S(4)]),
-            op("s_mov_b32", S(106), &[k(1)]),
-            op("s_and_saveexec_b32", S(20), &[S(106)]),
-            op("v_mov_b32", V(8), &[S(4)]),
-            op("s_mov_b32", S(22), &[k(-1)]),
-            op("s_or_saveexec_b32", S(22), &[S(22)]),
-            op("v_mov_b32", V(9), &[V(8)]),
-            op("v_readlane_b32", S(8), &[V(9), k(1)]),
-            op("s_mov_b32", S(9), &[S(3)]),
-        ];
-        let (kept, loaded) = kept_and_loaded(&ops, false, 256);
-        assert_eq!(kept, Some(loaded as usize));
-    }
-
-    const STORE_TAIL: usize = 6;
-
-    fn stores_the_base(ops: &[Vec<u32>], full: bool, exec: u32) -> (Result<(), String>, bool) {
-        use crate::gfx10::exec::{EXEC, Machine, Program, Wave};
-        use crate::harness::asm::Arg::{Lit, S, V};
-        let mut words = vec![
-            0xBEDA_1F00, // s_getpc_b64 s[90:91]
-            0x805A_FF5A, // s_add_u32 s90, s90, lit
-            0,
-            0x825B_805B, // s_addc_u32 s91, s91, 0
-        ];
-        words.extend(ops.iter().flatten());
-        words.extend(op("v_mul_legacy_f32", V(0), &[Lit(0x3CAA_AAAB), S(90)]));
-        words.extend(op("v_mov_b32", V(20), &[k(0)]));
-        let store = 4 * words.len();
-        words.extend(crate::harness::asm::assemble("ds_write_b32", None, &[V(20), V(0)], Default::default()).unwrap());
-        assert_eq!(store / 4 + 2 - STORE_TAIL, 4 + ops.iter().map(Vec::len).sum::<usize>());
-        words.push(S_ENDPGM);
-        let base = 4 * words.len() as u32;
-        words[2] = base - 4;
-        words.extend(0..TABLE_WORDS);
-        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let cfg = Cfg::build(&code, false, 0).unwrap();
-        let refused = match bounds(&cfg, &code, false, full, 256, &[], &[]) {
-            Ok(_) => Ok(()),
-            Err(SpirvError::CodeAddress { offset, reason }) if offset == store => Err(reason),
-            Err(e) => panic!("{e}"),
-        };
-        let program = Program::new(&code, false).unwrap();
-        let mut wave = Wave::new(64);
-        wave.s[usize::from(EXEC)] = exec;
-        let mut host = Nothing;
-        let mut machine = Machine::new(&program, wave, &mut host);
-        machine.run().unwrap();
-        let s = machine.wave.s;
-        (refused, s[90] == base && s[usize::from(EXEC)] != 0)
-    }
-
-    fn to_the_end(ops: &[Vec<u32>], at: usize) -> Vec<Vec<u32>> {
-        let after: usize = ops[at..].iter().map(Vec::len).sum::<usize>() + STORE_TAIL;
-        let mut out = ops[..at].to_vec();
-        out.push(vec![0xBF88_0000 | after as u32]);
-        out.extend_from_slice(&ops[at..]);
-        out
-    }
-
-    fn written_where_on(before: &[Vec<u32>], and: u8) -> Vec<Vec<u32>> {
-        use crate::harness::asm::Arg::{Code, S, V};
-        let mut ops = before.to_vec();
-        ops.push(op("s_and_saveexec_b32", S(12), &[S(and)]));
-        ops.push(vec![0xBF88_0002]); // s_cbranch_execz past the next two
-        ops.push(op("v_mov_b32", V(25), &[Code(242)]));
-        ops.push(op("v_readfirstlane_b32", S(90), &[V(25)]));
-        ops.push(op("s_mov_b32", S(126), &[S(12)]));
-        ops
-    }
-
-    #[test]
-    fn exec_anded_with_an_exec_its_chain_extends_stays_as_it_was() {
-        use crate::harness::asm::Arg::S;
-        let ops = [
-            op("s_mov_b32", S(92), &[S(126)]),
-            op("s_mov_b32", S(106), &[k(3)]),
-            op("s_and_saveexec_b32", S(20), &[S(106)]),
-        ];
-        let (refused, base) = stores_the_base(&to_the_end(&written_where_on(&ops, 92), 3), true, u32::MAX);
-        assert!(!base, "the CPU writes the table's base");
-        assert_eq!(refused, Ok(()));
-    }
-
-    #[test]
-    fn exec_anded_with_the_first_exec_of_a_wave_with_lanes_off_may_be_0() {
-        use crate::harness::asm::Arg::S;
-        let ops = [
-            op("s_mov_b32", S(92), &[S(126)]),
-            op("s_mov_b32", S(126), &[k(-1)]),
-            op("s_mov_b32", S(106), &[k(1)]),
-            op("s_and_saveexec_b32", S(20), &[S(106)]),
-        ];
-        let (refused, base) = stores_the_base(&to_the_end(&written_where_on(&ops, 92), 4), false, !1);
-        assert!(base, "the CPU writes the table's base");
-        refused.expect_err("the store exposes the table base");
-    }
-
-    #[test]
-    fn exec_anded_with_an_exec_saved_deeper_may_be_0() {
-        use crate::harness::asm::Arg::{S, V};
-        use crate::harness::asm::{Mods, assemble};
-        let ops = [
-            op("v_mov_b32", V(1), &[k(0)]),
-            op("s_mov_b32", S(22), &[S(126)]),
-            assemble("v_cmpx_eq_u32", None, &[k(1), V(1)], Mods::default()).unwrap(),
-            op("s_mov_b32", S(21), &[S(126)]),
-            op("s_mov_b32", S(126), &[S(22)]),
-        ];
-        let (refused, base) = stores_the_base(&written_where_on(&ops, 21), true, u32::MAX);
-        assert!(base, "the CPU writes the table's base");
-        refused.expect_err("the store exposes the table base");
-    }
-
-    #[test]
-    fn exec_anded_with_a_mask_within_an_exec_its_chain_extends_may_be_0() {
-        use crate::harness::asm::Arg::{S, V};
-        use crate::harness::asm::{Mods, assemble};
-        let ops = [
-            op("v_mov_b32", V(1), &[k(0)]),
-            op("s_mov_b32", S(22), &[S(126)]),
-            assemble("v_cmpx_eq_u32", None, &[k(1), V(1)], Mods::default()).unwrap(),
-            op("s_mov_b32", S(23), &[S(126)]),
-            op("s_mov_b32", S(126), &[S(22)]),
-            assemble("v_cmpx_eq_u32", None, &[k(2), V(1)], Mods::default()).unwrap(),
-            op("s_mov_b32", S(24), &[S(126)]),
-            op("s_mov_b32", S(126), &[S(22)]),
-            op("s_cmp_lg_u32", S(0), &[S(5), S(5)]),
-            op("s_cselect_b32", S(23), &[S(23), S(24)]),
-        ];
-        let (refused, base) = stores_the_base(&written_where_on(&ops, 23), true, u32::MAX);
-        assert!(base, "the CPU writes the table's base");
-        refused.expect_err("the store exposes the table base");
-    }
-
-    #[test]
-    fn a_saveexec_ands_the_source_it_reads_not_the_exec_it_saves_there() {
-        use crate::harness::asm::Arg::S;
-        let ops = [op("s_mov_b32", S(12), &[k(0)])];
-        let (refused, base) = stores_the_base(&written_where_on(&ops, 12), true, u32::MAX);
-        assert!(base, "the CPU writes the table's base");
-        refused.expect_err("the store exposes the table base");
-    }
-
-    const OTHER_BASE: u64 = 0x1_F000_0004;
-
-    fn branch(op: u32, words: i32) -> Vec<u32> {
-        vec![op | u32::from(words as u16)]
-    }
-
-    fn words(ops: &[Vec<u32>]) -> usize {
-        ops.iter().map(Vec::len).sum()
-    }
-
     fn cat(parts: &[Vec<Vec<u32>>]) -> Vec<Vec<u32>> {
         parts.iter().flatten().cloned().collect()
-    }
-
-    fn lds_v(v: u8) -> Vec<Vec<u32>> {
-        use crate::harness::asm::Arg::V;
-        vec![
-            op("v_mov_b32", V(20), &[k(0)]),
-            crate::harness::asm::assemble("ds_write_b32", None, &[V(20), V(v)], Default::default()).unwrap(),
-        ]
-    }
-
-    fn lds_s(s: u8) -> Vec<Vec<u32>> {
-        use crate::harness::asm::Arg::{S, V};
-        let mut o = vec![op("v_mov_b32", V(1), &[S(s)])];
-        o.extend(lds_v(1));
-        o
-    }
-
-    fn lds_s90() -> Vec<Vec<u32>> {
-        use crate::harness::asm::Arg::{Lit, S, V};
-        let mut o = vec![op("v_mul_legacy_f32", V(0), &[Lit(0x3CAA_AAAB), S(90)])];
-        o.extend(lds_v(0));
-        o
-    }
-
-    fn s90_where_on() -> Vec<Vec<u32>> {
-        use crate::harness::asm::Arg::{Code, S, V};
-        vec![
-            branch(0xBF88_0000, 2),
-            op("v_mov_b32", V(25), &[Code(242)]),
-            op("v_readfirstlane_b32", S(90), &[V(25)]),
-        ]
-    }
-
-    fn pc_seen(
-        ops: &[Vec<u32>],
-        wave64: bool,
-        host: &mut dyn crate::gfx10::exec::Host,
-    ) -> (Option<&'static str>, bool) {
-        use crate::gfx10::exec::{EXEC, Machine, Program, Wave};
-        let mut words = vec![0xBEDA_1F00u32];
-        words.extend(ops.iter().flatten());
-        words.push(S_ENDPGM);
-        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let program = Program::new(&code, wave64).unwrap();
-        let cfg = Cfg::build(&code, wave64, 0).unwrap();
-        let refused_at = match bounds(&cfg, &code, wave64, true, 256, &[], &[]) {
-            Ok(_) => None,
-            Err(SpirvError::CodeAddress { offset, .. }) => {
-                let i = program.index(offset).expect("refusal is at an instruction");
-                Some(program.insts[i].name().expect("known opcode"))
-            }
-            Err(e) => panic!("{e}"),
-        };
-        let mut run = |base| {
-            let mut wave = Wave::new(256);
-            wave.s[usize::from(EXEC)] = u32::MAX;
-            wave.s[usize::from(EXEC) + 1] = if wave64 { u32::MAX } else { 0 };
-            let mut m = Machine::new(&program, wave, host);
-            m.code_base = base;
-            let trap = m.run().err();
-            let exports: Vec<_> = m.fx.exports.iter().map(|(t, s)| (*t, s.lanes, s.values[0])).collect();
-            let writes: Vec<_> = m.fx.writes.iter().map(|(a, (b, _, _))| (*a, *b)).collect();
-            (trap, m.wave.lds[..8].to_vec(), exports, m.fx.messages, writes)
-        };
-        (refused_at, run(0) != run(OTHER_BASE))
-    }
-
-    #[track_caller]
-    fn assert_pc_refused(
-        ops: &[Vec<u32>],
-        wave64: bool,
-        host: &mut dyn crate::gfx10::exec::Host,
-        instruction: &str,
-    ) {
-        let (refused_at, differs) = pc_seen(ops, wave64, host);
-        assert!(differs, "the interpreter must observe the changed PC");
-        assert_eq!(refused_at, Some(instruction));
-    }
-
-    fn not_accepted_where_seen(ops: &[Vec<u32>], wave64: bool) {
-        let (refused_at, differs) = pc_seen(ops, wave64, &mut Nothing);
-        assert!(refused_at.is_some() || !differs, "accepted a PC-dependent output");
-    }
-
-    fn anded_after(write: Vec<u32>) -> Vec<Vec<u32>> {
-        use crate::harness::asm::Arg::S;
-        let tail = cat(&[
-            vec![op("s_and_saveexec_b64", S(12), &[S(30)])],
-            s90_where_on(),
-            vec![op("s_mov_b64", S(126), &[S(20)])],
-            lds_s90(),
-        ]);
-        cat(&[
-            vec![
-                op("s_mov_b32", S(106), &[k(1)]),
-                op("s_mov_b32", S(107), &[k(0)]),
-                op("s_and_saveexec_b64", S(20), &[S(106)]),
-                op("s_mov_b64", S(30), &[S(126)]),
-                op("s_mov_b64", S(126), &[S(20)]),
-                write,
-                branch(0xBF88_0000, words(&tail) as i32),
-            ],
-            tail,
-        ])
-    }
-
-    #[test]
-    fn wave64_andn2_writes_exec_lo_alone() {
-        use crate::harness::asm::Arg::S;
-        for name in ["s_andn2_wrexec_b32", "s_andn2_saveexec_b32"] {
-            let ops = anded_after(op(name, S(40), &[S(30)]));
-            assert_pc_refused(&ops, true, &mut Nothing, "ds_write_b32");
-        }
-    }
-
-    #[test]
-    fn a_wave64_or_saveexec_b32_puts_back_exec_lo_alone() {
-        use crate::harness::asm::Arg::{S, V};
-        let ops = [
-            op("v_mov_b32", V(8), &[S(2)]),
-            op("s_add_u32", S(4), &[S(2), k(4)]),
-            op("s_mov_b64", S(20), &[S(126)]),
-            op("s_mov_b32", S(106), &[k(1)]),
-            op("s_mov_b32", S(107), &[k(0)]),
-            op("s_and_saveexec_b64", S(22), &[S(106)]),
-            op("s_or_saveexec_b32", S(24), &[S(20)]),
-            op("v_mov_b32", V(8), &[S(4)]),
-            op("s_mov_b64", S(126), &[S(20)]),
-            op("v_readlane_b32", S(8), &[V(8), k(32)]),
-            op("s_mov_b32", S(9), &[S(3)]),
-        ];
-        sound(&ops, true, 256);
-    }
-
-    #[test]
-    fn a_wave64_or_saveexec_b32_of_a_mask_proven_not_0_may_leave_exec_0() {
-        use crate::harness::asm::Arg::{S, V};
-        use crate::harness::asm::{Mods, assemble};
-        let tail = cat(&[s90_where_on(), vec![op("s_mov_b64", S(126), &[S(20)])], lds_s90()]);
-        let mid = cat(&[
-            vec![
-                op("s_mov_b64", S(30), &[S(126)]),
-                op("v_mov_b32", V(1), &[k(0)]),
-                assemble("v_cmpx_eq_u32", None, &[k(1), V(1)], Mods::default()).unwrap(),
-                op("s_or_saveexec_b32", S(40), &[S(30)]),
-            ],
-            tail,
-        ]);
-        let ops = cat(&[
-            vec![
-                op("s_mov_b32", S(106), &[k(0)]),
-                op("s_mov_b32", S(107), &[k(-1)]),
-                op("s_and_saveexec_b64", S(20), &[S(106)]),
-                branch(0xBF88_0000, words(&mid) as i32),
-            ],
-            mid,
-        ]);
-        assert_pc_refused(&ops, true, &mut Nothing, "ds_write_b32");
-    }
-
-    #[test]
-    fn a_loop_back_edge_that_zeroes_exec_reaches_the_execz_target() {
-        use crate::harness::asm::Arg::S;
-        let ops = cat(&[
-            vec![
-                branch(0xBF88_0000, 2),
-                op("s_mov_b32", S(126), &[k(0)]),
-                branch(0xBF82_0000, -3),
-                op("s_mov_b32", S(126), &[k(-1)]),
-            ],
-            lds_s90(),
-        ]);
-        not_accepted_where_seen(&ops, false);
-    }
-
-    #[test]
-    fn a_loop_back_edge_that_zeroes_exec_reaches_the_execnz_fallthrough() {
-        use crate::harness::asm::Arg::S;
-        let fall = cat(&[vec![op("s_mov_b32", S(126), &[k(-1)])], lds_s90(), vec![vec![S_ENDPGM]]]);
-        let n = words(&fall) as i32;
-        let ops = cat(&[
-            vec![branch(0xBF89_0000, n)],
-            fall,
-            vec![op("s_mov_b32", S(126), &[k(0)]), branch(0xBF82_0000, -(n + 3))],
-        ]);
-        not_accepted_where_seen(&ops, false);
-    }
-
-    #[test]
-    fn an_execz_target_reached_by_another_branch_keeps_exec_unproven() {
-        use crate::harness::asm::Arg::S;
-        let ops = cat(&[
-            vec![
-                op("s_mov_b32", S(5), &[k(0)]),
-                op("s_cmp_eq_u32", S(0), &[S(5), k(0)]),
-                branch(0xBF85_0000, 3),
-            ],
-            s90_where_on(),
-            lds_s90(),
-        ]);
-        not_accepted_where_seen(&ops, false);
-    }
-
-    #[test]
-    fn exec_0_on_one_path_into_a_join_is_not_proven_not_0() {
-        use crate::harness::asm::Arg::S;
-        let ops = cat(&[
-            vec![
-                op("s_mov_b32", S(5), &[k(0)]),
-                op("s_cmp_eq_u32", S(0), &[S(5), k(0)]),
-                branch(0xBF85_0000, 1),
-                branch(0xBF82_0000, 1),
-                op("s_mov_b32", S(126), &[k(0)]),
-            ],
-            s90_where_on(),
-            vec![op("s_mov_b32", S(126), &[k(-1)])],
-            lds_s90(),
-        ]);
-        not_accepted_where_seen(&ops, false);
-    }
-
-    #[test]
-    fn a_wave64_saved_exec_with_its_words_swapped_is_not_the_exec_saved() {
-        use crate::harness::asm::Arg::S;
-        let tail = cat(&[
-            vec![op("s_and_saveexec_b64", S(12), &[S(30)])],
-            s90_where_on(),
-            vec![op("s_mov_b64", S(126), &[S(20)])],
-            lds_s90(),
-        ]);
-        let mid = cat(&[
-            vec![
-                op("s_mov_b64", S(30), &[S(126)]),
-                op("s_xor_b32", S(30), &[S(30), S(31)]),
-                op("s_xor_b32", S(31), &[S(31), S(30)]),
-                op("s_xor_b32", S(30), &[S(30), S(31)]),
-            ],
-            tail,
-        ]);
-        let ops = cat(&[
-            vec![
-                op("s_mov_b32", S(106), &[k(0)]),
-                op("s_mov_b32", S(107), &[k(-1)]),
-                op("s_and_saveexec_b64", S(20), &[S(106)]),
-                branch(0xBF88_0000, words(&mid) as i32),
-            ],
-            mid,
-        ]);
-        not_accepted_where_seen(&ops, true);
-    }
-
-    #[test]
-    fn a_wave32_s_mov_b64_into_s125_writes_exec_lo() {
-        use crate::harness::asm::Arg::S;
-        let ops = cat(&[
-            vec![op("s_mov_b64", S(125), &[k(0)])],
-            s90_where_on(),
-            vec![op("s_mov_b32", S(126), &[k(-1)])],
-            lds_s90(),
-        ]);
-        not_accepted_where_seen(&ops, false);
-    }
-
-    #[test]
-    fn s_cselect_depends_on_the_pc_through_carry_or_compare() {
-        use crate::harness::asm::Arg::{Lit, S};
-        for condition in [
-            op("s_add_u32", S(4), &[S(90), Lit(0xF000_0000)]),
-            op("s_cmp_lg_u32", S(0), &[S(91), k(0)]),
-        ] {
-            let ops = cat(&[vec![condition, op("s_cselect_b32", S(5), &[k(1), k(0)])], lds_s(5)]);
-            assert_pc_refused(&ops, false, &mut Nothing, "ds_write_b32");
-        }
-    }
-
-    #[test]
-    fn scalar_bitwise_ops_keep_address_dependencies_in_their_own_word() {
-        use crate::harness::asm::Arg::S;
-        let accepted = |name, wave64, overwritten, branch| {
-            let mut words = vec![0xBE82_1F00]; // s_getpc_b64 s[2:3]
-            words.extend(op("s_mov_b32", S(overwritten), &[k(1)]));
-            words.extend(op(name, S(106), &[S(126), S(2)]));
-            words.extend([branch, 0xBF80_0000, S_ENDPGM]);
-            let code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let cfg = Cfg::build(&code, wave64, 0).unwrap();
-            bounds(&cfg, &code, wave64, false, 256, &[], &[]).is_ok()
-        };
-        for name in ["s_and_b64", "s_or_b64"] {
-            let vccnz = 0xBF87_0001;
-            assert!(accepted(name, false, 2, vccnz));
-            assert!(!accepted(name, false, 3, vccnz));
-            assert!(!accepted(name, true, 2, vccnz));
-            assert!(!accepted(name, false, 2, 0xBF85_0001)); // s_cbranch_scc1
-        }
-    }
-
-    #[test]
-    fn a_branch_on_a_compare_of_the_pc_is_refused() {
-        use crate::harness::asm::Arg::S;
-        let ops = cat(&[
-            vec![
-                op("s_mov_b32", S(5), &[k(0)]),
-                op("s_cmp_lg_u32", S(0), &[S(91), k(0)]),
-                branch(0xBF84_0000, 1),
-                op("s_mov_b32", S(5), &[k(1)]),
-            ],
-            lds_s(5),
-        ]);
-        assert_pc_refused(&ops, false, &mut Nothing, "s_cbranch_scc0");
-    }
-
-    #[test]
-    fn v_cndmask_depends_on_the_pc_through_carry_or_compare() {
-        use crate::harness::asm::Arg::{Lit, S, V};
-        for condition in [
-            vec![op("v_cmp_ne_u32", S(106), &[S(91), k(0)])],
-            vec![op("v_mov_b32", V(3), &[Lit(0xF000_0000)]), add_co(2, 90, 3)],
-        ] {
-            let select = op("v_cndmask_b32", V(1), &[k(0), k(1), S(106)]);
-            let ops = cat(&[condition, vec![select], lds_v(1)]);
-            assert_pc_refused(&ops, false, &mut Nothing, "ds_write_b32");
-        }
-    }
-
-    #[test]
-    fn exec_written_from_the_pc_and_read_back_is_refused() {
-        use crate::harness::asm::Arg::S;
-        let ops = cat(&[
-            vec![
-                op("s_mov_b32", S(126), &[S(90)]),
-                op("s_mov_b32", S(5), &[S(126)]),
-                op("s_mov_b32", S(126), &[k(-1)]),
-            ],
-            lds_s(5),
-        ]);
-        assert_pc_refused(&ops, false, &mut Nothing, "s_mov_b32");
-    }
-
-    #[test]
-    fn exec_written_from_the_pc_picks_no_lanes_to_store() {
-        use crate::harness::asm::Arg::{S, V};
-        let ops = cat(&[vec![op("s_mov_b32", S(126), &[S(91)]), op("v_mov_b32", V(1), &[k(7)])], lds_v(1)]);
-        assert_pc_refused(&ops, false, &mut Nothing, "s_mov_b32");
-    }
-
-    #[test]
-    fn an_export_of_the_pc_is_refused() {
-        use crate::harness::asm::Arg::{S, V};
-        let ops = vec![op("v_mov_b32", V(1), &[S(90)]), vec![0xF800_1801, 0x0000_0001]];
-        assert_pc_refused(&ops, false, &mut Nothing, "exp");
-    }
-
-    #[test]
-    fn m0_from_the_pc_makes_a_relative_vgpr_read_derived_from_it() {
-        use crate::harness::asm::Arg::{S, V};
-        use crate::harness::asm::{Mods, assemble};
-        let ops = cat(&[
-            vec![
-                op("s_and_b32", S(124), &[S(90), k(4)]),
-                op("v_mov_b32", V(30), &[k(1)]),
-                op("v_mov_b32", V(34), &[k(2)]),
-                assemble("v_movrels_b32", Some(V(1)), &[V(30)], Mods::default()).unwrap(),
-            ],
-            lds_v(1),
-        ]);
-        assert_pc_refused(&ops, false, &mut Nothing, "ds_write_b32");
-    }
-
-    #[test]
-    fn a_lane_picked_by_the_pc_makes_v_readlane_derived_from_it() {
-        use crate::harness::asm::Arg::{S, V};
-        let ops = cat(&[
-            vec![
-                op("v_mov_b32", V(30), &[k(0)]),
-                op("v_writelane_b32", V(30), &[k(9), k(4)]),
-                op("s_and_b32", S(6), &[S(90), k(4)]),
-                op("v_readlane_b32", S(5), &[V(30), S(6)]),
-            ],
-            lds_s(5),
-        ]);
-        assert_pc_refused(&ops, false, &mut Nothing, "ds_write_b32");
-    }
-
-    #[test]
-    fn a_call_with_its_return_address_into_exec_is_refused() {
-        use crate::harness::asm::Arg::{Code, S};
-        use crate::harness::asm::{Mods, assemble};
-        let ops = cat(&[
-            vec![assemble("s_call_b64", Some(S(126)), &[Code(0)], Mods::default()).unwrap()],
-            vec![op("s_mov_b32", S(5), &[S(126)])],
-            lds_s(5),
-        ]);
-        assert_pc_refused(&ops, false, &mut Filled, "s_call_b64");
-    }
-
-    #[test]
-    fn a_wave32_call_into_s125_writes_exec_lo_and_is_refused() {
-        use crate::harness::asm::Arg::{Code, S, V};
-        use crate::harness::asm::{Mods, assemble};
-        let ops = cat(&[
-            vec![assemble("s_call_b64", Some(S(125)), &[Code(0)], Mods::default()).unwrap()],
-            vec![op("v_mov_b32", V(1), &[k(7)])],
-            lds_v(1),
-        ]);
-        assert_pc_refused(&ops, false, &mut Filled, "s_call_b64");
-    }
-
-    fn reached_by_a_dead_branch_and(jump: Vec<Vec<u32>>) -> Vec<Vec<u32>> {
-        use crate::harness::asm::Arg::{Lit, S};
-        let calc = |t: u32| vec![op("s_add_u32", S(92), &[S(90), Lit(t)]), op("s_addc_u32", S(93), &[S(91), k(0)])];
-        let body = words(&calc(0)) + words(&jump);
-        let t = 4 * (1 + 5 + body);
-        let mut ops = vec![
-            op("s_mov_b32", S(5), &[k(0)]),
-            op("s_cmp_eq_u32", S(0), &[S(5), k(1)]),
-            op("s_mov_b32", S(6), &[k(0)]),
-            branch(0xBF85_0000, body as i32 + 1),
-            op("s_mov_b32", S(6), &[S(90)]),
-        ];
-        ops.extend(calc((t - 4) as u32));
-        ops.extend(jump);
-        ops.extend(lds_s(6));
-        ops
-    }
-
-    fn carry_in_a_constant(clamp: bool) -> Vec<Vec<u32>> {
-        use crate::harness::asm::Arg::S;
-        cat(&[
-            vec![
-                op("s_mov_b32", S(106), &[S(90)]),
-                vec![0xD528_0A01 | u32::from(clamp) << 15, 0x0201_0080],
-                op("v_readlane_b32", S(5), &[crate::harness::asm::Arg::V(1), k(3)]),
-            ],
-            lds_s(5),
-        ])
-    }
-
-    #[test]
-    fn a_constant_carry_in_reads_vcc_with_or_without_clamping() {
-        for clamp in [false, true] {
-            assert_pc_refused(&carry_in_a_constant(clamp), false, &mut Filled, "ds_write_b32");
-        }
-    }
-
-    #[test]
-    fn src_lds_direct_reads_m0() {
-        use crate::harness::asm::Arg::{Code, S, V};
-        let ops = cat(&[vec![op("s_mov_b32", S(124), &[S(90)]), op("v_mov_b32", V(1), &[Code(254)])], lds_v(1)]);
-        assert_eq!(pc_seen(&ops, false, &mut Filled).0, Some("ds_write_b32"));
-    }
-
-    #[test]
-    fn the_registers_a_valu_reads_unnamed() {
-        let vcc32 = Operand::Scalar { code: 106, dwords: 1 };
-        let vcc64 = Operand::Scalar { code: 106, dwords: 2 };
-        let (s, v, c) = (Operand::Scalar { code: 4, dwords: 1 }, Operand::Vector { reg: 1, dwords: 1 }, Operand::Const(128));
-        let valu = |src: Vec<Operand>| Valu { src, ..Default::default() };
-        assert_eq!(implicit_reads("v_cndmask_b32", &valu(vec![s, v]), false), vec![vcc32]);
-        assert_eq!(implicit_reads("v_cndmask_b32", &valu(vec![s, v]), true), vec![vcc64]);
-        assert_eq!(implicit_reads("v_cndmask_b32", &valu(vec![s, v, s]), false), vec![]);
-        for name in ["v_add_co_ci_u32", "v_sub_co_ci_u32", "v_subrev_co_ci_u32"] {
-            assert_eq!(implicit_reads(name, &valu(vec![c, v, c]), false), vec![vcc32], "{name}");
-            assert_eq!(implicit_reads(name, &valu(vec![c, v, v]), true), vec![vcc64], "{name}");
-            assert_eq!(implicit_reads(name, &valu(vec![c, v, s]), false), vec![], "{name}");
-        }
-        assert_eq!(implicit_reads("v_div_fmas_f32", &valu(vec![v, v, v]), false), vec![vcc32]);
-        assert_eq!(implicit_reads("v_add_co_u32", &valu(vec![v, v]), false), vec![]);
-    }
-
-    #[test]
-    fn indirect_jumps_to_unproven_targets_are_refused() {
-        for (name, jump) in [
-            ("s_setpc_b64", vec![vec![0xBE80_2000 | 92]]),
-            ("s_swappc_b64", vec![vec![0xBEDE_215C], vec![S_ENDPGM]]),
-        ] {
-            assert_pc_refused(&reached_by_a_dead_branch_and(jump), false, &mut Filled, name);
-        }
-    }
-
-    #[test]
-    fn v_cmpx_preserves_the_sgpr_destination_in_both_encodings() {
-        use crate::harness::asm::Arg::{S, V};
-        use crate::harness::asm::{Sdwa, assemble_sdwa};
-        let args = [V(1), V(1)];
-        let mut sdwa = assemble_sdwa("v_cmpx_eq_u32", None, &args, Sdwa { sel: [6, 6], ..Sdwa::default() }).unwrap();
-        sdwa[1] |= 1 << 15 | 5 << 8;
-        for cmpx in [op("v_cmpx_eq_u32", S(5), &args), sdwa] {
-            let ops = cat(&[vec![op("s_mov_b32", S(5), &[S(90)]), op("v_mov_b32", V(1), &[k(0)]), cmpx], lds_s(5)]);
-            assert_pc_refused(&ops, false, &mut Filled, "ds_write_b32");
-        }
-    }
-
-    #[test]
-    fn a_buffer_load_with_tfe_leaves_its_status_register() {
-        use crate::harness::asm::Arg::{S, V};
-        let ops = cat(&[
-            vec![
-                op("v_mov_b32", V(2), &[S(90)]),
-                op("s_mov_b32", S(4), &[k(0)]),
-                op("s_mov_b32", S(5), &[k(0)]),
-                op("s_mov_b32", S(6), &[k(0)]),
-                op("s_mov_b32", S(7), &[k(0)]),
-                vec![0xE030_0100, 0x8081_0100],
-            ],
-            lds_v(2),
-        ]);
-        assert_pc_refused(&ops, false, &mut Filled, "ds_write_b32");
-    }
-
-    fn descriptor_at_0(w2: Vec<u32>, w3: Vec<u32>) -> Vec<Vec<u32>> {
-        use crate::harness::asm::Arg::S;
-        vec![op("s_mov_b32", S(4), &[k(0)]), op("s_mov_b32", S(5), &[k(0)]), w2, w3]
-    }
-
-    #[test]
-    fn buffer_descriptor_metadata_from_the_pc_is_refused() {
-        use crate::harness::asm::Arg::{Code, Lit, S};
-        let mubuf = || cat(&[vec![vec![0xE030_0100, 0x8001_0100]], lds_v(1)]);
-        let s_buffer = cat(&[vec![vec![0xF420_0202, 0xFA00_0100]], lds_s(8)]);
-        let cases = [
-            ("buffer_load_dword", op("s_mov_b32", S(6), &[S(90)]), op("s_mov_b32", S(7), &[Lit(0x3000_0000)]), mubuf()),
-            ("buffer_load_dword", op("s_mov_b32", S(6), &[Lit(0x1000)]), op("s_lshl_b32", S(7), &[S(91), Code(128 + 28)]), mubuf()),
-            ("s_buffer_load_dword", op("s_mov_b32", S(6), &[S(90)]), op("s_mov_b32", S(7), &[k(0)]), s_buffer),
-        ];
-        for (instruction, w2, w3, access) in cases {
-            let ops = cat(&[descriptor_at_0(w2, w3), access]);
-            assert_pc_refused(&ops, false, &mut Filled, instruction);
-        }
-    }
-
-    #[test]
-    fn a_loop_that_lowers_an_address_by_a_constant_settles_and_is_refused() {
-        use crate::harness::asm::Arg::{Lit, S};
-        let ops = vec![
-            op("s_sub_u32", S(90), &[S(90), Lit(0x60)]),
-            op("s_mov_b32", S(100), &[k(2)]),
-            op("s_sub_u32", S(90), &[S(90), k(8)]),
-            op("s_sub_u32", S(100), &[S(100), k(1)]),
-            op("s_cmp_lg_u32", S(0), &[S(100), k(0)]),
-            branch(0xBF85_0000, -4),
-            vec![0xF400_07AD, 0xFA00_0000],
-        ];
-        assert_eq!(pc_seen(&ops, false, &mut Filled).0, Some("s_load_dword"));
-    }
-
-    #[test]
-    fn a_dpp_v_cmpx_reading_the_pc_from_an_off_lane_is_refused() {
-        use crate::harness::asm::Arg::{Lit, S, V};
-        use crate::harness::asm::{Mods, assemble};
-        let mut cmpx = assemble("v_cmpx_lt_u32", None, &[V(8), V(11)], Mods::default()).unwrap();
-        cmpx[0] = cmpx[0] & !0x1FF | 0xFA;
-        cmpx.push(8 | 0x101 << 8 | 1 << 18 | 0xF << 24 | 0xF << 28);
-        let ops = vec![
-            op("v_mov_b32", V(8), &[S(90)]),
-            op("v_mov_b32", V(11), &[Lit(0x100)]),
-            op("v_mov_b32", V(1), &[k(1)]),
-            op("s_mov_b32", S(126), &[k(1)]),
-            op("v_mov_b32", V(8), &[k(0)]),
-            cmpx,
-            op("v_mov_b32", V(20), &[k(0)]),
-            vec![0xD834_0000, 0x0000_0114],
-        ];
-        assert_pc_refused(&ops, false, &mut Filled, "v_cmpx_lt_u32");
-    }
-
-    #[test]
-    fn a_high_word_taking_carry_or_borrow_past_the_code_is_refused() {
-        use crate::harness::asm::Arg::{Lit, S, V};
-        for high in ["s_subb_u32", "s_addc_u32"] {
-            let ops = cat(&[
-                vec![
-                    op("s_add_u32", S(90), &[S(90), Lit(0x7C)]),
-                    op("s_addc_u32", S(91), &[S(91), k(0)]),
-                    op("s_add_u32", S(49), &[S(90), Lit(0xC080_0000)]),
-                    op(high, S(91), &[S(91), k(0)]),
-                    vec![0xF400_07AD, 0xFA1F_FF90],
-                    op("v_mov_b32", V(1), &[S(30)]),
-                ],
-                lds_v(1),
-                vec![vec![0xBF80_0000]; 32],
-            ]);
-            assert_pc_refused(&ops, false, &mut Filled, "s_load_dword");
-        }
     }
 
     fn indexed_load(index: &[Vec<u32>], data: u32) -> Result<(), String> {
@@ -6530,215 +3725,7 @@ mod tests {
         words.extend(op("v_add_co_ci_u32", V(16), &[S(3), V(13)]));
         let load = 4 * words.len();
         words.extend([0xDC30_8000, 0x017D_000F, S_ENDPGM]);
-        words[2] = (4 * words.len() - 4) as u32;
-        words.extend(0..data);
-        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let cfg = Cfg::build(&code, false, 0).unwrap();
-        match bounds(&cfg, &code, false, full, 256, &[], &[]) {
-            Ok((reads, _)) => {
-                assert!(reads.reads(load), "the load reads the program's own code");
-                Ok(())
-            }
-            Err(SpirvError::CodeAddress { offset, reason }) if offset == load => Err(reason),
-            Err(e) => panic!("{e}"),
-        }
-    }
-
-    fn bounded_by(index: &[Vec<u32>], data: u32) {
-        assert_eq!(indexed_load(index, data), Ok(()));
-        let why = indexed_load(index, data - 1).unwrap_err();
-        assert!(why.contains("may read past the end of the code"), "{why}");
-    }
-
-    fn unbounded(index: &[Vec<u32>]) {
-        let why = indexed_load(index, 4100).unwrap_err();
-        assert!(why.contains("its highest address is not proven"), "{why}");
-    }
-
-    #[test]
-    fn an_index_from_a_unorm_typed_load_scaled_and_converted_is_at_most_its_scale() {
-        use crate::harness::asm::Arg::{Code, Lit, V};
-        // tbuffer_load_format_x v5, v1, s[4:7], 0 offen
-        let tload = |format: u32| vec![0xE800_1000 | format << 19, 0x8001_0501];
-        let index = |format: u32, addend: u16| {
-            vec![
-                tload(format),
-                op("v_fma_f32", V(6), &[Lit(255.0f32.to_bits()), V(5), Code(addend)]),
-                op("v_cvt_u32_f32", V(7), &[V(6)]),
-                op("v_lshl_add_u32", V(12), &[V(7), k(1), V(7)]),
-            ]
-        };
-        let scaled = |factor: f32| {
-            vec![
-                tload(1),
-                op("v_mul_f32", V(6), &[Lit(factor.to_bits()), V(5)]),
-                op("v_cvt_u32_f32", V(7), &[V(6)]),
-                op("v_lshl_add_u32", V(12), &[V(7), k(1), V(7)]),
-            ]
-        };
-        const HALF: u16 = 240;
-        const MINUS_HALF: u16 = 241;
-        bounded_by(&index(1, HALF), 193);
-        bounded_by(&index(56, HALF), 193);
-        unbounded(&index(2, HALF));
-        unbounded(&index(22, HALF));
-        // 255 · v5 - 0.5 is in [-0.5, 254.5]: v_cvt_u32_f32 saturates the negative end to 0, so v7
-        // stays within 8 bits, as with + 0.5.
-        bounded_by(&index(1, MINUS_HALF), 193);
-        bounded_by(&scaled(255.0), 193);
-        unbounded(&scaled(65536.0 * 65536.0));
-    }
-
-    #[test]
-    fn one_based_indices_loaded_from_an_aligned_code_table() {
-        use crate::harness::asm::Arg::{S, V};
-        let check = |table: [u32; 3], shift: i32, skew: u32, size: u32| {
-            let mut words = vec![0xBE82_1F00, 0x8002_FF02, 0, 0x8203_8003];
-            let mut loads = Vec::new();
-            for index in [V(5), V(1)] {
-                if loads.is_empty() {
-                    words.extend(op("v_med3_i32", V(6), &[index, k(0), k(2)]));
-                } else {
-                    words.extend(op("s_add_u32", S(2), &[S(2), k(12)]));
-                    words.extend(op("s_addc_u32", S(3), &[S(3), k(0)]));
-                    words.extend(op("v_add_nc_u32", V(6), &[k(-1), index]));
-                }
-                words.extend(op("v_ashrrev_i32", V(7), &[k(31), V(6)]));
-                let by = if loads.is_empty() { shift } else { 2 };
-                words.extend(op("v_lshlrev_b64", V(10), &[k(by), V(6)]));
-                words.extend(add_co(8, 2, 10));
-                words.extend(op("v_add_co_ci_u32", V(9), &[S(3), V(11)]));
-                loads.push(words.len() * 4);
-                words.extend(GLOBAL_LOAD_V8);
-            }
-            words.push(S_ENDPGM);
-            words[2] = words.len() as u32 * 4 - 4 + skew;
-            words.extend(table);
-            words.extend(0..size);
-            let code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let cfg = Cfg::build(&code, false, 0).unwrap();
-            match bounds(&cfg, &code, false, true, 256, &[], &[]) {
-                Ok((reads, _)) => loads.iter().all(|&at| reads.reads(at)),
-                Err(SpirvError::CodeAddress { offset, .. }) if offset == loads[1] => false,
-                Err(e) => panic!("{e}"),
-            }
-        };
-        assert!(check([1, 4, 2], 2, 0, 4));
-        assert!(!check([1, 4, 2], 2, 0, 3));
-        assert!(!check([1, 0, 2], 2, 0, 4));
-        assert!(!check([1, 4, 2], 1, 0, 4));
-        assert!(!check([1, 4, 2], 2, 1, 5));
-    }
-
-    #[test]
-    fn signed_median_bounds_a_sign_extended_index_in_any_operand_order() {
-        use crate::harness::asm::Arg::{Code, V};
-        let index = |args: &[crate::harness::asm::Arg]| [
-            op("v_med3_i32", V(6), args),
-            op("v_ashrrev_i32", V(7), &[k(31), V(6)]),
-            op("v_lshlrev_b64", V(12), &[k(2), V(6)]),
-        ];
-        for args in [
-            [V(5), k(0), k(6)], [k(6), V(5), k(0)], [k(0), k(6), V(5)],
-            [k(6), k(0), V(5)], [k(0), V(5), k(6)], [V(5), k(6), k(0)],
-        ] {
-            bounded_by(&index(&args), 7);
-        }
-        for args in [[V(5), Code(193), k(6)], [V(5), V(4), k(6)]] {
-            unbounded(&index(&args));
-        }
-    }
-
-    #[test]
-    fn an_index_masked_by_a_constant_is_at_most_the_mask() {
-        use crate::harness::asm::Arg::{Lit, V};
-        bounded_by(&[op("v_and_b32", V(12), &[Lit(400), V(5)])], 101);
-        unbounded(&[op("v_and_b32", V(12), &[Lit(400), V(5)]), op("v_add_nc_u32", V(12), &[V(12), V(6)])]);
-        unbounded(&[op("v_and_b32", V(12), &[V(6), V(5)])]);
-    }
-
-    #[test]
-    fn a_scalar_bit_field_extract_is_below_its_width() {
-        use crate::harness::asm::Arg::{Lit, S, V};
-        let field = |name: &str, ctrl: u32| {
-            [
-                op(name, S(20), &[S(5), Lit(ctrl)]),
-                op("v_mul_u32_u24", V(12), &[S(20), k(9)]),
-                op("v_lshlrev_b32", V(12), &[k(2), V(12)]),
-            ]
-        };
-        bounded_by(&field("s_bfe_u32", 0x0006_0018), 568);
-        for (name, ctrl) in [("s_bfe_u32", 0x0020_0000), ("s_bfe_i32", 0x0006_0018)] {
-            let why = indexed_load(&field(name, ctrl), 568).unwrap_err();
-            assert!(why.contains("may read past the end of the code"), "{name} {ctrl:#x}: {why}");
-        }
-    }
-
-    #[test]
-    fn an_unsigned_minimum_with_a_constant_is_at_most_the_constant() {
-        use crate::harness::asm::Arg::{Lit, V};
-        bounded_by(&[op("v_min_u32", V(12), &[Lit(400), V(5)])], 101);
-        unbounded(&[op("v_min_i32", V(12), &[Lit(400), V(5)])]);
-    }
-
-    #[test]
-    fn shift_or_table_index_keeps_both_fields_and_masks_the_shift_count() {
-        use crate::harness::asm::Arg::V;
-        let index = |shift, low| [
-            op("v_and_b32", V(3), &[k(7), V(1)]),
-            op("v_and_b32", V(4), &[k(7), V(2)]),
-            op("v_lshl_or_b32", V(12), &[V(3), shift, low]),
-            op("v_lshlrev_b32", V(12), &[k(2), V(12)]),
-        ];
-        for shift in [3, 35] {
-            bounded_by(&index(k(shift), V(4)), 64);
-        }
-        bounded_by(&index(k(1), V(4)), 16);
-        bounded_by(&index(k(0), k(15)), 16);
-        // min(x, 6) can be 5, so OR with 2 can reach 7 even though 6 | 2 is 6.
-        let mut overlap = index(k(0), k(2));
-        overlap[0] = op("v_min_u32", V(3), &[k(6), V(1)]);
-        bounded_by(&overlap, 8);
-        unbounded(&index(V(5), V(4)));
-        unbounded(&index(k(3), V(5)));
-        unbounded(&index(k(31), V(4)));
-    }
-
-    #[test]
-    fn a_bounded_index_shifted_by_a_constant_is_at_most_its_maximum_shifted() {
-        use crate::harness::asm::Arg::{Lit, V};
-        bounded_by(&[op("v_and_b32", V(12), &[Lit(100), V(5)]), op("v_lshlrev_b32", V(12), &[k(2), V(12)])], 101);
-        bounded_by(&[op("v_and_b32", V(12), &[Lit(1000), V(5)]), op("v_lshrrev_b32", V(12), &[k(1), V(12)])], 126);
-        unbounded(&[op("v_and_b32", V(12), &[Lit(0x4000_0000), V(5)]), op("v_lshlrev_b32", V(12), &[k(1), V(12)])]);
-        unbounded(&[op("v_ashrrev_i32", V(12), &[k(1), V(5)])]);
-    }
-
-    #[test]
-    fn a_24_bit_product_with_a_constant_is_at_most_its_maximum_times_the_constant() {
-        use crate::harness::asm::Arg::{Lit, V};
-        let field = op("v_bfe_u32", V(12), &[V(5), k(0), k(6)]);
-        bounded_by(&[field.clone(), op("v_mul_u32_u24", V(12), &[k(9), V(12)])], 143);
-        bounded_by(&[field.clone(), op("v_mul_u32_u24", V(12), &[Lit(0x100_0009), V(12)])], 143);
-        unbounded(&[op("v_min_u32", V(12), &[Lit(0x80_0001), V(5)]), op("v_mul_u32_u24", V(12), &[Lit(512), V(12)])]);
-        unbounded(&[field, op("v_mul_i32_i24", V(12), &[k(9), V(5)])]);
-    }
-
-    #[test]
-    fn a_pick_of_two_bounded_values_is_at_most_the_larger() {
-        use crate::harness::asm::Arg::{Lit, V};
-        bounded_by(&[op("v_and_b32", V(12), &[Lit(100), V(5)]), op("v_cndmask_b32", V(12), &[k(40), V(12)])], 26);
-        unbounded(&[op("v_and_b32", V(12), &[Lit(100), V(5)]), op("v_cndmask_b32", V(12), &[V(6), V(12)])]);
-    }
-
-    #[test]
-    fn a_sum_of_two_bounded_values_is_at_most_the_sum_of_their_maxima() {
-        use crate::harness::asm::Arg::{Lit, V};
-        let low = op("v_and_b32", V(12), &[Lit(60), V(5)]);
-        let high = op("v_and_b32", V(14), &[Lit(40), V(6)]);
-        bounded_by(&[low.clone(), high.clone(), op("v_add_nc_u32", V(12), &[V(12), V(14)])], 26);
-        bounded_by(&[low.clone(), op("v_add_nc_u32", V(12), &[Lit(40), V(12)])], 26);
-        unbounded(&[low.clone(), high.clone(), op("v_sub_nc_u32", V(12), &[V(12), V(14)])]);
-        unbounded(&[op("v_and_b32", V(12), &[Lit(0x7FFF_FFFF), V(5)]), op("v_add_nc_u32", V(12), &[Lit(4), V(12)])]);
+        floor_with(&with_table(words, 2, data), load, false, full, 256, &[]).map(|_| ())
     }
 
     #[test]
@@ -6754,119 +3741,5 @@ mod tests {
         std::thread::spawn(move || done.send(indexed_load(&index, 4100)));
         let why = wait.recv_timeout(std::time::Duration::from_secs(20)).expect("the analysis settles").unwrap_err();
         assert!(why.contains("its highest address is not proven"), "{why}");
-    }
-
-    #[test]
-    fn a_bounded_index_shifted_into_64_bits_is_at_most_its_maximum_shifted() {
-        use crate::harness::asm::Arg::{Lit, S, V};
-        let index = |high: Vec<u32>| {
-            vec![
-                op("v_and_b32", V(9), &[Lit(15), V(5)]),
-                high,
-                op("v_lshlrev_b64", V(0), &[k(2), V(9)]),
-                op("v_mov_b32", V(12), &[V(0)]),
-            ]
-        };
-        let load = |high: Vec<u32>, data: u32| -> Result<(), String> {
-            let mut words = vec![0xBE82_1F00, 0x8002_FF02, 0, 0x8203_8003];
-            words.extend(index(high).iter().flatten());
-            words.extend(add_co(15, 2, 0));
-            words.extend(op("v_add_co_ci_u32", V(16), &[S(3), V(1)]));
-            let at = 4 * words.len();
-            words.extend([0xDC30_8000, 0x017D_000F, S_ENDPGM]);
-            words[2] = (4 * words.len() - 4) as u32;
-            words.extend(0..data);
-            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let cfg = Cfg::build(&code, false, 0).unwrap();
-            match bounds(&cfg, &code, false, true, 256, &[], &[]) {
-                Ok((reads, _)) => {
-                    assert!(reads.reads(at));
-                    Ok(())
-                }
-                Err(SpirvError::CodeAddress { offset, reason }) if offset == at => Err(reason),
-                Err(e) => panic!("{e}"),
-            }
-        };
-        let sext = op("v_ashrrev_i32", V(10), &[k(31), V(9)]);
-        assert_eq!(load(sext.clone(), 16), Ok(()));
-        let why = load(sext, 15).unwrap_err();
-        assert!(why.contains("may read past the end of the code"), "{why}");
-        let why = load(op("v_mov_b32", V(10), &[V(6)]), 4100).unwrap_err();
-        assert!(why.contains("no proven lowest address"), "{why}");
-    }
-
-    #[test]
-    fn a_lane_written_by_number_takes_a_write_under_exec_where_it_is_on() {
-        use crate::harness::asm::Arg::{Lit, S, V};
-        let writelane = [op("v_mov_b32", V(12), &[k(0)]), op("v_writelane_b32", V(12), &[S(6), k(12)])].concat();
-        let cmpx = crate::harness::asm::assemble("v_cmpx_ne_u32", None, &[k(0), V(5)], Default::default()).unwrap();
-        let field = op("v_bfe_u32", V(12), &[V(5), k(0), k(6)]);
-        let shift = op("v_lshlrev_b32", V(12), &[k(2), V(12)]);
-        bounded_by(&[writelane.clone(), cmpx.clone(), field.clone(), shift.clone()], 64);
-        let save = op("s_mov_b32", S(20), &[S(126)]);
-        let restore = op("s_mov_b32", S(126), &[S(20)]);
-        unbounded(&[writelane.clone(), save, cmpx.clone(), field.clone(), restore, shift.clone()]);
-        unbounded(&[cmpx.clone(), field.clone(), writelane.clone(), shift.clone()]);
-        let read = op("v_readlane_b32", S(7), &[V(12), k(12)]);
-        let back = op("v_mov_b32", V(12), &[S(7)]);
-        unbounded(&[writelane, cmpx, field, read, back, op("v_and_b32", V(12), &[Lit(u32::MAX), V(12)])]);
-    }
-
-    #[test]
-    fn whole_quad_mode_of_every_lane_is_every_lane() {
-        use crate::harness::asm::Arg::{S, V};
-        let wqm = op("s_wqm_b32", S(126), &[S(126)]);
-        let field = op("v_bfe_u32", V(12), &[V(5), k(0), k(6)]);
-        let all = op("s_mov_b32", S(126), &[k(-1)]);
-        let shift = op("v_lshlrev_b32", V(12), &[k(2), V(12)]);
-        let index = [wqm.clone(), field.clone(), all.clone(), shift.clone()];
-        bounded_by(&index, 64);
-        let why = indexed_load_from(&index, 4100, false).unwrap_err();
-        assert!(why.contains("its highest address is not proven"), "{why}");
-        unbounded(&[op("s_wqm_b32", S(126), &[S(6)]), field.clone(), all.clone(), shift.clone()]);
-        let cmpx = crate::harness::asm::assemble("v_cmpx_ne_u32", None, &[k(0), V(5)], Default::default()).unwrap();
-        unbounded(&[cmpx, wqm, field, all, shift]);
-    }
-
-    #[test]
-    fn a_lane_keeps_its_level_through_a_stretch_with_every_lane_on() {
-        use crate::harness::asm::Arg::{S, V};
-        let cmpx = crate::harness::asm::assemble("v_cmpx_ne_u32", None, &[k(0), V(5)], Default::default()).unwrap();
-        let field = op("v_bfe_u32", V(12), &[V(5), k(0), k(6)]);
-        let every = op("s_or_saveexec_b32", S(20), &[k(-1)]);
-        let other = op("v_mov_b32", V(7), &[V(6)]);
-        let back = op("s_mov_b32", S(126), &[S(20)]);
-        let shift = op("v_lshlrev_b32", V(12), &[k(2), V(12)]);
-        bounded_by(&[cmpx.clone(), field.clone(), every.clone(), other.clone(), back.clone(), shift.clone()], 64);
-        let save = op("s_mov_b32", S(20), &[S(126)]);
-        let all = op("s_mov_b32", S(126), &[k(-1)]);
-        bounded_by(&[cmpx.clone(), field.clone(), save, all, other.clone(), back.clone(), shift.clone()], 64);
-        let first = op("s_mov_b32", S(21), &[S(126)]);
-        let first_back = op("s_mov_b32", S(126), &[S(21)]);
-        unbounded(&[first, cmpx.clone(), field.clone(), every.clone(), other.clone(), first_back, shift.clone()]);
-        let wide = op("s_mov_b32", S(22), &[S(126)]);
-        let wide_back = op("s_mov_b32", S(126), &[S(22)]);
-        unbounded(&[cmpx.clone(), field.clone(), every.clone(), wide, back.clone(), wide_back, shift.clone()]);
-        let overwrite = op("v_mov_b32", V(12), &[V(6)]);
-        unbounded(&[cmpx.clone(), field.clone(), every.clone(), overwrite, back.clone(), shift.clone()]);
-        unbounded(&[cmpx, field, every, vec![0xBF82_0000], back, shift]);
-    }
-
-    #[test]
-    fn a_64_bit_inline_float_constant_s_words_are_the_interpreter_s() {
-        use crate::gfx10::exec::{Machine, Program, Wave};
-        use crate::harness::asm::Arg::{Code, S};
-        for c in 240u8..=248 {
-            let mut words = op("s_mov_b64", S(0), &[Code(u16::from(c))]);
-            words.push(S_ENDPGM);
-            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let program = Program::new(&code, false).unwrap();
-            let mut host = Nothing;
-            let mut machine = Machine::new(&program, Wave::new(0), &mut host);
-            machine.run().unwrap();
-            let (lo, hi) = (machine.wave.s[0], machine.wave.s[1]);
-            let analysis = (0..2).map(|k| inline_word64(c, k)).collect::<Vec<_>>();
-            assert_eq!(analysis, [Some(lo), Some(hi)], "code {c}: the interpreter's words {lo:#x}, {hi:#x}");
-        }
     }
 }

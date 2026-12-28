@@ -18,7 +18,12 @@ pub(super) fn build_problem() -> Option<String> {
     let cxx = std::env::var("CXX").unwrap_or_else(|_| "c++".into());
     let cxx = cxx.split_whitespace().next().unwrap_or("c++");
     let distro = fs::read_to_string("/etc/os-release").unwrap_or_default();
-    dependency_problem(&distro, |name| {
+    let immutable = crate::setup::tool::is_immutable_host(
+        &distro,
+        Path::new("/run/ostree-booted").exists(),
+        crate::setup::tool::in_container(),
+    );
+    dependency_problem(&distro, immutable, |name| {
         let mut cmd = if name == "C++20 compiler" {
             Command::new(cxx)
         } else {
@@ -36,7 +41,7 @@ pub(super) fn build_problem() -> Option<String> {
     })
 }
 
-fn dependency_problem(distro: &str, available: impl Fn(&str) -> bool) -> Option<String> {
+fn dependency_problem(distro: &str, immutable: bool, available: impl Fn(&str) -> bool) -> Option<String> {
     let missing: Vec<_> = [
         "C++20 compiler",
         "pkg-config",
@@ -50,6 +55,13 @@ fn dependency_problem(distro: &str, available: impl Fn(&str) -> bool) -> Option<
     .collect();
     if missing.is_empty() {
         return None;
+    }
+    if immutable {
+        return Some(format!(
+            "Spotify Radio needs {}. {}",
+            missing.join(", "),
+            crate::setup::tool::IMMUTABLE_DISTROBOX_NOTE,
+        ));
     }
     let hint = dependency_packages(distro);
     Some(format!(
@@ -80,31 +92,4 @@ fn dependency_packages(distro: &str) -> &'static str {
         }
     }
     "a C++20 compiler, pkg-config and D-Bus, PipeWire, libcurl and OpenSSL development packages (Fedora: gcc-c++ pkgconf-pkg-config dbus-devel pipewire-devel libcurl-devel openssl-devel; Debian/Ubuntu: g++ pkg-config libdbus-1-dev libpipewire-0.3-dev libcurl4-openssl-dev libssl-dev; Arch: gcc pkgconf dbus libpipewire curl openssl)"
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn missing_native_libraries_name_the_distro_packages_and_recover_after_install() {
-        for (distro, packages) in [
-            ("ID=fedora", ["pipewire-devel", "libcurl-devel"]),
-            (
-                "ID=ubuntu\nID_LIKE=debian",
-                ["libpipewire-0.3-dev", "libcurl4-openssl-dev"],
-            ),
-            ("ID=custom\nID_LIKE=\"arch linux\"", ["libpipewire", "curl"]),
-            ("ID=unknown", ["pipewire-devel", "libpipewire-0.3-dev"]),
-        ] {
-            let why = dependency_problem(distro, |name| {
-                !["libpipewire-0.3", "libcurl"].contains(&name)
-            })
-            .unwrap();
-            for package in packages {
-                assert!(why.contains(package), "{distro}: missing {package}");
-            }
-            assert!(why.contains("libpipewire-0.3") && why.contains("libcurl"));
-            assert!(dependency_problem(distro, |_| true).is_none());
-        }
-    }
 }

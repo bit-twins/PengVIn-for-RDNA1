@@ -2,12 +2,184 @@ mod shadow;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+
 use pengvin_probe::Mutex;
 
 use super::VkError;
 use super::context::VkContext;
 use super::ffi::*;
+use super::memory::ImageMemory;
+use crate::footprint::Site;
+
+pub struct DedicatedImage {
+    pub(super) ctx: &'static VkContext,
+    pub image: VkImage,
+    memory: VkDeviceMemory,
+    pub allocation_bytes: u64,
+    pub layers: u32,
+}
+
+struct SingleLevel {
+    size: [u32; 2],
+    format: VkFormat,
+    usage: VkFlags,
+    flags: VkFlags,
+    kind: u32,
+    samples: u32,
+    layers: u32,
+}
+
+impl SingleLevel {
+    fn allocate(
+        self,
+        ctx: &'static VkContext,
+        families: &[u32],
+        required: VkFlags,
+        site: Site,
+    ) -> Result<DedicatedImage, VkError> {
+        let shared = families.len() > 1;
+        let info = VkImageCreateInfo {
+            sType: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: self.flags,
+            imageType: self.kind,
+            format: self.format,
+            extent: VkExtent3D { width: self.size[0], height: self.size[1], depth: 1 },
+            mipLevels: 1,
+            arrayLayers: self.layers,
+            samples: self.samples,
+            tiling: VK_IMAGE_TILING_OPTIMAL,
+            usage: self.usage,
+            sharingMode: if shared { VK_SHARING_MODE_CONCURRENT } else { VK_SHARING_MODE_EXCLUSIVE },
+            queueFamilyIndexCount: if shared { families.len() as u32 } else { 0 },
+            pQueueFamilyIndices: if shared { families.as_ptr() } else { std::ptr::null() },
+            initialLayout: VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        let image = VkError::output("vkCreateImage", |out| unsafe {
+            (ctx.dev.create_image)(ctx.device, &info, std::ptr::null(), out)
+        })?;
+        let mut needs = VkMemoryRequirements::default();
+        unsafe { (ctx.dev.get_image_memory_requirements)(ctx.device, image, &mut needs) };
+        let mut owned = DedicatedImage {
+            ctx, image, memory: VK_NULL_HANDLE, allocation_bytes: needs.size, layers: self.layers,
+        };
+        let kind = ctx.find_memory_type(needs.memoryTypeBits, required, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+            .ok_or_else(|| VkError::Unsupported("no suitable memory type for image".into()))?;
+        let alloc = VkMemoryAllocateInfo {
+            sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            pNext: std::ptr::null(),
+            allocationSize: needs.size,
+            memoryTypeIndex: kind,
+        };
+        crate::footprint::site(site);
+        owned.memory = VkError::output("vkAllocateMemory", |out| unsafe {
+            (ctx.dev.allocate_memory)(ctx.device, &alloc, std::ptr::null(), out)
+        })?;
+        VkError::check("vkBindImageMemory", unsafe {
+            (ctx.dev.bind_image_memory)(ctx.device, image, owned.memory, 0)
+        })?;
+        Ok(owned)
+    }
+}
+
+impl DedicatedImage {
+    pub fn placeholder(
+        ctx: &'static VkContext,
+        kind: u32,
+        layers: u32,
+        samples: u32,
+        format: VkFormat,
+        flags: VkFlags,
+        usage: VkFlags,
+    ) -> Result<Self, VkError> {
+        SingleLevel {
+            size: [1, 1], format, usage, flags: VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | flags, kind, samples, layers,
+        }.allocate(ctx, &ctx.shared_families, 0, Site::DescriptorHeap)
+    }
+}
+
+impl Drop for DedicatedImage {
+    fn drop(&mut self) {
+        let ctx = self.ctx;
+        unsafe {
+            (ctx.dev.destroy_image)(ctx.device, self.image, std::ptr::null());
+            if self.memory != VK_NULL_HANDLE {
+                (ctx.dev.free_memory)(ctx.device, self.memory, std::ptr::null());
+            }
+        }
+    }
+}
+
+pub(super) enum RenderUse {
+    Capture,
+    Composite,
+    Sampled { usage: VkFlags, aspect: VkFlags, layers: u32 },
+}
+
+pub struct RenderImage {
+    owned: DedicatedImage,
+    pub view: VkImageView,
+    pub(super) format: VkFormat,
+    pub(super) size: [u32; 2],
+    pub(super) aspect: VkFlags,
+    pub(super) fresh: AtomicBool,
+}
+
+impl std::ops::Deref for RenderImage {
+    type Target = DedicatedImage;
+
+    fn deref(&self) -> &DedicatedImage {
+        &self.owned
+    }
+}
+
+impl RenderImage {
+    pub(super) fn make(ctx: &'static VkContext, size: [u32; 2], format: VkFormat, target: RenderUse) -> Result<Self, VkError> {
+        let (usage, aspect, layers, site) = match target {
+            RenderUse::Capture => (
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                VK_IMAGE_ASPECT_COLOR_BIT, 1, Site::Capture,
+            ),
+            RenderUse::Composite => (
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                VK_IMAGE_ASPECT_COLOR_BIT, 1, Site::ComposeGrid,
+            ),
+            RenderUse::Sampled { usage, aspect, layers } => (usage | VK_IMAGE_USAGE_SAMPLED_BIT, aspect, layers, Site::FrameGeneration),
+        };
+        let families: &[u32] = if matches!(target, RenderUse::Sampled { .. } | RenderUse::Composite) { &ctx.shared_families } else { &[] };
+        let owned = SingleLevel {
+            size, format, usage, layers,
+            flags: if format == VK_FORMAT_R8G8_SINT { VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT } else { 0 },
+            kind: VK_IMAGE_TYPE_2D,
+            samples: VK_SAMPLE_COUNT_1_BIT,
+        }.allocate(ctx, families, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, site)?;
+        let info = VkImageViewCreateInfo {
+            sType: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            image: owned.image,
+            viewType: if layers > 1 { VK_IMAGE_VIEW_TYPE_2D_ARRAY } else { VK_IMAGE_VIEW_TYPE_2D },
+            format,
+            components: VkComponentMapping::default(),
+            subresourceRange: VkImageSubresourceRange::whole(aspect, 1, layers),
+        };
+        let view = VkError::output("vkCreateImageView", |out| unsafe {
+            (ctx.dev.create_image_view)(ctx.device, &info, std::ptr::null(), out)
+        })?;
+        Ok(Self { owned, view, size, format, aspect, fresh: AtomicBool::new(true) })
+    }
+
+    pub fn range(&self) -> VkImageSubresourceRange {
+        VkImageSubresourceRange::whole(self.aspect, 1, self.layers)
+    }
+}
+
+impl Drop for RenderImage {
+    fn drop(&mut self) {
+        let ctx = self.owned.ctx;
+        unsafe { (ctx.dev.destroy_image_view)(ctx.device, self.view, std::ptr::null()) };
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FormatInfo {
@@ -57,16 +229,22 @@ pub const fn raw_uint_storage_format(element_bytes: u32) -> VkFormat {
 pub const D16_S8_REQUIRED_FEATURES: VkFlags =
     VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
 
+pengvin_core::switch!(
+    WIDE_4BIT_TARGETS = "dev.gpu.wide_4bit_targets", NvidiaAndNvk, Launch,
+    "Keeps 4-bit targets as 8-bit images. Off draws them aside and packs them after each pass."
+);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FormatSupport {
     pub d16_unorm_s8_uint: bool,
-    /// The card renders to the shared-exponent format; GFX10.1 only samples it.
+    /// The card renders to the shared-exponent format; GFX10.1 and NVIDIA Turing only sample it.
     pub e5b9g9r9_color: bool,
+    pub b4g4r4a4_color: bool,
 }
 
 impl Default for FormatSupport {
     fn default() -> Self {
-        Self { d16_unorm_s8_uint: true, e5b9g9r9_color: true }
+        Self { d16_unorm_s8_uint: true, e5b9g9r9_color: true, b4g4r4a4_color: true }
     }
 }
 
@@ -76,6 +254,7 @@ impl FormatSupport {
             d16_unorm_s8_uint: (d16_s8_optimal_features & D16_S8_REQUIRED_FEATURES)
                 == D16_S8_REQUIRED_FEATURES,
             e5b9g9r9_color: true,
+            b4g4r4a4_color: true,
         }
     }
 
@@ -84,30 +263,35 @@ impl FormatSupport {
         Self { e5b9g9r9_color: optimal_features & NEEDED == NEEDED, ..self }
     }
 
-    pub fn probe(inst: &VkInstanceFns, physical_device: VkPhysicalDevice, rdna1: bool) -> Self {
+    pub fn probe(inst: &VkInstanceFns, physical_device: VkPhysicalDevice) -> Self {
         let optimal = |format| {
             let mut props = VkFormatProperties::default();
             unsafe { (inst.get_physical_device_format_properties)(physical_device, format, &mut props) };
             props.optimalTilingFeatures
         };
-        let support = Self::from_features(optimal(VK_FORMAT_D16_UNORM_S8_UINT));
-        if rdna1 { support.with_e5b9g9r9(optimal(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)) } else { support }
+        let support = Self::from_features(optimal(VK_FORMAT_D16_UNORM_S8_UINT))
+            .with_e5b9g9r9(optimal(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32));
+        let drawn = || renders_and_blends(optimal(VK_FORMAT_A4R4G4B4_UNORM_PACK16), 0, false);
+        Self { b4g4r4a4_color: !WIDE_4BIT_TARGETS.on() || drawn(), ..support }
     }
 }
 
 static D16_S8_SUPPORTED: AtomicBool = AtomicBool::new(true);
 static E5B9G9R9_COLOR_SUPPORTED: AtomicBool = AtomicBool::new(true);
+static B4G4R4A4_COLOR_SUPPORTED: AtomicBool = AtomicBool::new(true);
 
 pub fn format_support() -> FormatSupport {
     FormatSupport {
         d16_unorm_s8_uint: D16_S8_SUPPORTED.load(Ordering::Relaxed),
         e5b9g9r9_color: E5B9G9R9_COLOR_SUPPORTED.load(Ordering::Relaxed),
+        b4g4r4a4_color: B4G4R4A4_COLOR_SUPPORTED.load(Ordering::Relaxed),
     }
 }
 
 pub fn set_format_support(support: FormatSupport) {
     D16_S8_SUPPORTED.store(support.d16_unorm_s8_uint, Ordering::Relaxed);
     E5B9G9R9_COLOR_SUPPORTED.store(support.e5b9g9r9_color, Ordering::Relaxed);
+    B4G4R4A4_COLOR_SUPPORTED.store(support.b4g4r4a4_color, Ordering::Relaxed);
 }
 
 pub fn dxgi_format_info(dxgi: u32) -> Option<FormatInfo> {
@@ -288,6 +472,7 @@ pub fn resource_format(dxgi: u32, flags: u32) -> u32 {
 pub fn resource_format_for(dxgi: u32, flags: u32, support: FormatSupport) -> u32 {
     match (dxgi, depth_family(dxgi)) {
         (67, _) if flags & 0x5 != 0 && !support.e5b9g9r9_color => 26,
+        (115, _) if flags & 0x5 == 0x1 && !support.b4g4r4a4_color => 28,
         (_, Some(depth)) if flags & 0x2 != 0 => depth,
         (65, _) if flags & 0x1 == 0 => 61,
         _ => dxgi,
@@ -295,7 +480,11 @@ pub fn resource_format_for(dxgi: u32, flags: u32, support: FormatSupport) -> u32
 }
 
 pub fn rtv_vk_format_for(dxgi: u32, support: FormatSupport) -> Option<VkFormat> {
-    let written = if dxgi == 67 && !support.e5b9g9r9_color { 26 } else { dxgi };
+    let written = match dxgi {
+        67 if !support.e5b9g9r9_color => 26,
+        115 if !support.b4g4r4a4_color => 28,
+        _ => dxgi,
+    };
     dxgi_to_vk_format_for(written, support)
 }
 
@@ -341,6 +530,33 @@ fn format_features(ctx: &VkContext, format: VkFormat) -> (VkFlags, VkFlags) {
         let mut props = VkFormatProperties::default();
         unsafe { (ctx.inst.get_physical_device_format_properties)(ctx.physical_device, format, &mut props) };
         (props.optimalTilingFeatures, props.linearTilingFeatures)
+    })
+}
+
+pub fn copied_on_compute(ctx: &VkContext, format: VkFormat) -> VkFlags {
+    static ASPECTS: Mutex<Option<HashMap<VkFormat, VkFlags>>> = Mutex::new(None);
+    let mut cache = ASPECTS.lock().unwrap_or_else(|e| e.into_inner());
+    *cache.get_or_insert_with(HashMap::new).entry(format).or_insert_with(|| {
+        let mut wide = VkFormatProperties3 {
+            sType: VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3,
+            pNext: std::ptr::null_mut(),
+            linearTilingFeatures: 0,
+            optimalTilingFeatures: 0,
+            bufferFeatures: 0,
+        };
+        let mut props = VkFormatProperties2 {
+            sType: VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+            pNext: (&raw mut wide).cast(),
+            formatProperties: VkFormatProperties::default(),
+        };
+        unsafe { (ctx.inst.get_physical_device_format_properties2)(ctx.physical_device, format, &mut props) };
+        [
+            (VK_FORMAT_FEATURE_2_DEPTH_COPY_ON_COMPUTE_QUEUE_BIT, VK_IMAGE_ASPECT_DEPTH_BIT),
+            (VK_FORMAT_FEATURE_2_STENCIL_COPY_ON_COMPUTE_QUEUE_BIT, VK_IMAGE_ASPECT_STENCIL_BIT),
+        ]
+        .into_iter()
+        .filter(|(feature, _)| wide.optimalTilingFeatures & feature != 0)
+        .fold(0, |aspects, (_, aspect)| aspects | aspect)
     })
 }
 
@@ -575,7 +791,7 @@ pub struct NativeImage {
     pub memory: VkDeviceMemory,
     pub memory_offset: VkDeviceSize,
     pub memory_size: VkDeviceSize,
-    allocation: Option<Arc<super::memory::Allocation>>,
+    allocation: Option<ImageMemory>,
 
     pub desc: NativeImageDesc,
     pub format_info: FormatInfo,
@@ -591,9 +807,10 @@ pub struct NativeImage {
     pub dsv_view: Option<VkImageView>,
 
     storage_views: Mutex<HashMap<(u32, u32, VkFormat), VkImageView>>,
-    retile_views: Box<[std::sync::atomic::AtomicU64]>,
+    retile_views: Mutex<Option<std::sync::Arc<RetileViews>>>,
     paged: Option<Paged>,
-    tally: Option<Tally>,
+    share: Option<super::shared_targets::Share>,
+    pub(crate) generated_hud: std::sync::OnceLock<Mutex<super::compose::floating::Generated>>,
     urgent_init_pending: std::sync::atomic::AtomicBool,
 }
 
@@ -607,12 +824,25 @@ struct LetGo {
     at: u64,
     len: u64,
     how: &'static str,
+    destroyed: bool,
     frame: u64,
     mip: u32,
     width: u32,
     height: u32,
     mips: u32,
     format: u32,
+}
+
+pub struct LetGone {
+    pub destroyed: bool,
+    pub frames_since: u64,
+    pub text: String,
+}
+
+impl std::fmt::Display for LetGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
 }
 
 fn note_let_go(entry: LetGo) {
@@ -628,28 +858,22 @@ fn covering(ring: &std::collections::VecDeque<LetGo>, at: u64, len: u64, most: u
     ring.iter().rev().filter(|e| e.at < end && e.at.saturating_add(e.len) > at).take(most).copied().collect()
 }
 
-pub fn let_go_over(at: u64, len: u64) -> Option<Vec<String>> {
+pub fn let_go_over(at: u64, len: u64) -> Option<Vec<LetGone>> {
     let ring = match LET_GO.try_lock() {
         Ok(ring) => ring,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
+    let now = crate::frame::current();
     let found = covering(&ring, at, len, 4)
         .into_iter()
-        .map(|e| {
-            format!(
+        .map(|e| LetGone {
+            destroyed: e.destroyed,
+            frames_since: now.saturating_sub(e.frame),
+            text: format!(
                 "{} at {:#x}+{:#x} in frame {} (now {}): an image of {}x{}, {} levels, dxgi format {}, kept from level {}",
-                e.how,
-                e.at,
-                e.len,
-                e.frame,
-                crate::frame::current(),
-                e.width,
-                e.height,
-                e.mips,
-                e.format,
-                e.mip
-            )
+                e.how, e.at, e.len, e.frame, now, e.width, e.height, e.mips, e.format, e.mip
+            ),
         })
         .collect();
     Some(found)
@@ -688,8 +912,10 @@ impl PagedHeld {
 }
 
 struct Paged {
+    tally: Option<Tally>,
     space: super::memory::Allocation,
     from: Vec<u64>,
+    suffix: bool,
     state: PagedHeld,
 }
 
@@ -794,37 +1020,52 @@ fn taken_by_path(paged: bool, driver: u64) -> u64 {
     if paged { driver.max(1).next_multiple_of(PAGE) } else { super::memory::granted(driver) }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Tally {
+pub(super) struct Tally {
     paged: bool,
-    layout: u64,
-    driver: u64,
-    taken: u64,
-    in_4k_steps: u64,
-    fell_back: bool,
-    twin: bool,
+    amounts: [u64; 6],
+    twin: AtomicBool,
 }
 
 impl Tally {
-    fn new(paged: bool, layout: u64, driver: u64) -> Tally {
-        Tally {
+    fn record(paged: bool, driver: u64, layout: impl FnOnce() -> (u64, bool)) -> Option<Self> {
+        if !pengvin_probe::ON {
+            return None;
+        }
+        let (layout, fallback) = layout();
+        let taken = taken_by_path(paged, driver);
+        let steps = layout.max(1).next_multiple_of(STEP_4K);
+        let tally = Self {
             paged,
-            layout,
-            driver,
-            taken: taken_by_path(paged, driver),
-            in_4k_steps: layout.max(1).next_multiple_of(STEP_4K),
-            fell_back: false,
-            twin: false,
+            amounts: [1, layout, driver, taken, steps, u64::from(fallback)],
+            twin: AtomicBool::new(false),
+        };
+        tally.adjust(u64::saturating_add);
+        Some(tally)
+    }
+
+    fn adjust(&self, combine: fn(u64, u64) -> u64) {
+        if self.amounts[2] < SMALL {
+            let start = usize::from(self.paged) * 6;
+            for (cell, amount) in SHARE.cells()[start..].iter_mut().zip(self.amounts) {
+                *cell = combine(*cell, amount);
+            }
         }
     }
 
-    fn fell_back(mut self) -> Tally {
-        self.fell_back = true;
-        self
+    fn mark_twin(&self) {
+        if !self.twin.swap(true, Ordering::Relaxed) {
+            SHARE.cells()[13] += self.amounts[3];
+        }
     }
+}
 
-    fn small(&self) -> bool {
-        self.driver < SMALL
+impl Drop for Tally {
+    fn drop(&mut self) {
+        self.adjust(u64::saturating_sub);
+        if *self.twin.get_mut() {
+            let mut c = SHARE.cells();
+            c[13] = c[13].saturating_sub(self.amounts[3]);
+        }
     }
 }
 
@@ -849,57 +1090,12 @@ impl Share {
         self.cells.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn add(&self, t: &Tally) {
-        if !pengvin_probe::ON {
-            return;
-        }
-        let mut c = self.cells();
-        if t.small() {
-            let at = usize::from(t.paged) * 6;
-            c[at] += 1;
-            c[at + 1] += t.layout;
-            c[at + 2] += t.driver;
-            c[at + 3] += t.taken;
-            c[at + 4] += t.in_4k_steps;
-            c[at + 5] += u64::from(t.fell_back);
-        }
-        if t.twin {
-            c[13] += t.taken;
-        }
-    }
-
-    fn sub(&self, t: &Tally) {
-        if !pengvin_probe::ON {
-            return;
-        }
-        let mut c = self.cells();
-        if t.small() {
-            let at = usize::from(t.paged) * 6;
-            c[at] = c[at].saturating_sub(1);
-            c[at + 1] = c[at + 1].saturating_sub(t.layout);
-            c[at + 2] = c[at + 2].saturating_sub(t.driver);
-            c[at + 3] = c[at + 3].saturating_sub(t.taken);
-            c[at + 4] = c[at + 4].saturating_sub(t.in_4k_steps);
-            c[at + 5] = c[at + 5].saturating_sub(u64::from(t.fell_back));
-        }
-        if t.twin {
-            c[13] = c[13].saturating_sub(t.taken);
-        }
-    }
-
     fn held(&self, from: u64, to: u64) {
         if !pengvin_probe::ON {
             return;
         }
         let mut c = self.cells();
         c[12] = c[12].saturating_sub(from) + to;
-    }
-
-    fn mark_twin(&self, t: &mut Tally) {
-        if pengvin_probe::ON && !t.twin {
-            t.twin = true;
-            self.cells()[13] += t.taken;
-        }
     }
 
     fn read(&self) -> Sums {
@@ -1031,26 +1227,55 @@ fn kept_after_failed_mapping(at: u64, runs: impl IntoIterator<Item = super::memo
 }
 
 impl Paged {
+    fn suffixes(levels: PFN_vkGetUnifiedMemoryLevelsPENGVIN, image: VkImage, mips: u32, size: u64) -> Option<Vec<u64>> {
+        let total = size.checked_next_multiple_of(PAGE)?;
+        let mut from = vec![0; mips as usize];
+        if unsafe { levels(image, mips, from.as_mut_ptr()) } != VK_SUCCESS
+            || from.first() != Some(&0)
+            || from.last().is_none_or(|&at| at >= size)
+            || from.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return None;
+        }
+        for at in &mut from {
+            *at = total - *at / PAGE * PAGE;
+        }
+        from.push(0);
+        Some(from)
+    }
+
+    fn offset(&self, lo: u64, hi: u64) -> u64 {
+        if self.suffix { self.from[0] - hi } else { lo }
+    }
+
     fn new(
         ctx: &'static VkContext,
         desc: &NativeImageDesc,
         info: FormatInfo,
+        image: VkImage,
         reqs: &VkMemoryRequirements,
     ) -> Option<(Paged, VkDeviceMemory, VkDeviceSize)> {
         use std::sync::atomic::Ordering;
+        let levels = ctx.title_provider().ok().and_then(|provider| provider.image_levels());
+        let suffix = levels.is_some();
         let plain = desc.image_type == VK_IMAGE_TYPE_2D
             && desc.array_layers == 1
             && desc.samples <= VK_SAMPLE_COUNT_1_BIT
             && !desc.is_cube
             && !info.is_depth_stencil()
-            && reqs.alignment >= PAGE
+            && (reqs.alignment >= PAGE || suffix)
+            && desc.mip_levels != 0
             && super::memory::sparse(ctx);
         if !plain {
             return None;
         }
         let side = |texels: u32| texels.max(1).div_ceil(info.block_dim.max(1));
-        let from = super::layout::prefixes(side(desc.width), side(desc.height), desc.mip_levels, info.element_bytes, reqs.alignment)
-            .filter(|from| from[0].next_multiple_of(reqs.alignment) == reqs.size);
+        let from = if let Some(levels) = levels {
+            Self::suffixes(levels, image, desc.mip_levels, reqs.size)
+        } else {
+            super::layout::prefixes(side(desc.width), side(desc.height), desc.mip_levels, info.element_bytes, reqs.alignment)
+                .filter(|from| from[0].next_multiple_of(reqs.alignment) == reqs.size)
+        };
         let Some(from) = from else {
             if PAGED[1].fetch_add(1, Ordering::Relaxed) == 0 {
                 tracing::warn!(
@@ -1071,7 +1296,8 @@ impl Paged {
             return None;
         }
         noted(&PAGED[0], 1);
-        Some((Paged { space, from, state: PagedHeld::new(reqs.size < SMALL) }, memory, offset))
+        let tally = Tally::record(true, reqs.size, || (from[0], false));
+        Some((Paged { space, from, suffix, tally, state: PagedHeld::new(reqs.size < SMALL) }, memory, offset))
     }
 
     fn set_bytes(&self, held: &mut Held, to: u64) {
@@ -1188,30 +1414,12 @@ struct CreateParams {
 }
 
 impl CreateParams {
-
-    #[cfg(test)]
-    fn allows_view_format(&self, image_format: VkFormat, requested: VkFormat) -> bool {
-        let view_formats = &self.view_formats[..self.view_format_count as usize];
-        image_allows_view_format(image_format, self.flags, view_formats, requested)
-    }
-
-    #[cfg(test)]
-    fn resolve_view_format(
-        &self,
-        info: &FormatInfo,
-        view_dxgi: u32,
-        attachment: bool,
-        stencil_plane: bool,
-    ) -> Option<(VkFormat, VkFlags)> {
-        let (fmt, aspect) = view_format(info, view_dxgi, attachment, stencil_plane);
-        self.allows_view_format(info.vk_format, fmt).then_some((fmt, aspect))
-    }
 }
 
 fn alias_allocation_if_eligible(
     effective_flags: VkFlags,
-    allocation: Option<&Arc<super::memory::Allocation>>,
-) -> Option<Arc<super::memory::Allocation>> {
+    allocation: Option<&ImageMemory>,
+) -> Option<ImageMemory> {
     if (effective_flags & VK_IMAGE_CREATE_ALIAS_BIT) == 0 {
         return None;
     }
@@ -1240,7 +1448,82 @@ fn validate_aliased_from_allocation(
     Ok(())
 }
 
+struct Unbound<'a> {
+    ctx: &'a VkContext,
+    image: VkImage,
+    reqs: VkMemoryRequirements,
+    desc: NativeImageDesc,
+    info: FormatInfo,
+    params: CreateParams,
+}
+
+impl<'a> Unbound<'a> {
+    fn create(ctx: &'a VkContext, desc: NativeImageDesc, info: FormatInfo, params: CreateParams, align: bool, op: &'static str) -> Result<Self, VkError> {
+        let align_4k = VkImageAlignmentControlCreateInfoMESA {
+            sType: VK_STRUCTURE_TYPE_IMAGE_ALIGNMENT_CONTROL_CREATE_INFO_MESA,
+            pNext: std::ptr::null(),
+            maximumRequestedAlignment: STEP_4K as u32,
+        };
+        let next = if align && ctx.extensions.image_alignment_4k && prefer_4k_alignment(&desc, info, params.usage) {
+            (&raw const align_4k).cast()
+        } else {
+            std::ptr::null()
+        };
+        let mut image = VK_NULL_HANDLE;
+        VkError::check(op, NativeImage::with_image_create_info(ctx, &desc, info, &params, next, |ci| unsafe {
+            (ctx.dev.create_image)(ctx.device, ci, std::ptr::null(), &mut image)
+        }))?;
+        let mut reqs = VkMemoryRequirements::default();
+        unsafe { (ctx.dev.get_image_memory_requirements)(ctx.device, image, &mut reqs) };
+        Ok(Self { ctx, image, reqs, desc, info, params })
+    }
+}
+
+impl Unbound<'static> {
+    fn bind(mut self, memory: VkDeviceMemory, offset: u64, allocation: Option<ImageMemory>, op: &'static str) -> Result<NativeImage, VkError> {
+        let ctx = self.ctx;
+        VkError::check(op, unsafe { (ctx.dev.bind_image_memory)(ctx.device, self.image, memory, offset) })?;
+        let image = std::mem::replace(&mut self.image, VK_NULL_HANDLE);
+        NativeImage::finish_init(ctx, image, memory, offset, self.reqs.size, allocation, self.desc, self.info, self.params)
+    }
+
+    fn allocate(self, group: Option<VkMemoryRequirements>) -> Result<NativeImage, VkError> {
+        let usage = spill_use(&self.desc, &self.params);
+        let card = group.is_none() && targets_on_card(self.ctx, &self.desc, &self.params);
+        let alone = group.is_none() && self.params.flags & VK_IMAGE_CREATE_ALIAS_BIT == 0;
+        let mut allocation = if alone && let Some(a) = super::memory::allocate_alone(self.ctx, self.image, &self.reqs, usage) {
+            a
+        } else if card && let Some(a) = super::memory::allocate_card_only(self.ctx, &self.reqs, usage) {
+            a
+        } else {
+            super::memory::allocate(self.ctx, group.as_ref().unwrap_or(&self.reqs), usage)?
+        };
+        if self.params.flags & VK_IMAGE_CREATE_ALIAS_BIT != 0 {
+            allocation.mark_aliasable();
+        }
+        let (driver, op) = match group {
+            Some(_) => (allocation.size, "vkBindImageMemory(aliased_min)"),
+            None => (self.reqs.size, "vkBindImageMemory"),
+        };
+        let tally = Tally::record(false, driver, || layout_sum(&self.desc, self.info, &self.reqs));
+        let block = ImageMemory::new(allocation, tally);
+        self.bind(block.memory, block.offset, Some(block), op)
+    }
+}
+
+impl Drop for Unbound<'_> {
+    fn drop(&mut self) {
+        if self.image != VK_NULL_HANDLE {
+            unsafe { (self.ctx.dev.destroy_image)(self.ctx.device, self.image, std::ptr::null()) };
+        }
+    }
+}
+
 impl NativeImage {
+    fn format(dxgi: u32) -> Result<FormatInfo, VkError> {
+        dxgi_format_info(dxgi).ok_or_else(|| VkError::InvalidArgument(format!("unsupported DXGI format {dxgi}")))
+    }
+
     pub fn allows_view_format(&self, requested: VkFormat) -> bool {
         image_allows_view_format(
             self.format_info.vk_format,
@@ -1307,6 +1590,9 @@ impl NativeImage {
                 flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
                 view_formats = [VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_UINT];
                 view_format_count = 2;
+            } else if desc.dxgi_format == 16 && allow_storage && flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT != 0 {
+                view_formats = [VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32_UINT];
+                view_format_count = 2;
             } else if needs_unrestricted_mutability(desc.dxgi_format)
                 || (desc.dxgi_format == 86 && allow_storage)
             {
@@ -1332,6 +1618,7 @@ impl NativeImage {
     }
 
     fn with_image_create_info<R>(
+        ctx: &VkContext,
         desc: &NativeImageDesc,
         info: FormatInfo,
         params: &CreateParams,
@@ -1349,23 +1636,22 @@ impl NativeImage {
         } else {
             extra_next
         };
-        let ci = Self::make_image_create_info(desc, info, params.flags, params.usage, params.tiling, next);
+        let ci = Self::make_image_create_info(
+            desc, info, params.flags, params.usage, params.tiling, next, &ctx.shared_families,
+        );
         f(&ci)
     }
 
-    fn make_image_create_info_with_families(
+    fn make_image_create_info(
         desc: &NativeImageDesc,
         info: FormatInfo,
         flags: VkFlags,
         usage: VkFlags,
         tiling: u32,
         next: *const std::ffi::c_void,
-        shared_families: Option<&[u32]>,
+        families: &[u32],
     ) -> VkImageCreateInfo {
-        let shared = (!desc.exclusive)
-            .then_some(shared_families)
-            .flatten()
-            .filter(|f| f.len() > 1);
+        let shared = (!desc.exclusive && families.len() > 1).then_some(families);
         VkImageCreateInfo {
             sType: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             pNext: next,
@@ -1401,43 +1687,21 @@ impl NativeImage {
         }
     }
 
-    fn make_image_create_info(
-        desc: &NativeImageDesc,
-        info: FormatInfo,
-        flags: VkFlags,
-        usage: VkFlags,
-        tiling: u32,
-        next: *const std::ffi::c_void,
-    ) -> VkImageCreateInfo {
-        let shared = VkContext::global().ok().map(|c| c.shared_families.as_slice());
-        Self::make_image_create_info_with_families(desc, info, flags, usage, tiling, next, shared)
-    }
-
     pub fn query_memory_requirements(
         ctx: &VkContext,
         desc: &NativeImageDesc,
         aliased: bool,
     ) -> Result<VkMemoryRequirements, VkError> {
-        let info = dxgi_format_info(desc.dxgi_format).ok_or_else(|| {
-            VkError::InvalidArgument(format!("unsupported DXGI format {}", desc.dxgi_format))
-        })?;
+        let info = Self::format(desc.dxgi_format)?;
         let params = Self::compute_create_params(desc, info, aliased);
-        let mut image = VK_NULL_HANDLE;
-        VkError::check(
-            "vkCreateImage(query_reqs)",
-            Self::with_image_create_info(desc, info, &params, std::ptr::null(), |ci| unsafe {
-                (ctx.dev.create_image)(ctx.device, ci, std::ptr::null(), &mut image)
-            }),
-        )?;
-        let mut reqs = VkMemoryRequirements::default();
-        unsafe { (ctx.dev.get_image_memory_requirements)(ctx.device, image, &mut reqs) };
-        unsafe { (ctx.dev.destroy_image)(ctx.device, image, std::ptr::null()) };
-        Ok(reqs)
+        Ok(Unbound::create(ctx, *desc, info, params, false, "vkCreateImage(query_reqs)")?.reqs)
     }
 
-    pub fn mark_twin(&mut self) {
-        if let Some(tally) = &mut self.tally {
-            SHARE.mark_twin(tally);
+    pub fn mark_twin(&self) {
+        let tally = self.paged.as_ref().and_then(|p| p.tally.as_ref())
+            .or_else(|| self.allocation.as_ref()?.primary_tally());
+        if let Some(tally) = tally {
+            tally.mark_twin();
         }
     }
 
@@ -1446,80 +1710,27 @@ impl NativeImage {
     }
 
     pub fn create_held(ctx: &'static VkContext, desc: NativeImageDesc, by_level: bool) -> Result<Self, VkError> {
-        let info = dxgi_format_info(desc.dxgi_format).ok_or_else(|| {
-            VkError::InvalidArgument(format!("unsupported DXGI format {}", desc.dxgi_format))
-        })?;
+        let info = Self::format(desc.dxgi_format)?;
         let params = Self::compute_create_params(&desc, info, false);
-        let align_4k = VkImageAlignmentControlCreateInfoMESA {
-            sType: VK_STRUCTURE_TYPE_IMAGE_ALIGNMENT_CONTROL_CREATE_INFO_MESA,
-            pNext: std::ptr::null(),
-            maximumRequestedAlignment: STEP_4K as u32,
-        };
-        let extra_next = if ctx.extensions.image_alignment_4k && prefer_4k_alignment(&desc, info, params.usage) {
-            (&raw const align_4k).cast()
-        } else {
-            std::ptr::null()
-        };
-
-        let mut image = VK_NULL_HANDLE;
-        VkError::check(
-            "vkCreateImage",
-            Self::with_image_create_info(&desc, info, &params, extra_next, |ci| unsafe {
-                (ctx.dev.create_image)(ctx.device, ci, std::ptr::null(), &mut image)
-            }),
-        )?;
-
-        let mut reqs = VkMemoryRequirements::default();
-        unsafe { (ctx.dev.get_image_memory_requirements)(ctx.device, image, &mut reqs) };
-
-        if by_level && let Some((paged, memory, offset)) = Paged::new(ctx, &desc, info, &reqs) {
-            let res = unsafe { (ctx.dev.bind_image_memory)(ctx.device, image, memory, offset) };
-            if res != VK_SUCCESS {
-                unsafe { (ctx.dev.destroy_image)(ctx.device, image, std::ptr::null()) };
-                return Err(VkError::Vulkan("vkBindImageMemory(paged)", res));
-            }
-            let (layout, fell_back) = layout_sum(&desc, info, &reqs);
-            let tally = Tally::new(true, layout, reqs.size);
-            let tally = if fell_back { tally.fell_back() } else { tally };
-            let mut made = Self::finish_init(ctx, image, memory, offset, reqs.size, None, desc, info, params)?;
+        let image = Unbound::create(ctx, desc, info, params, true, "vkCreateImage")?;
+        if by_level && let Some((paged, memory, offset)) = Paged::new(ctx, &desc, info, image.image, &image.reqs) {
+            let mut made = image.bind(memory, offset, None, "vkBindImageMemory(paged)")?;
             made.paged = Some(paged);
-            SHARE.add(&tally);
-            made.tally = Some(tally);
             return Ok(made);
         }
+        image.allocate(None)
+    }
 
-        let card_only = targets_on_card(ctx, &desc, &params)
-            .then(|| super::memory::allocate_card_only(ctx, &reqs, spill_use(&desc, &params)))
-            .flatten();
-        let allocated = match card_only {
-            Some(allocation) => Ok(allocation),
-            None => super::memory::allocate(ctx, &reqs, spill_use(&desc, &params)),
+    pub fn create_sharing(ctx: &'static VkContext, desc: NativeImageDesc, va: u64, member: super::shared_targets::Member) -> Result<Option<Self>, VkError> {
+        let info = Self::format(desc.dxgi_format)?;
+        let params = Self::compute_create_params(&desc, info, false);
+        let image = Unbound::create(ctx, desc, info, params, false, "vkCreateImage(shared)")?;
+        let Some(share) = super::shared_targets::place(ctx, super::shared_targets::Wanted { va, needs: image.reqs, member }) else {
+            return Ok(None);
         };
-        let mut allocation = match allocated {
-            Ok(allocation) => allocation,
-            Err(why) => {
-                unsafe { (ctx.dev.destroy_image)(ctx.device, image, std::ptr::null()) };
-                return Err(why);
-            }
-        };
-        if (params.flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0 {
-            allocation.mark_aliasable();
-        }
-        let res = unsafe {
-            (ctx.dev.bind_image_memory)(ctx.device, image, allocation.memory, allocation.offset)
-        };
-        if res != VK_SUCCESS {
-            unsafe { (ctx.dev.destroy_image)(ctx.device, image, std::ptr::null()) };
-            return Err(VkError::Vulkan("vkBindImageMemory", res));
-        }
-        let (memory, offset) = (allocation.memory, allocation.offset);
-        let (layout, fell_back) = layout_sum(&desc, info, &reqs);
-        let tally = Tally::new(false, layout, reqs.size);
-        let tally = if fell_back { tally.fell_back() } else { tally };
-        let mut made = Self::finish_init(ctx, image, memory, offset, reqs.size, Some(Arc::new(allocation)), desc, info, params)?;
-        SHARE.add(&tally);
-        made.tally = Some(tally);
-        Ok(made)
+        let mut made = image.bind(share.memory, share.offset, None, "vkBindImageMemory(shared)")?;
+        made.share = Some(share);
+        Ok(Some(made))
     }
 
     pub fn create_held_aliased_min(
@@ -1529,64 +1740,31 @@ impl NativeImage {
         min_alignment: VkDeviceSize,
         required_type_bits: u32,
     ) -> Result<Self, VkError> {
-        let info = dxgi_format_info(desc.dxgi_format).ok_or_else(|| {
-            VkError::InvalidArgument(format!("unsupported DXGI format {}", desc.dxgi_format))
-        })?;
+        let info = Self::format(desc.dxgi_format)?;
         let params = Self::compute_create_params(&desc, info, true);
 
-        let mut image = VK_NULL_HANDLE;
-        VkError::check(
-            "vkCreateImage(aliased_min)",
-            Self::with_image_create_info(&desc, info, &params, std::ptr::null(), |ci| unsafe {
-                (ctx.dev.create_image)(ctx.device, ci, std::ptr::null(), &mut image)
-            }),
-        )?;
-
-        let mut reqs = VkMemoryRequirements::default();
-        unsafe { (ctx.dev.get_image_memory_requirements)(ctx.device, image, &mut reqs) };
-
-        let mut alloc_reqs = reqs;
-        alloc_reqs.size = alloc_reqs.size.max(min_size);
-        alloc_reqs.alignment = alloc_reqs.alignment.max(min_alignment);
-        if required_type_bits != 0 && (alloc_reqs.memoryTypeBits & required_type_bits) != 0 {
-            alloc_reqs.memoryTypeBits &= required_type_bits;
+        let image = Unbound::create(ctx, desc, info, params, false, "vkCreateImage(aliased_min)")?;
+        let mut group = image.reqs;
+        group.size = group.size.max(min_size);
+        group.alignment = group.alignment.max(min_alignment);
+        if group.memoryTypeBits & required_type_bits != 0 {
+            group.memoryTypeBits &= required_type_bits;
         }
-
-        let mut allocation = match super::memory::allocate(ctx, &alloc_reqs, spill_use(&desc, &params)) {
-            Ok(allocation) => allocation,
-            Err(why) => {
-                unsafe { (ctx.dev.destroy_image)(ctx.device, image, std::ptr::null()) };
-                return Err(why);
-            }
-        };
-        allocation.mark_aliasable();
-        let res = unsafe {
-            (ctx.dev.bind_image_memory)(ctx.device, image, allocation.memory, allocation.offset)
-        };
-        if res != VK_SUCCESS {
-            unsafe { (ctx.dev.destroy_image)(ctx.device, image, std::ptr::null()) };
-            return Err(VkError::Vulkan("vkBindImageMemory(aliased_min)", res));
-        }
-        let (memory, offset, alloc_size) = (allocation.memory, allocation.offset, allocation.size);
-        let (layout, fell_back) = layout_sum(&desc, info, &reqs);
-        let tally = Tally::new(false, layout, alloc_size);
-        let tally = if fell_back { tally.fell_back() } else { tally };
-        let mut made = Self::finish_init(ctx, image, memory, offset, reqs.size, Some(Arc::new(allocation)), desc, info, params)?;
-        SHARE.add(&tally);
-        made.tally = Some(tally);
-        Ok(made)
+        image.allocate(Some(group))
     }
 
     pub fn create_in_heap(
         ctx: &'static VkContext,
         desc: NativeImageDesc,
         heap: &super::texture_heap::TextureHeap,
+        to: Option<super::texture_heap::MoveTo>,
     ) -> Result<(Self, super::texture_heap::HeapImage), VkError> {
-        let info = dxgi_format_info(desc.dxgi_format).ok_or_else(|| {
-            VkError::InvalidArgument(format!("unsupported DXGI format {}", desc.dxgi_format))
-        })?;
+        let info = Self::format(desc.dxgi_format)?;
         let params = Self::compute_create_params(&desc, info, false);
-        let mut placed = Self::with_image_create_info(&desc, info, &params, std::ptr::null(), |ci| heap.create(ci))?;
+        let mut placed = Self::with_image_create_info(ctx, &desc, info, &params, std::ptr::null(), |ci| match to {
+            Some(to) => heap.create_moved(ci, to),
+            None => heap.create(ci),
+        })?;
         let (image, memory, offset, size) = (placed.image, placed.memory, placed.offset, placed.requirements.size);
         match Self::finish_init(ctx, image, memory, offset, size, None, desc, info, params) {
             Ok(made) => Ok((made, placed)),
@@ -1601,7 +1779,7 @@ impl NativeImage {
     pub fn create_aliased_from(
         ctx: &'static VkContext,
         desc: NativeImageDesc,
-        allocation: Arc<super::memory::Allocation>,
+        allocation: ImageMemory,
     ) -> Result<Self, VkError> {
         if !allocation.is_aliasable() {
             return Err(VkError::Unsupported(
@@ -1609,82 +1787,11 @@ impl NativeImage {
                     .into(),
             ));
         }
-        let info = dxgi_format_info(desc.dxgi_format).ok_or_else(|| {
-            VkError::InvalidArgument(format!("unsupported DXGI format {}", desc.dxgi_format))
-        })?;
+        let info = Self::format(desc.dxgi_format)?;
         let params = Self::compute_create_params(&desc, info, true);
-        let align_4k = VkImageAlignmentControlCreateInfoMESA {
-            sType: VK_STRUCTURE_TYPE_IMAGE_ALIGNMENT_CONTROL_CREATE_INFO_MESA,
-            pNext: std::ptr::null(),
-            maximumRequestedAlignment: STEP_4K as u32,
-        };
-        let extra_next = if ctx.extensions.image_alignment_4k && prefer_4k_alignment(&desc, info, params.usage) {
-            (&raw const align_4k).cast()
-        } else {
-            std::ptr::null()
-        };
-
-        let mut image = VK_NULL_HANDLE;
-        VkError::check(
-            "vkCreateImage(aliased_from)",
-            Self::with_image_create_info(&desc, info, &params, extra_next, |ci| unsafe {
-                (ctx.dev.create_image)(ctx.device, ci, std::ptr::null(), &mut image)
-            }),
-        )?;
-
-        let mut reqs = VkMemoryRequirements::default();
-        unsafe { (ctx.dev.get_image_memory_requirements)(ctx.device, image, &mut reqs) };
-
-        if let Err(err) = validate_aliased_from_allocation(&allocation, &reqs) {
-            unsafe { (ctx.dev.destroy_image)(ctx.device, image, std::ptr::null()) };
-            return Err(err);
-        }
-        let (memory, offset) = (allocation.memory, allocation.offset);
-        let res = unsafe { (ctx.dev.bind_image_memory)(ctx.device, image, memory, offset) };
-        if res != VK_SUCCESS {
-            unsafe { (ctx.dev.destroy_image)(ctx.device, image, std::ptr::null()) };
-            return Err(VkError::Vulkan("vkBindImageMemory(aliased_from)", res));
-        }
-        Self::finish_init(ctx, image, memory, offset, reqs.size, Some(allocation), desc, info, params)
-    }
-
-    pub fn create_aliased(
-        ctx: &'static VkContext,
-        desc: NativeImageDesc,
-        memory: VkDeviceMemory,
-        memory_offset: VkDeviceSize,
-    ) -> Result<Self, VkError> {
-        let info = dxgi_format_info(desc.dxgi_format).ok_or_else(|| {
-            VkError::InvalidArgument(format!("unsupported DXGI format {}", desc.dxgi_format))
-        })?;
-        let params = Self::compute_create_params(&desc, info, true);
-
-        let mut image = VK_NULL_HANDLE;
-        VkError::check(
-            "vkCreateImage(aliased)",
-            Self::with_image_create_info(&desc, info, &params, std::ptr::null(), |ci| unsafe {
-                (ctx.dev.create_image)(ctx.device, ci, std::ptr::null(), &mut image)
-            }),
-        )?;
-
-        let mut reqs = VkMemoryRequirements::default();
-        unsafe { (ctx.dev.get_image_memory_requirements)(ctx.device, image, &mut reqs) };
-
-        if reqs.alignment > 0 && !memory_offset.is_multiple_of(reqs.alignment) {
-            unsafe { (ctx.dev.destroy_image)(ctx.device, image, std::ptr::null()) };
-            return Err(VkError::InvalidArgument(format!(
-                "aliased image offset {memory_offset:#x} is not aligned to {:#x}",
-                reqs.alignment
-            )));
-        }
-
-        let res = unsafe { (ctx.dev.bind_image_memory)(ctx.device, image, memory, memory_offset) };
-        if res != VK_SUCCESS {
-            unsafe { (ctx.dev.destroy_image)(ctx.device, image, std::ptr::null()) };
-            return Err(VkError::Vulkan("vkBindImageMemory(aliased)", res));
-        }
-
-        Self::finish_init(ctx, image, memory, memory_offset, reqs.size, None, desc, info, params)
+        let image = Unbound::create(ctx, desc, info, params, true, "vkCreateImage(aliased_from)")?;
+        validate_aliased_from_allocation(&allocation, &image.reqs)?;
+        image.bind(allocation.memory, allocation.offset, Some(allocation), "vkBindImageMemory(aliased_from)")
     }
 
     pub fn create_bound(
@@ -1720,9 +1827,7 @@ impl NativeImage {
         memory_type: u32,
         linear_row_pitch: Option<VkDeviceSize>,
     ) -> Result<Self, VkError> {
-        let info = dxgi_format_info(desc.dxgi_format).ok_or_else(|| {
-            VkError::InvalidArgument(format!("unsupported DXGI format {}", desc.dxgi_format))
-        })?;
+        let info = Self::format(desc.dxgi_format)?;
         let mut params = Self::compute_create_params(&desc, info, true);
         if let Some(pitch) = linear_row_pitch {
             if !matches!(desc.image_type, VK_IMAGE_TYPE_2D | VK_IMAGE_TYPE_3D)
@@ -1761,40 +1866,24 @@ impl NativeImage {
                 )));
             }
         }
-        let mut image = VK_NULL_HANDLE;
-        VkError::check(
-            "vkCreateImage(bound)",
-            Self::with_image_create_info(&desc, info, &params, std::ptr::null(), |ci| unsafe {
-                (ctx.dev.create_image)(ctx.device, ci, std::ptr::null(), &mut image)
-            }),
-        )?;
+        let image = Unbound::create(ctx, desc, info, params, false, "vkCreateImage(bound)")?;
         if let Some(want) = linear_row_pitch {
             let sub = VkImageSubresource { aspectMask: VK_IMAGE_ASPECT_COLOR_BIT, mipLevel: 0, arrayLayer: 0 };
             let mut layout = VkSubresourceLayout::default();
-            unsafe { (ctx.dev.get_image_subresource_layout)(ctx.device, image, &sub, &mut layout) };
-            if let Err(why) = desc.check_linear_layout(want, &layout) {
-                unsafe { (ctx.dev.destroy_image)(ctx.device, image, std::ptr::null()) };
-                return Err(why);
-            }
+            unsafe { (ctx.dev.get_image_subresource_layout)(ctx.device, image.image, &sub, &mut layout) };
+            desc.check_linear_layout(want, &layout)?;
         }
-        let mut reqs = VkMemoryRequirements::default();
-        unsafe { (ctx.dev.get_image_memory_requirements)(ctx.device, image, &mut reqs) };
-        let fits = reqs.memoryTypeBits & (1 << memory_type) != 0
+        let reqs = image.reqs;
+        let fits = memory_type < 32 && reqs.memoryTypeBits & (1 << memory_type) != 0
             && memory_offset.is_multiple_of(reqs.alignment.max(1))
             && reqs.size <= room;
         if !fits {
-            unsafe { (ctx.dev.destroy_image)(ctx.device, image, std::ptr::null()) };
             return Err(VkError::Unsupported(format!(
                 "image needs {:#x} bytes aligned {:#x} in types {:#x}, memory offers {room:#x} at {memory_offset:#x} of type {memory_type}",
                 reqs.size, reqs.alignment, reqs.memoryTypeBits
             )));
         }
-        let res = unsafe { (ctx.dev.bind_image_memory)(ctx.device, image, memory, memory_offset) };
-        if res != VK_SUCCESS {
-            unsafe { (ctx.dev.destroy_image)(ctx.device, image, std::ptr::null()) };
-            return Err(VkError::Vulkan("vkBindImageMemory(bound)", res));
-        }
-        Self::finish_init(ctx, image, memory, memory_offset, reqs.size, None, desc, info, params)
+        image.bind(memory, memory_offset, None, "vkBindImageMemory(bound)")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1804,7 +1893,7 @@ impl NativeImage {
         memory: VkDeviceMemory,
         memory_offset: VkDeviceSize,
         memory_size: VkDeviceSize,
-        allocation: Option<Arc<super::memory::Allocation>>,
+        allocation: Option<ImageMemory>,
         desc: NativeImageDesc,
         format_info: FormatInfo,
         params: CreateParams,
@@ -1848,17 +1937,15 @@ impl NativeImage {
                 viewType: view_type,
                 format: format_info.vk_format,
                 components: VkComponentMapping::default(),
-                subresourceRange: VkImageSubresourceRange {
-                    aspectMask: aspect,
-                    baseMipLevel: 0,
-                    levelCount: desc.mip_levels.max(1),
-                    baseArrayLayer: 0,
-                    layerCount: if desc.image_type == VK_IMAGE_TYPE_3D {
+                subresourceRange: VkImageSubresourceRange::whole(
+                    aspect,
+                    desc.mip_levels.max(1),
+                    if desc.image_type == VK_IMAGE_TYPE_3D {
                         1
                     } else {
                         desc.array_layers.max(1)
                     },
-                },
+                ),
             };
             let mut view = VK_NULL_HANDLE;
             VkError::check("vkCreateImageView", unsafe {
@@ -1867,64 +1954,7 @@ impl NativeImage {
             Ok(view)
         };
 
-        let cleanup_on_err = |views: &[VkImageView]| {
-            for &v in views {
-                if v != VK_NULL_HANDLE {
-                    unsafe { (ctx.dev.destroy_image_view)(ctx.device, v, std::ptr::null()) };
-                }
-            }
-            unsafe { (ctx.dev.destroy_image)(ctx.device, image, std::ptr::null()) };
-        };
-
-        let (default_view, depth_view, stencil_view, dsv_view) = if format_info.is_depth_stencil() {
-            let dv = if format_info.has_depth {
-                match make_view(VK_IMAGE_ASPECT_DEPTH_BIT) {
-                    Ok(v) => Some(v),
-                    Err(e) => {
-                        cleanup_on_err(&[]);
-                        return Err(e);
-                    }
-                }
-            } else {
-                None
-            };
-            let sv = if format_info.has_stencil {
-                match make_view(VK_IMAGE_ASPECT_STENCIL_BIT) {
-                    Ok(v) => Some(v),
-                    Err(e) => {
-                        cleanup_on_err(&dv.into_iter().collect::<Vec<_>>());
-                        return Err(e);
-                    }
-                }
-            } else {
-                None
-            };
-            let combined = if format_info.has_depth && format_info.has_stencil {
-                match make_view(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) {
-                    Ok(v) => Some(v),
-                    Err(e) => {
-                        let created: Vec<VkImageView> = dv.into_iter().chain(sv).collect();
-                        cleanup_on_err(&created);
-                        return Err(e);
-                    }
-                }
-            } else {
-                dv.or(sv)
-            };
-            let primary = dv.or(sv).unwrap_or(VK_NULL_HANDLE);
-            (primary, dv, sv, combined)
-        } else {
-            let cv = match make_view(VK_IMAGE_ASPECT_COLOR_BIT) {
-                Ok(v) => v,
-                Err(e) => {
-                    cleanup_on_err(&[]);
-                    return Err(e);
-                }
-            };
-            (cv, None, None, None)
-        };
-
-        Ok(Self {
+        let mut made = Self {
             ctx,
             image,
             memory,
@@ -1938,18 +1968,34 @@ impl NativeImage {
             view_formats: params.view_formats,
             view_format_count: params.view_format_count,
             linear: params.tiling == VK_IMAGE_TILING_LINEAR,
-            default_view,
-            depth_view,
-            stencil_view,
-            dsv_view,
+            default_view: VK_NULL_HANDLE,
+            depth_view: None,
+            stencil_view: None,
+            dsv_view: None,
             storage_views: Mutex::new(HashMap::new()),
-            retile_views: (0..desc.mip_levels.max(1))
-                .map(|_| std::sync::atomic::AtomicU64::new(VK_NULL_HANDLE))
-                .collect(),
+            retile_views: Mutex::new(None),
             paged: None,
-            tally: None,
+            share: None,
+            generated_hud: Default::default(),
             urgent_init_pending: std::sync::atomic::AtomicBool::new(false),
-        })
+        };
+        if format_info.is_depth_stencil() {
+            if format_info.has_depth {
+                made.depth_view = Some(make_view(VK_IMAGE_ASPECT_DEPTH_BIT)?);
+            }
+            if format_info.has_stencil {
+                made.stencil_view = Some(make_view(VK_IMAGE_ASPECT_STENCIL_BIT)?);
+            }
+            made.default_view = made.depth_view.or(made.stencil_view).unwrap_or(VK_NULL_HANDLE);
+            made.dsv_view = if format_info.has_depth && format_info.has_stencil {
+                Some(make_view(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)?)
+            } else {
+                made.depth_view.or(made.stencil_view)
+            };
+        } else {
+            made.default_view = make_view(VK_IMAGE_ASPECT_COLOR_BIT)?;
+        }
+        Ok(made)
     }
 
     #[inline]
@@ -1965,10 +2011,13 @@ impl NativeImage {
     }
 
     pub fn owns_memory(&self) -> bool {
-        self.allocation.is_some() || self.paged.is_some()
+        self.allocation.is_some() || self.paged.is_some() || self.share.is_some()
     }
 
-    /// The title let go of the image (`on`), or took it up again: see [`super::memory::Allocation::set_returning`].
+    pub fn shares_memory(&self) -> bool {
+        self.share.is_some()
+    }
+
     pub fn set_returning(&self, on: bool) {
         if let Some(allocation) = &self.allocation {
             allocation.set_returning(on);
@@ -1984,12 +2033,8 @@ impl NativeImage {
         (self.effective_flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0
     }
 
-    pub fn shared_allocation(&self) -> Option<Arc<super::memory::Allocation>> {
+    pub fn shared_allocation(&self) -> Option<ImageMemory> {
         alias_allocation_if_eligible(self.effective_flags, self.allocation.as_ref())
-    }
-
-    pub fn is_shared_alias(&self) -> bool {
-        self.allocation.is_some() && self.tally.is_none()
     }
 
     fn note_destroyed(&self, at: u64, len: u64, how: &'static str) {
@@ -1997,6 +2042,7 @@ impl NativeImage {
             at,
             len,
             how,
+            destroyed: true,
             frame: crate::frame::current(),
             mip: 0,
             width: self.desc.width,
@@ -2015,7 +2061,8 @@ impl NativeImage {
 
     pub fn address(&self) -> Option<(u64, u64)> {
         if let Some(paged) = &self.paged {
-            return Some((paged.space.address, paged.held_bytes().max(PAGE)));
+            let bytes = paged.held_bytes().max(PAGE);
+            return Some((paged.space.address + paged.offset(0, bytes), bytes));
         }
         self.allocation.as_ref().filter(|a| a.address != 0).map(|a| (a.address, a.size))
     }
@@ -2113,94 +2160,52 @@ impl NativeImage {
             return None;
         };
         let base = paged.space.address;
-        if runs.len() > 1 {
-            let start_at = held.bytes;
-            let entries = Self::build_reach_batch(base, start_at, &runs);
-            let mapped = crate::um::show_image_pages_batch(&entries);
-            if let Err(keep_indices) = mapped {
+        let mut at = paged.offset(held.bytes, want);
+        if let [run] = runs.as_slice() {
+            if !crate::um::show_image_pages(
+                run.memory as u32, run.offset, run.size as usize, (base + at) as usize, run.window == 0,
+            ) {
+                noted(&PAGED[3], 1);
+                kept_after_failed_mapping(base + at, runs);
+                return None;
+            }
+        } else {
+            let entries = Self::build_reach_batch(base, at, &runs);
+            if let Err(keep_indices) = crate::um::show_image_pages_batch(&entries) {
                 noted(&PAGED[3], 1);
                 let (keep_runs, release_runs) = Self::split_failed_reach_runs(runs, &keep_indices);
                 if !keep_runs.is_empty() {
-                    kept_after_failed_mapping(base + start_at, keep_runs);
+                    kept_after_failed_mapping(base + at, keep_runs);
                 }
                 drop(release_runs);
                 return None;
             }
-            for mut run in runs {
-                let at = held.bytes;
-                run.mark_dirty();
-                let size = run.size;
-                let mut zeroed = 0;
-                if !run.unknown().is_empty() {
-                    let zero_base = if run.window != 0 { run.window } else { (base + at) as usize };
-                    for &(offset, bytes) in run.unknown() {
-                        unsafe {
-                            std::ptr::write_bytes(
-                                (zero_base + offset as usize) as *mut u8,
-                                0,
-                                bytes as usize,
-                            )
-                        };
-                        zeroed += bytes;
-                    }
-                }
-                noted(&ZERO[0], size);
-                noted(&ZERO[1], zeroed);
-                if let Some((prev_at, prev_run)) = held.runs.last_mut()
-                    && *prev_at + prev_run.size == at
-                    && prev_run.can_merge_with(&run)
-                {
-                    prev_run.merge_adjacent(run);
-                } else {
-                    held.runs.push((at, run));
-                }
-                paged.set_bytes(&mut held, at + size);
-            }
-        } else {
-            for mut run in runs {
-                let at = held.bytes;
-                run.mark_dirty();
-                let cpu_map = run.window == 0;
-                let mapped = crate::um::show_image_pages(
-                    run.memory as u32,
-                    run.offset,
-                    run.size as usize,
-                    (base + at) as usize,
-                    cpu_map,
-                );
-                if !mapped {
-                    noted(&PAGED[3], 1);
-                    kept_after_failed_mapping(base + at, [run]);
-                    return None;
-                }
-                let size = run.size;
-                let mut zeroed = 0;
-                if !run.unknown().is_empty() {
-                    let zero_base = if run.window != 0 { run.window } else { (base + at) as usize };
-                    for &(offset, bytes) in run.unknown() {
-                        unsafe {
-                            std::ptr::write_bytes(
-                                (zero_base + offset as usize) as *mut u8,
-                                0,
-                                bytes as usize,
-                            )
-                        };
-                        zeroed += bytes;
-                    }
-                }
-                noted(&ZERO[0], size);
-                noted(&ZERO[1], zeroed);
-                if let Some((prev_at, prev_run)) = held.runs.last_mut()
-                    && *prev_at + prev_run.size == at
-                    && prev_run.can_merge_with(&run)
-                {
-                    prev_run.merge_adjacent(run);
-                } else {
-                    held.runs.push((at, run));
-                }
-                paged.set_bytes(&mut held, at + size);
-            }
         }
+        for mut run in runs {
+            run.mark_dirty();
+            let size = run.size;
+            let zero_base = if run.window != 0 { run.window } else { (base + at) as usize };
+            let mut zeroed = 0;
+            for &(offset, bytes) in run.unknown() {
+                unsafe { std::ptr::write_bytes((zero_base + offset as usize) as *mut u8, 0, bytes as usize) };
+                zeroed += bytes;
+            }
+            noted(&ZERO[0], size);
+            noted(&ZERO[1], zeroed);
+            if let Some((prev_at, prev_run)) = held.runs.last_mut()
+                && *prev_at + prev_run.size == at
+                && prev_run.can_merge_with(&run)
+            {
+                prev_run.merge_adjacent(run);
+            } else {
+                held.runs.push((at, run));
+            }
+            at += size;
+        }
+        if paged.suffix {
+            held.runs.sort_unstable_by_key(|(from, _)| *from);
+        }
+        paged.set_bytes(&mut held, want);
         let newly_mask = mip_range_mask(mip, to);
         if stash_uncovered {
             held.uncovered_pending |= newly_mask;
@@ -2233,13 +2238,6 @@ impl NativeImage {
         Some(held.ticket)
     }
 
-    pub fn release_bytes(&self, mip: u32, ticket: u64) -> Option<u64> {
-        let paged = self.paged.as_ref()?;
-        let want = paged.level(mip);
-        let held = paged.held();
-        (held.ticket == ticket).then(|| held.bytes.saturating_sub(want))
-    }
-
     pub fn release(&self, mip: u32, ticket: u64) -> Option<(u64, bool)> {
         self.release_if(mip, ticket, || true)
     }
@@ -2261,12 +2259,14 @@ impl NativeImage {
             held.ticket += 1;
             return None;
         }
-        let at = paged.space.address + want;
+        let lo = paged.offset(want, held.bytes);
+        let at = paged.space.address + lo;
         let bytes = held.bytes - want;
+        let hi = lo + bytes;
         for &(from, ref run) in &held.runs {
-            if run.window == 0 && from + run.size > want {
-                let slice_from = from.max(want);
-                let slice_len = from + run.size - slice_from;
+            if run.window == 0 && from < hi && from + run.size > lo {
+                let slice_from = from.max(lo);
+                let slice_len = (from + run.size).min(hi) - slice_from;
                 unsafe {
                     std::ptr::write_bytes(
                         (paged.space.address + slice_from) as *mut u8,
@@ -2282,6 +2282,7 @@ impl NativeImage {
             at,
             len: bytes,
             how: if hidden { "levels let go" } else { "levels let go, their pages kept (hiding them failed)" },
+            destroyed: false,
             frame: crate::frame::current(),
             mip,
             width: self.desc.width,
@@ -2291,26 +2292,24 @@ impl NativeImage {
         });
         let mut gone = Vec::new();
         for (from, mut run) in std::mem::take(&mut held.runs) {
-            if from >= want {
-                if run.window != 0 {
-                    unsafe { std::ptr::write_bytes(run.window as *mut u8, 0, run.size as usize) };
-                    noted(&ZERO[2], run.size);
-                }
-                run.zeroed();
-                gone.push(run);
+            if from >= hi || from + run.size <= lo {
+                held.runs.push((from, run));
                 continue;
             }
-            if from + run.size > want
-                && let Some(mut rest) = run.split(want - from)
-            {
-                if rest.window != 0 {
-                    unsafe { std::ptr::write_bytes(rest.window as *mut u8, 0, rest.size as usize) };
-                    noted(&ZERO[2], rest.size);
-                }
-                rest.zeroed();
-                gone.push(rest);
+            if from < lo {
+                let rest = run.split(lo - from).unwrap();
+                held.runs.push((from, run));
+                run = rest;
+            } else if from + run.size > hi {
+                let rest = run.split(hi - from).unwrap();
+                held.runs.push((hi, rest));
             }
-            held.runs.push((from, run));
+            if run.window != 0 {
+                unsafe { std::ptr::write_bytes(run.window as *mut u8, 0, run.size as usize) };
+                noted(&ZERO[2], run.size);
+            }
+            run.zeroed();
+            gone.push(run);
         }
         paged.set_bytes(&mut held, want);
         held.uncovered_pending &= !mip_range_mask(0, mip);
@@ -2486,8 +2485,24 @@ impl NativeImage {
         self.desc.mip_element_extent(mip, self.format_info.block_dim)
     }
 
+    pub fn hold_retile_views(&self) -> std::sync::Arc<RetileViews> {
+        let mut views = self.retile_views.lock().unwrap_or_else(|e| e.into_inner());
+        views.get_or_insert_with(|| std::sync::Arc::new(RetileViews::new(self.ctx, self.desc.mip_levels))).clone()
+    }
+
+    /// destroys the views with the last hold: each takes a place in the driver's table, and RTX 50 cards run out.
+    pub fn release_retile_views(&self, held: std::sync::Arc<RetileViews>) {
+        let mut views = self.retile_views.lock().unwrap_or_else(|e| e.into_inner());
+        drop(held);
+        if views.as_ref().is_some_and(|views| std::sync::Arc::strong_count(views) == 1) {
+            *views = None;
+        }
+    }
+
+    /// the view lives until the last hold of [`Self::hold_retile_views`] goes, or as long as the image if nobody holds.
     pub fn storage_view_for_retile(&self, mip: u32) -> Result<VkImageView, VkError> {
-        let Some(slot) = self.retile_views.get(mip as usize) else {
+        let views = self.hold_retile_views();
+        let Some(slot) = views.views.get(mip as usize) else {
             return Err(VkError::InvalidArgument(format!(
                 "mip {mip} out of range (mips={})",
                 self.desc.mip_levels
@@ -2663,6 +2678,28 @@ impl NativeImage {
     }
 }
 
+/// one storage view for each level, made when a retile first writes it.
+pub struct RetileViews {
+    ctx: &'static VkContext,
+    views: Box<[std::sync::atomic::AtomicU64]>,
+}
+
+impl RetileViews {
+    fn new(ctx: &'static VkContext, levels: u32) -> Self {
+        let views = (0..levels.max(1)).map(|_| std::sync::atomic::AtomicU64::new(VK_NULL_HANDLE)).collect();
+        Self { ctx, views }
+    }
+}
+
+impl Drop for RetileViews {
+    fn drop(&mut self) {
+        for view in self.views.iter_mut().map(|view| *view.get_mut()).filter(|&view| view != VK_NULL_HANDLE) {
+            // SAFETY: a view made here; whoever recorded with it held it until the card was done.
+            unsafe { (self.ctx.dev.destroy_image_view)(self.ctx.device, view, std::ptr::null()) };
+        }
+    }
+}
+
 impl Drop for NativeImage {
     fn drop(&mut self) {
         let dev = &self.ctx.dev;
@@ -2675,30 +2712,14 @@ impl Drop for NativeImage {
             }
         }
         drop(cache);
-        for slot in &self.retile_views {
-            let view = slot.swap(VK_NULL_HANDLE, std::sync::atomic::Ordering::Relaxed);
-            if view != VK_NULL_HANDLE {
-                unsafe { (dev.destroy_image_view)(device, view, std::ptr::null()) };
-            }
-        }
+        // the views go before the image they are of.
+        *self.retile_views.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
 
-        // Avoid double-destroying views that alias `default_view` (e.g. depth-only / stencil-only).
-        let mut destroyed = Vec::with_capacity(4);
-        let mut destroy_once = |v: VkImageView| {
-            if v != VK_NULL_HANDLE && !destroyed.contains(&v) {
-                destroyed.push(v);
+        let views = [Some(self.default_view), self.depth_view, self.stencil_view, self.dsv_view];
+        for (i, &view) in views.iter().enumerate() {
+            if let Some(v) = view && v != VK_NULL_HANDLE && !views[..i].contains(&view) {
                 unsafe { (dev.destroy_image_view)(device, v, std::ptr::null()) };
             }
-        };
-        destroy_once(self.default_view);
-        if let Some(v) = self.depth_view {
-            destroy_once(v);
-        }
-        if let Some(v) = self.stencil_view {
-            destroy_once(v);
-        }
-        if let Some(v) = self.dsv_view {
-            destroy_once(v);
         }
 
         if self.image != VK_NULL_HANDLE {
@@ -2706,19 +2727,16 @@ impl Drop for NativeImage {
             unsafe { (dev.destroy_image)(device, self.image, std::ptr::null()) };
         }
         if self.paged.is_none()
-            && self.allocation.as_ref().is_none_or(|a| Arc::strong_count(a) == 1)
+            && self.allocation.as_ref().is_none_or(ImageMemory::last)
             && let Some((at, len)) = self.span()
         {
             self.note_destroyed(at, len, "image destroyed");
-        }
-        if let Some(tally) = self.tally.take() {
-            SHARE.sub(&tally);
         }
         if let Some(paged) = &self.paged {
             let mut held = paged.held();
             let runs = std::mem::take(&mut held.runs);
             let hidden = held.bytes == 0
-                || crate::um::hide_image_pages(paged.space.address as usize, held.bytes as usize);
+                || crate::um::hide_image_pages((paged.space.address + paged.offset(0, held.bytes)) as usize, held.bytes as usize);
             self.note_destroyed(
                 paged.space.address,
                 paged.space.size,
@@ -2742,521 +2760,5 @@ fn held_bytes_now(held: &Mutex<Held>) -> Option<u64> {
         Ok(h) => Some(h.bytes),
         Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner().bytes),
         Err(std::sync::TryLockError::WouldBlock) => None,
-    }
-}
-
-#[cfg(test)]
-mod finest_held_tests {
-    use super::finest_held;
-
-    #[test]
-    fn the_finest_held_level_follows_the_coarse_first_layout() {
-        let from = crate::vk::layout::prefixes(256, 256, 11, 8, 0x1_0000).expect("BC1 layout");
-        let mips = 11;
-        assert_eq!(finest_held(&from, 0), mips, "an empty image holds no level");
-        assert_eq!(finest_held(&from, from[0]), 0);
-        assert_eq!(finest_held(&from, from[2]), 2);
-        assert_eq!(0..finest_held(&from, from[2]), 0..2);
-        let tail = from[mips as usize - 1];
-        let first_tail = from.iter().position(|&f| f == tail).unwrap() as u32;
-        assert_eq!(finest_held(&from, tail), first_tail);
-        assert!(first_tail < mips);
-    }
-}
-
-#[cfg(test)]
-mod create_params_tests {
-    use super::*;
-
-    fn params_for(desc: NativeImageDesc, aliased: bool, narrow_rt_flags: bool) -> CreateParams {
-        let info = dxgi_format_info(desc.dxgi_format).expect("known DXGI format");
-        NativeImage::compute_create_params_with(&desc, info, aliased, narrow_rt_flags)
-    }
-
-    #[test]
-    fn only_a_linear_volume_starts_with_the_titles_rows() {
-        let volume = NativeImageDesc::tex3d(42, 32, 32, 36, 1);
-        let flat = NativeImageDesc::tex2d(42, 32, 32, 1);
-        for (desc, tiling, expected) in [
-            (volume, VK_IMAGE_TILING_LINEAR, VK_IMAGE_LAYOUT_PREINITIALIZED),
-            (volume, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_LAYOUT_UNDEFINED),
-            (flat, VK_IMAGE_TILING_LINEAR, VK_IMAGE_LAYOUT_UNDEFINED),
-        ] {
-            let ci = NativeImage::make_image_create_info_with_families(
-                &desc, dxgi_format_info(desc.dxgi_format).unwrap(), 0, desc.usage, tiling, std::ptr::null(), None,
-            );
-            assert_eq!(ci.initialLayout, expected, "type {} tiling {tiling}", desc.image_type);
-        }
-    }
-
-    #[test]
-    fn a_matching_row_pitch_alone_cannot_bind_a_volume() {
-        let volume = NativeImageDesc::tex3d(42, 32, 32, 36, 1);
-        let rows = VkSubresourceLayout { rowPitch: 256, depthPitch: 8192, ..Default::default() };
-        volume.check_linear_layout(256, &rows).unwrap();
-        for different in [
-            VkSubresourceLayout { depthPitch: 16384, ..rows },
-            VkSubresourceLayout { rowPitch: 128, ..rows },
-            VkSubresourceLayout { offset: 256, ..rows },
-        ] {
-            assert!(volume.check_linear_layout(256, &different).is_err(), "{different:?}");
-        }
-        let flat = NativeImageDesc::tex2d(42, 32, 32, 1);
-        flat.check_linear_layout(256, &VkSubresourceLayout { depthPitch: 0, ..rows }).unwrap();
-    }
-
-    #[test]
-    fn concrete_rt_only_drops_mutable_extended_and_storage() {
-        for dxgi in [10u32, 26, 24, 61, 62, 49, 54, 41, 65] {
-            let p = params_for(NativeImageDesc::render_target(dxgi, 2560, 1440), false, true);
-            assert_eq!(p.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, 0, "dxgi {dxgi}");
-            assert_eq!(p.flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, 0, "dxgi {dxgi}");
-            assert_eq!(p.usage & VK_IMAGE_USAGE_STORAGE_BIT, 0, "dxgi {dxgi}");
-            assert_eq!(p.view_format_count, 0, "dxgi {dxgi}");
-        }
-    }
-
-    #[test]
-    fn concrete_rt_with_uav_keeps_storage_without_mutable() {
-        let mut desc = NativeImageDesc::render_target(10, 2560, 1440);
-        desc.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-        let p = params_for(desc, false, true);
-        assert_ne!(p.usage & VK_IMAGE_USAGE_STORAGE_BIT, 0);
-        assert_eq!(p.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, 0);
-        assert_eq!(p.flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, 0);
-        assert_eq!(p.view_format_count, 0);
-
-        desc.samples = VK_SAMPLE_COUNT_4_BIT;
-        let msaa = params_for(desc, false, true);
-        assert_eq!(msaa.usage & VK_IMAGE_USAGE_STORAGE_BIT, 0);
-    }
-
-    #[test]
-    fn rgba8_and_bgra8_rts_use_dcc_compatible_format_list() {
-        let rgba = params_for(NativeImageDesc::render_target(28, 2560, 1440), false, true);
-        assert_ne!(rgba.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, 0);
-        assert_eq!(rgba.flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, 0);
-        assert_eq!(rgba.usage & VK_IMAGE_USAGE_STORAGE_BIT, 0);
-        assert_eq!(rgba.view_format_count, 2);
-        assert_eq!(rgba.view_formats, [VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB]);
-
-        let mut srgb_uav = NativeImageDesc::render_target(29, 2560, 1440);
-        srgb_uav.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-        let p = params_for(srgb_uav, false, true);
-        assert_ne!(p.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, 0);
-        assert_ne!(p.flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, 0);
-        assert_ne!(p.usage & VK_IMAGE_USAGE_STORAGE_BIT, 0);
-        assert_eq!(p.view_format_count, 2);
-        assert_eq!(p.view_formats, [VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB]);
-
-        let bgra = params_for(NativeImageDesc::render_target(87, 2560, 1440), false, true);
-        assert_eq!(bgra.view_format_count, 2);
-        assert_eq!(bgra.view_formats, [VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB]);
-    }
-
-    #[test]
-    fn typeless_and_r32_uint_rts_keep_unrestricted_mutability() {
-        for dxgi in [27u32, 9, 39, 42, 67, 90] {
-            let mut desc = NativeImageDesc::render_target(dxgi, 2560, 1440);
-            desc.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-            let p = params_for(desc, false, true);
-            assert_ne!(p.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, 0, "dxgi {dxgi}");
-            assert_ne!(p.flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, 0, "dxgi {dxgi}");
-            assert_eq!(p.view_format_count, 0, "dxgi {dxgi}");
-        }
-    }
-
-    #[test]
-    fn the_spill_counts_an_image_by_the_use_the_title_asked_for() {
-        use crate::vk::memory::ImageUse;
-        let use_of = |desc: NativeImageDesc| spill_use(&desc, &params_for(desc, false, true));
-        for dxgi in [10u32, 28, 71] {
-            let tex = NativeImageDesc::tex2d(dxgi, 512, 512, 4);
-            assert_ne!(params_for(tex, false, true).usage & VK_IMAGE_USAGE_STORAGE_BIT, 0, "dxgi {dxgi}");
-            assert_eq!(use_of(tex), ImageUse::Sampled, "dxgi {dxgi}");
-        }
-        let mut uav = NativeImageDesc::tex2d(10, 512, 512, 1);
-        uav.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-        assert_eq!(use_of(uav), ImageUse::Storage);
-        assert_eq!(use_of(NativeImageDesc::render_target(10, 2560, 1440)), ImageUse::Target);
-        let depth = NativeImageDesc::tex2d(40, 1024, 1024, 1);
-        assert_eq!(depth.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0);
-        assert_eq!(use_of(depth), ImageUse::Depth);
-    }
-
-    #[test]
-    fn non_rt_textures_and_no_dcc_fallback_keep_legacy_flags() {
-        let tex = params_for(NativeImageDesc::tex2d(10, 512, 512, 4), false, true);
-        assert_ne!(tex.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, 0);
-        assert_ne!(tex.flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, 0);
-        assert_ne!(tex.usage & VK_IMAGE_USAGE_STORAGE_BIT, 0);
-        assert_eq!(tex.view_format_count, 0);
-
-        let legacy_rt = params_for(NativeImageDesc::render_target(10, 2560, 1440), false, false);
-        assert_ne!(legacy_rt.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, 0);
-        assert_ne!(legacy_rt.flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, 0);
-        assert_ne!(legacy_rt.usage & VK_IMAGE_USAGE_STORAGE_BIT, 0);
-        assert_eq!(legacy_rt.view_format_count, 0);
-    }
-
-    #[test]
-    fn narrowed_rt_view_format_contract_enforces_vuid_pnext_01585_and_image_12397() {
-        let rgba8_desc = NativeImageDesc::render_target(28, 2560, 1440);
-        let rgba8_info = dxgi_format_info(28).unwrap();
-        let rgba8_narrow = NativeImage::compute_create_params_with(&rgba8_desc, rgba8_info, false, true);
-        let rgba8_legacy = NativeImage::compute_create_params_with(&rgba8_desc, rgba8_info, false, false);
-        assert_eq!(
-            rgba8_narrow.resolve_view_format(&rgba8_info, 28, false, false),
-            Some((VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT)),
-        );
-        assert_eq!(
-            rgba8_narrow.resolve_view_format(&rgba8_info, 29, false, false),
-            Some((VK_FORMAT_R8G8B8A8_SRGB, VK_IMAGE_ASPECT_COLOR_BIT)),
-        );
-        assert_eq!(rgba8_narrow.resolve_view_format(&rgba8_info, 30, false, false), None);
-        assert_eq!(
-            rgba8_legacy.resolve_view_format(&rgba8_info, 30, false, false),
-            Some((VK_FORMAT_R8G8B8A8_UINT, VK_IMAGE_ASPECT_COLOR_BIT)),
-        );
-
-        let rgba16_desc = NativeImageDesc::render_target(10, 2560, 1440);
-        let rgba16_info = dxgi_format_info(10).unwrap();
-        let rgba16_narrow = NativeImage::compute_create_params_with(&rgba16_desc, rgba16_info, false, true);
-        let rgba16_legacy = NativeImage::compute_create_params_with(&rgba16_desc, rgba16_info, false, false);
-        assert_eq!(
-            rgba16_narrow.resolve_view_format(&rgba16_info, 10, false, false),
-            Some((VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT)),
-        );
-        assert_eq!(rgba16_narrow.resolve_view_format(&rgba16_info, 12, false, false), None);
-        assert_eq!(
-            rgba16_legacy.resolve_view_format(&rgba16_info, 12, false, false),
-            Some((VK_FORMAT_R16G16B16A16_UINT, VK_IMAGE_ASPECT_COLOR_BIT)),
-        );
-
-        let typeless_desc = NativeImageDesc::render_target(27, 2560, 1440);
-        let typeless_info = dxgi_format_info(27).unwrap();
-        let typeless_params = NativeImage::compute_create_params_with(&typeless_desc, typeless_info, false, true);
-        assert_eq!(
-            typeless_params.resolve_view_format(&typeless_info, 30, false, false),
-            Some((VK_FORMAT_R8G8B8A8_UINT, VK_IMAGE_ASPECT_COLOR_BIT)),
-        );
-
-        let r32_desc = NativeImageDesc::render_target(42, 2560, 1440);
-        let r32_info = dxgi_format_info(42).unwrap();
-        let r32_params = NativeImage::compute_create_params_with(&r32_desc, r32_info, false, true);
-        assert_eq!(
-            r32_params.resolve_view_format(&r32_info, 41, false, false),
-            Some((VK_FORMAT_R32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT)),
-        );
-
-        let mut float_rt = NativeImageDesc::render_target(41, 64, 64);
-        float_rt.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-        let float_info = dxgi_format_info(41).unwrap();
-        let storage = params_for(float_rt, true, true);
-        assert_eq!(
-            storage.resolve_view_format(&float_info, 42, false, false),
-            Some((VK_FORMAT_R32_UINT, VK_IMAGE_ASPECT_COLOR_BIT)),
-        );
-        assert_eq!(
-            &storage.view_formats[..storage.view_format_count as usize],
-            &[VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_UINT],
-        );
-
-        float_rt.samples = VK_SAMPLE_COUNT_4_BIT;
-        let msaa = params_for(float_rt, false, true);
-        assert_eq!(msaa.resolve_view_format(&float_info, 42, false, false), None);
-
-        let mut packed = NativeImageDesc::render_target(86, 16, 16);
-        packed.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-        let storage = params_for(packed, false, true);
-        assert!(storage.allows_view_format(VK_FORMAT_A1R5G5B5_UNORM_PACK16, VK_FORMAT_R16_UINT));
-        assert_ne!(storage.flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, 0);
-    }
-
-    #[test]
-    fn exclusive_flag_forces_exclusive_sharing_mode_over_shared_families() {
-        let families = [0u32, 2u32];
-        let info = dxgi_format_info(28).unwrap();
-
-        let shared_desc = NativeImageDesc::tex2d(28, 256, 256, 1);
-        let shared_ci = NativeImage::make_image_create_info_with_families(
-            &shared_desc,
-            info,
-            0,
-            shared_desc.usage,
-            VK_IMAGE_TILING_OPTIMAL,
-            std::ptr::null(),
-            Some(&families),
-        );
-        assert_eq!(shared_ci.sharingMode, VK_SHARING_MODE_CONCURRENT);
-        assert_eq!(shared_ci.queueFamilyIndexCount, 2);
-
-        let excl_desc = NativeImageDesc {
-            exclusive: true,
-            ..shared_desc
-        };
-        let excl_ci = NativeImage::make_image_create_info_with_families(
-            &excl_desc,
-            info,
-            0,
-            excl_desc.usage,
-            VK_IMAGE_TILING_OPTIMAL,
-            std::ptr::null(),
-            Some(&families),
-        );
-        assert_eq!(excl_ci.sharingMode, VK_SHARING_MODE_EXCLUSIVE);
-        assert_eq!(excl_ci.queueFamilyIndexCount, 0);
-        assert!(excl_ci.pQueueFamilyIndices.is_null());
-    }
-
-    #[test]
-    fn entry_alias_incompatibility_covers_pure_rt_uav_cross_format_and_3d_compressed() {
-        let alias = |held: &NativeImageDesc, format: u32, flags: u32| {
-            let mut usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-            if flags & 0x1 != 0 {
-                usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-            }
-            if flags & 0x4 != 0 {
-                usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-            }
-            NativeImageDesc { dxgi_format: resource_format(format, flags), usage, ..*held }
-        };
-        let check = |held: &NativeImageDesc, format: u32, flags: u32| entry_alias_incompatibility(held, &alias(held, format, flags));
-
-        let pure_rt = NativeImageDesc::render_target(10, 64, 64);
-        assert_eq!(check(&pure_rt, 10, 0x0), None);
-        assert_eq!(check(&pure_rt, 10, 0x1), None);
-        assert_eq!(check(&pure_rt, 10, 0x4), Some(AliasIncompatibility::MissingStorageUsage));
-        assert_eq!(check(&pure_rt, 10, 0x5), Some(AliasIncompatibility::MissingStorageUsage));
-        assert_eq!(
-            check(&pure_rt, 12, 0x0),
-            Some(AliasIncompatibility::IncompatibleViewFormat {
-                entry_vk: VK_FORMAT_R16G16B16A16_SFLOAT,
-                want_vk: VK_FORMAT_R16G16B16A16_UINT,
-            }),
-        );
-
-        let mut rt_uav = NativeImageDesc::render_target(10, 64, 64);
-        rt_uav.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-        assert_eq!(check(&rt_uav, 10, 0x4), None);
-        assert_eq!(check(&rt_uav, 10, 0x1), None);
-        assert!(matches!(check(&rt_uav, 12, 0x4), Some(AliasIncompatibility::IncompatibleViewFormat { .. })));
-
-        let rgba_rt = NativeImageDesc::render_target(28, 64, 64);
-        assert_eq!(check(&rgba_rt, 29, 0x0), None);
-        assert_eq!(check(&rgba_rt, 29, 0x1), None);
-        assert!(matches!(check(&rgba_rt, 30, 0x0), Some(AliasIncompatibility::IncompatibleViewFormat { .. })));
-        assert_eq!(check(&rgba_rt, 28, 0x4), Some(AliasIncompatibility::MissingStorageUsage));
-
-        let typeless_rt = NativeImageDesc::render_target(27, 64, 64);
-        assert_eq!(check(&typeless_rt, 30, 0x0), None);
-        assert_eq!(check(&typeless_rt, 28, 0x4), Some(AliasIncompatibility::MissingStorageUsage));
-
-        let non_rt = NativeImageDesc::tex2d(10, 64, 64, 1);
-        assert_eq!(check(&non_rt, 10, 0x1), Some(AliasIncompatibility::MissingColorAttachmentUsage));
-        assert_eq!(check(&non_rt, 12, 0x0), None);
-        assert_eq!(check(&non_rt, 12, 0x4), None);
-
-        let bc3_3d = NativeImageDesc::tex3d(77, 16, 16, 4, 1);
-        assert_eq!(check(&bc3_3d, 77, 0x0), None);
-        assert_eq!(check(&bc3_3d, 77, 0x4), None);
-
-        let mut msaa_rt = NativeImageDesc::render_target(10, 64, 64);
-        msaa_rt.samples = VK_SAMPLE_COUNT_4_BIT;
-        assert_eq!(check(&msaa_rt, 10, 0x5), None);
-
-        assert_eq!(check(&NativeImageDesc::depth_stencil(40, 64, 64), 40, 0x4), None);
-    }
-
-    #[test]
-    fn aliasing_refuses_non_alias_bit_primary_and_accepts_alias_bit_primary() {
-        let non_alias_alloc = Arc::new(super::super::memory::Allocation::for_test(0x10_0000, false));
-        let alias_alloc = Arc::new(super::super::memory::Allocation::for_test(0x10_0000, true));
-
-        assert!(alias_allocation_if_eligible(0, Some(&non_alias_alloc)).is_none());
-        assert!(alias_allocation_if_eligible(0, Some(&alias_alloc)).is_none());
-        assert!(alias_allocation_if_eligible(VK_IMAGE_CREATE_ALIAS_BIT, Some(&non_alias_alloc)).is_none());
-
-        let shared = alias_allocation_if_eligible(VK_IMAGE_CREATE_ALIAS_BIT, Some(&alias_alloc))
-            .expect("ALIAS_BIT primary should expose its shared allocation");
-        assert!(Arc::ptr_eq(&shared, &alias_alloc));
-
-        let reqs = VkMemoryRequirements {
-            size: 0x8_0000,
-            alignment: 0x1000,
-            memoryTypeBits: 1 << 0,
-        };
-        assert!(
-            validate_aliased_from_allocation(&non_alias_alloc, &reqs).is_err(),
-            "create_aliased_from must reject non-ALIAS_BIT primary allocation"
-        );
-        assert!(
-            validate_aliased_from_allocation(&alias_alloc, &reqs).is_ok(),
-            "create_aliased_from must accept compatible ALIAS_BIT primary allocation"
-        );
-    }
-
-    #[test]
-    fn reach_batch_builds_contiguous_entries_and_splits_failed_runs() {
-        let mut r0 = super::super::memory::Allocation::for_test(0x1_0000, false);
-        r0.memory = 7;
-        r0.offset = 0x2_0000;
-        r0.window = 0x5000_0000;
-        r0.zeroed();
-
-        let mut r1 = super::super::memory::Allocation::for_test(0x3_0000, false);
-        r1.memory = 8;
-        r1.offset = 0x4_0000;
-        r1.window = 0;
-        r1.zeroed();
-
-        let mut r2 = super::super::memory::Allocation::for_test(0x2_0000, false);
-        r2.memory = 7;
-        r2.offset = 0x9_0000;
-        r2.window = 0x5009_0000;
-        r2.zeroed();
-
-        let runs = vec![r0, r1, r2];
-        let entries = NativeImage::build_reach_batch(0x2_0000_0000, 0x4_0000, &runs);
-        assert_eq!(
-            entries,
-            vec![
-                crate::um::ImagePageMap {
-                    id: 7,
-                    offset: 0x2_0000,
-                    len: 0x1_0000,
-                    at: 0x2_0004_0000,
-                    cpu: false,
-                },
-                crate::um::ImagePageMap {
-                    id: 8,
-                    offset: 0x4_0000,
-                    len: 0x3_0000,
-                    at: 0x2_0005_0000,
-                    cpu: true,
-                },
-                crate::um::ImagePageMap {
-                    id: 7,
-                    offset: 0x9_0000,
-                    len: 0x2_0000,
-                    at: 0x2_0008_0000,
-                    cpu: false,
-                },
-            ]
-        );
-
-        let (keep, release) = NativeImage::split_failed_reach_runs(runs, &[1]);
-        assert_eq!(keep.len(), 1);
-        assert_eq!(keep[0].size, 0x3_0000);
-        assert!(!keep[0].is_zeroed(), "kept failed runs must be marked dirty");
-        assert_eq!(release.len(), 2);
-        assert_eq!(release[0].size, 0x1_0000);
-        assert_eq!(release[1].size, 0x2_0000);
-        assert!(release.iter().all(|r| r.is_zeroed()), "rolled-back/untouched runs stay zeroed");
-    }
-
-    #[test]
-    fn format_support_from_features_requires_attachment_and_sampled_bits() {
-        assert!(!FormatSupport::from_features(0).d16_unorm_s8_uint);
-        assert!(!FormatSupport::from_features(VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT).d16_unorm_s8_uint);
-        assert!(!FormatSupport::from_features(VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT).d16_unorm_s8_uint);
-        assert!(FormatSupport::from_features(D16_S8_REQUIRED_FEATURES).d16_unorm_s8_uint);
-        assert!(
-            FormatSupport::from_features(D16_S8_REQUIRED_FEATURES | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)
-                .d16_unorm_s8_uint
-        );
-    }
-
-    #[test]
-    fn e5b9g9r9_targets_become_r11g11b10_only_where_the_card_cannot_render_to_them() {
-        let sampled = FormatSupport::default().with_e5b9g9r9(VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
-        let rendered = FormatSupport::default()
-            .with_e5b9g9r9(VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
-        for (support, flags, resource) in [
-            (sampled, 0x1, 26),
-            (sampled, 0x4, 26),
-            (sampled, 0x5, 26),
-            (sampled, 0x0, 67),
-            (sampled, 0x10, 67),
-            (rendered, 0x1, 67),
-            (rendered, 0x5, 67),
-            (rendered, 0x0, 67),
-        ] {
-            assert_eq!(resource_format_for(67, flags, support), resource, "{support:?}, flags {flags:#x}");
-        }
-        assert_eq!(rtv_vk_format_for(67, sampled), Some(VK_FORMAT_B10G11R11_UFLOAT_PACK32));
-        assert_eq!(rtv_vk_format_for(67, rendered), Some(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32));
-        assert_eq!(rtv_vk_format_for(28, sampled), Some(VK_FORMAT_R8G8B8A8_UNORM));
-    }
-
-    #[test]
-    fn e5b9g9r9_views_read_the_format_the_image_really_has() {
-        for (image, read) in [(26, VK_FORMAT_B10G11R11_UFLOAT_PACK32), (67, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)] {
-            let image = dxgi_format_info(image).unwrap();
-            for attachment in [false, true] {
-                assert_eq!(view_format(&image, 67, attachment, false), (read, VK_IMAGE_ASPECT_COLOR_BIT));
-            }
-        }
-    }
-
-    #[test]
-    fn d16_s8_uses_native_format_when_supported_and_falls_back_to_d32_s8_when_unsupported() {
-        let native = FormatSupport::default();
-        let fallback = FormatSupport { d16_unorm_s8_uint: false, ..native };
-        let both_aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
-
-        for dxgi in [118u32, 119, 120] {
-            let nat = dxgi_format_info_for(dxgi, native).expect("DXGI 118..=120");
-            assert_eq!(nat.vk_format, VK_FORMAT_D16_UNORM_S8_UINT);
-            assert_eq!(dxgi_to_vk_format_for(dxgi, native), Some(VK_FORMAT_D16_UNORM_S8_UINT));
-            assert!(nat.has_depth && nat.has_stencil);
-            assert_eq!(nat.element_bytes, 2);
-            assert_eq!(nat.storage_view_format, VK_FORMAT_UNDEFINED);
-            assert_eq!(view_format(&nat, 56, false, false), (VK_FORMAT_D16_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT));
-            assert_eq!(view_format(&nat, 62, false, true), (VK_FORMAT_D16_UNORM_S8_UINT, VK_IMAGE_ASPECT_STENCIL_BIT));
-            assert_eq!(view_format(&nat, 120, false, false), (VK_FORMAT_D16_UNORM_S8_UINT, VK_IMAGE_ASPECT_STENCIL_BIT));
-            assert_eq!(view_format(&nat, dxgi, true, false), (VK_FORMAT_D16_UNORM_S8_UINT, both_aspects));
-
-            let fb = dxgi_format_info_for(dxgi, fallback).expect("DXGI 118..=120 fallback");
-            assert_eq!(fb.vk_format, VK_FORMAT_D32_SFLOAT_S8_UINT);
-            assert_eq!(dxgi_to_vk_format_for(dxgi, fallback), Some(VK_FORMAT_D32_SFLOAT_S8_UINT));
-            assert!(fb.has_depth && fb.has_stencil);
-            assert_eq!(fb.element_bytes, 2);
-            assert_eq!(fb.storage_view_format, VK_FORMAT_UNDEFINED);
-            assert_eq!(view_format(&fb, 56, false, false), (VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT));
-            assert_eq!(view_format(&fb, 62, false, true), (VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_ASPECT_STENCIL_BIT));
-            assert_eq!(view_format(&fb, 120, false, false), (VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_ASPECT_STENCIL_BIT));
-            assert_eq!(view_format(&fb, dxgi, true, false), (VK_FORMAT_D32_SFLOAT_S8_UINT, both_aspects));
-        }
-
-        for dxgi in [20u32, 28, 40, 45, 55, 65, 98, 190] {
-            assert_eq!(
-                dxgi_format_info_for(dxgi, native),
-                dxgi_format_info_for(dxgi, fallback),
-                "format {dxgi} should not change with d16_unorm_s8_uint support",
-            );
-        }
-    }
-
-    #[test]
-    fn view_usage_for_features_strips_unsupported_usages_and_keeps_supported_ones() {
-        let all_requested = VK_IMAGE_USAGE_TRANSFER_SRC_BIT
-            | VK_IMAGE_USAGE_TRANSFER_DST_BIT
-            | VK_IMAGE_USAGE_SAMPLED_BIT
-            | VK_IMAGE_USAGE_STORAGE_BIT
-            | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
-            | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-
-        assert_eq!(
-            view_usage_for_features(0, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT),
-            VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-        );
-        assert_eq!(
-            view_usage_for_features(D16_S8_REQUIRED_FEATURES, all_requested),
-            VK_IMAGE_USAGE_TRANSFER_SRC_BIT
-                | VK_IMAGE_USAGE_TRANSFER_DST_BIT
-                | VK_IMAGE_USAGE_SAMPLED_BIT
-                | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-        );
     }
 }

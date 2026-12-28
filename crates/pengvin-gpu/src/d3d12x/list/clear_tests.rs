@@ -1,7 +1,8 @@
-use super::shadow_tests::{VERTEX, compile, handle};
-use super::{BoundAttachment, CommandList, NativeImageHandle, PendingClear, absorb_pending_clears, backend, clear_attachment, clears_in_one_pass};
+use super::shadow_tests::{VERTEX, handle};
+use crate::compile_glsl as compile;
+use super::{BoundAttachment, CommandList, NativeImageHandle, PendingClear, absorb_pending_clears, backend, clear_attachment};
 use crate::vk::ffi::*;
-use crate::vk::harness::{Held, Runner, Seen, Shader, compute_to_host};
+use crate::vk::harness::{Held, Runner, Seen, Shader};
 use crate::vk::{NativeImage, NativeImageDesc};
 
 const CHECKER: &str = r#"#version 460
@@ -36,7 +37,7 @@ fn texel(colour: [f32; 4]) -> u32 {
     colour.iter().rev().fold(0, |word, &channel| word << 8 | (channel * 255.0) as u32)
 }
 
-fn target(view: u64, image: u64, width: u32, height: u32, layers: u32, samples: u32) -> BoundAttachment {
+pub(super) fn target(view: u64, image: u64, width: u32, height: u32, layers: u32, samples: u32) -> BoundAttachment {
     BoundAttachment {
         va: image,
         native: Some(NativeImageHandle {
@@ -61,6 +62,7 @@ fn target(view: u64, image: u64, width: u32, height: u32, layers: u32, samples: 
         twin: None,
         stencil_twin: None,
         shared_shadow: false,
+        tested_in_twin: false,
         packed4: None,
     }
 }
@@ -79,7 +81,7 @@ fn depth(att: BoundAttachment, depth: f32, stencil: u32) -> PendingClear {
         att,
         depth: true,
         aspect: VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
-        value: backend::VkClearValue { depth_stencil: backend::VkClearDepthStencilValue { depth, stencil } },
+        value: backend::VkClearValue { depthStencil: backend::VkClearDepthStencilValue { depth, stencil } },
     }
 }
 
@@ -99,32 +101,13 @@ fn a_pass_takes_the_pending_clears_of_its_own_targets_and_leaves_the_rest_in_ord
     assert_eq!(taken[..3], [Some(RED), Some(GREEN), None]);
     let (aspect, value) = depth_clear.expect("the bound depth target's clear");
     assert_eq!(aspect, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
-    assert_eq!(unsafe { value.depth_stencil.stencil }, 7);
+    assert_eq!(unsafe { value.depthStencil.stencil }, 7);
     assert_eq!(pending.iter().map(|pc| pc.att.view).collect::<Vec<_>>(), [300, 400]);
 
     let mut twice = vec![colour(rtv0, RED)];
     let (colours, _) = absorb_pending_clears(&mut twice, &[Some(rtv0), Some(rtv0)], None);
     assert!(colours.iter().all(Option::is_none), "a view bound to two slots has no one slot to clear");
     assert_eq!(twice.len(), 1);
-}
-
-#[test]
-fn one_clear_pass_holds_only_targets_of_one_shape_each_image_once() {
-    let plain = |image: u64| target(image, image, 64, 64, 1, 1);
-    let nine: Vec<PendingClear> = (1..=9).map(|image| colour(plain(image), RED)).collect();
-    let cases: [(&str, Vec<PendingClear>, usize); 8] = [
-        ("nothing pending", vec![], 0),
-        ("colours and one depth of one shape", vec![colour(plain(1), RED), colour(plain(2), GREEN), depth(plain(3), 0.0, 0)], 3),
-        ("another sample count", vec![colour(plain(1), RED), colour(target(2, 2, 64, 64, 1, 4), RED)], 1),
-        ("another extent", vec![colour(plain(1), RED), colour(target(2, 2, 64, 32, 1, 1), RED)], 1),
-        ("another layer count", vec![colour(plain(1), RED), colour(target(2, 2, 64, 64, 6, 1), RED)], 1),
-        ("a second view of one image", vec![colour(plain(1), RED), colour(target(9, 1, 64, 64, 1, 1), RED)], 1),
-        ("a second depth target", vec![depth(plain(1), 0.0, 0), depth(plain(2), 1.0, 0)], 1),
-        ("a ninth colour target", nine, 8),
-    ];
-    for (name, clears, want) in cases {
-        assert_eq!(clears_in_one_pass(&clears), want, "case {name}");
-    }
 }
 
 #[test]
@@ -151,14 +134,9 @@ fn deferred_clears_land_before_the_compute_and_the_pass_recorded_after_them() {
             .create_image_view(
                 image.image,
                 VK_IMAGE_VIEW_TYPE_2D,
-                image.format_info.vk_format as u32,
+                image.format_info.vk_format,
                 backend::VkComponentMapping::default(),
-                backend::VkImageSubresourceRange {
-                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                    level_count: 1,
-                    layer_count: 1,
-                    ..Default::default()
-                },
+                backend::VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, 1, 1),
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                 0.0,
                 false,
@@ -171,13 +149,14 @@ fn deferred_clears_land_before_the_compute_and_the_pass_recorded_after_them() {
             width,
             height,
             dxgi_format: 28,
-            format: image.format_info.vk_format as u32,
+            format: image.format_info.vk_format,
             mip: 0,
             first_layer: 0,
             layer_count: 1,
             twin: None,
             stencil_twin: None,
             shared_shadow: false,
+            tested_in_twin: false,
             packed4: None,
         }
     });
@@ -238,7 +217,7 @@ fn deferred_clears_land_before_the_compute_and_the_pass_recorded_after_them() {
         for set in &sets[2..] {
             runner.record_native(cmd, &compute, set, groups)?;
         }
-        compute_to_host(ctx, cmd);
+        ctx.compute_to_host(cmd);
         Ok(())
     })
     .unwrap();
@@ -256,8 +235,5 @@ fn deferred_clears_land_before_the_compute_and_the_pass_recorded_after_them() {
         assert_eq!(got, want, "the pass's own target at ({x},{y})");
     }
     assert!(seen[3].iter().all(|&got| got == texel(YELLOW)), "a clear of a target the pass does not bind was lost");
-    for log in logs {
-        ctx.destroy_buffer_alloc(log);
-    }
     runner.destroy_drawn(draw);
 }

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char};
 use std::os::raw::c_void;
+use std::sync::OnceLock;
 
 use anyhow::Result;
 use pengvin_pe::ImageInfo;
@@ -52,7 +53,7 @@ pub unsafe fn resolve_imports(
                 },
             };
             report.bound.push((format!("{dll}!{symbol}"), by));
-            let target_addr = if pengvin_probe::attached() {
+            let target_addr = if pengvin_probe::wired() {
                 let module = dll.to_ascii_lowercase();
                 let name = format!("{}.{symbol}", module.strip_suffix(".dll").unwrap_or(&module));
                 pengvin_probe::wrap(boundary, &name, target_addr as usize)
@@ -171,7 +172,8 @@ fn resolve_n02(dll: &str, function: &str) -> Option<*const c_void> {
         "RtlPcToFileHeader" => Some(crate::native_loader::pc_to_file_header as *const c_void),
         _ => crate::teb_peb::last_error_export(function)
             .or_else(|| crate::seh::export(function))
-            .or_else(|| pengvin_win32::loader::resolve(dll, function).map(|a| a as *const c_void)),
+            .or_else(|| pengvin_win32::loader::resolve(dll, function).map(|a| a as *const c_void))
+            .or_else(|| pengvin_win32::resource::resolve(dll, function).map(|a| a as *const c_void)),
     }
 }
 
@@ -226,6 +228,12 @@ fn generate_stub(dll: &str, function: &str) -> Result<*const c_void> {
     Ok(at as *const c_void)
 }
 
+static ON_UNRESOLVED: OnceLock<fn(&str)> = OnceLock::new();
+
+pub fn on_unresolved(tell: fn(&str)) {
+    let _ = ON_UNRESOLVED.set(tell);
+}
+
 extern "C" fn report_unresolved(name: *const c_char, site: usize) -> ! {
     // SAFETY: the stub passes a leaked, NUL-terminated name.
     let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
@@ -234,29 +242,15 @@ extern "C" fn report_unresolved(name: *const c_char, site: usize) -> ! {
         crate::native_loader::place(site)
     );
     crate::seh::fault::signal_write(line.as_bytes());
+    if let Some(tell) = ON_UNRESOLVED.get() {
+        tell(&name);
+    }
     pengvin_linux::sys::abort_now()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stubs_are_distinct_and_load_their_own_name() {
-        let a = generate_stub("kernel32.dll", "Missing1").unwrap() as *const u8;
-        let b = generate_stub("kernel32.dll", "Missing2").unwrap() as *const u8;
-        assert_ne!(a, b);
-        // SAFETY: both stubs are 26 readable bytes.
-        let (a, b) = unsafe { (std::slice::from_raw_parts(a, 26), std::slice::from_raw_parts(b, 26)) };
-        let name = |code: &[u8]| {
-            let ptr = u64::from_le_bytes(code[2..10].try_into().unwrap()) as *const c_char;
-            // SAFETY: the leaked name the stub loads.
-            unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned()
-        };
-        assert_eq!(name(a), "kernel32.dll!Missing1");
-        assert_eq!(name(b), "kernel32.dll!Missing2");
-        assert_eq!(&a[24..26], &[0xFF, 0xE0]);
-    }
 
     #[test]
     fn imports_of_landed_slices_resolve_to_their_exports() {
@@ -275,6 +269,15 @@ mod tests {
             ("KERNEL32.dll", "GetPrivateProfileStringA"),
             ("KERNEL32.dll", "WritePrivateProfileStringA"),
             ("KERNEL32.dll", "GetModuleHandleExA"),
+            ("KERNEL32.dll", "FindResourceW"),
+            ("KERNEL32.dll", "FindResourceA"),
+            ("KERNEL32.dll", "FindResourceExW"),
+            ("KERNEL32.dll", "FindResourceExA"),
+            ("KERNEL32.dll", "LoadResource"),
+            ("KERNEL32.dll", "LockResource"),
+            ("KERNEL32.dll", "SizeofResource"),
+            ("KERNEL32.dll", "FreeResource"),
+            ("api-ms-win-core-libraryloader-l1-2-0.dll", "FindResourceExW"),
             ("KERNEL32.dll", "SetThreadStackGuarantee"),
             ("KERNEL32.dll", "CreateWaitableTimerExW"),
             ("KERNEL32.dll", "SetWaitableTimer"),

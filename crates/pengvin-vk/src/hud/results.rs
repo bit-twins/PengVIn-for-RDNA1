@@ -1,13 +1,10 @@
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 use pengvin_core::bench_stats::{
     FrameSample, Hitch, Segment, SegmentStats, SegmentWindow, Summary, segment_stats,
 };
-use pengvin_loader::script_hook::BenchmarkOrigin;
-pub use pengvin_loader::script_hook::BenchmarkResultsAction as ResultsAction;
+use pengvin_core::measurement::benchmark::BenchmarkOrigin;
+pub use pengvin_core::measurement::benchmark::{BenchmarkResultsAction as ResultsAction, ResultsExport};
 
 use super::font::{Font, atlas_for_rows};
 use super::paint::{Align, Canvas, Colour};
@@ -15,64 +12,11 @@ use super::theme::{
     ACCENT, DISABLED, LINE, MUTED, ON_ACCENT, PAGE, RAISED, TEXT, WARN, WELL,
 };
 
-fn results_actions(origin: BenchmarkOrigin) -> &'static [ResultsAction] {
-    const ACTIONS: [ResultsAction; 3] = [
-        ResultsAction::BackToGame,
-        ResultsAction::RunAgain,
-        ResultsAction::ExitTitle,
-    ];
-    if origin.allows_exit() {
-        &ACTIONS
-    } else {
-        &ACTIONS[..2]
-    }
-}
-
 fn action_label(action: ResultsAction) -> &'static str {
     match action {
         ResultsAction::BackToGame => "Back to game",
         ResultsAction::RunAgain => "Run again",
         ResultsAction::ExitTitle => "Exit title",
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResultsExportState {
-    Saving,
-    Saved,
-    Failed,
-    Unconfirmed,
-}
-
-#[derive(Debug)]
-pub struct ResultsExport {
-    pub state: ResultsExportState,
-    pub path: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResultsHandle(u64);
-
-#[derive(PartialEq, Eq)]
-pub(crate) struct ExportStatus {
-    state: ResultsExportState,
-    file_name: Option<String>,
-}
-
-fn export_file_name(path: &Path) -> Option<String> {
-    let path = path.to_str()?;
-    let (_, name) = path.rsplit_once(['/', '\\']).unwrap_or(("", path));
-    (!matches!(name, "" | "." | "..")).then(|| name.to_owned())
-}
-
-impl From<ResultsExport> for ExportStatus {
-    fn from(export: ResultsExport) -> Self {
-        Self {
-            state: export.state,
-            file_name: (export.state == ResultsExportState::Saved)
-                .then(|| export.path.as_deref().and_then(export_file_name))
-                .flatten(),
-        }
     }
 }
 
@@ -90,6 +34,8 @@ pub struct ResultsSettings {
     pub output_extent: Option<[u32; 2]>,
     pub upscaler: Option<String>,
     pub frame_generation: Option<bool>,
+    /// The average with the generated frames counted, when frame generation ran.
+    pub shown_fps: Option<f64>,
     pub cache: Option<String>,
     pub shader_object_cache: Option<String>,
 }
@@ -97,6 +43,7 @@ pub struct ResultsSettings {
 /// Frozen report data with sanitized session and run metadata.
 #[derive(Debug)]
 pub struct Results {
+    pub run_id: String,
     pub rush_hour: Option<pengvin_core::measurement::rush_hour::Breakdown>,
     pub origin: BenchmarkOrigin,
     pub samples: Vec<FrameSample>,
@@ -106,17 +53,20 @@ pub struct Results {
     pub system: SystemInfo,
     pub settings: ResultsSettings,
     pub timestamp: Option<String>,
-    pub file_name: Option<String>,
 }
 
-pub(crate) struct Report {
-    pub(super) data: Results,
+pub struct Report {
+    pub data: Results,
     measured: Option<SegmentStats>,
     detail: Option<Detail>,
 }
 
 impl Report {
-    pub(super) fn new(data: Results) -> Self {
+    pub fn summary(&self) -> Option<&Summary> {
+        Some(&self.measured.as_ref()?.summary)
+    }
+
+    pub fn new(data: Results) -> Self {
         let measured = segment_stats(&data.samples, Segment::Measured);
         let detail = measured
             .as_ref()
@@ -280,104 +230,6 @@ fn segment_fps(samples: &[FrameSample], segment: Segment) -> Option<f64> {
     (count > 0).then(|| count as f64 * 1e9 / total as f64)
 }
 
-struct Shown {
-    handle: ResultsHandle,
-    report: Arc<Report>,
-    export: Arc<ExportStatus>,
-    focus: usize,
-    on_action: fn(ResultsAction),
-}
-
-impl Shown {
-    fn input(&mut self, key: u8) -> Option<ResultsAction> {
-        let actions = results_actions(self.report.data.origin);
-        let count = actions.len();
-        match key {
-            0x25 | 0x26 => self.focus = (self.focus + count - 1) % count,
-            0x27 | 0x28 => self.focus = (self.focus + 1) % count,
-            0x0d => return Some(actions[self.focus]),
-            0x08 => return Some(ResultsAction::BackToGame),
-            _ => {}
-        }
-        None
-    }
-}
-
-static VISIBLE: AtomicBool = AtomicBool::new(false);
-static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
-
-static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
-
-pub fn show_benchmark_results(results: Results, on_action: fn(ResultsAction)) -> ResultsHandle {
-    let report = Arc::new(Report::new(results));
-    let export = Arc::new(initial_export(&report.data));
-    let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
-    let handle = ResultsHandle(NEXT_HANDLE.fetch_add(1, Ordering::Relaxed));
-    *shown = Some(Shown {
-        handle,
-        report,
-        export,
-        focus: 0,
-        on_action,
-    });
-    VISIBLE.store(true, Ordering::Release);
-    handle
-}
-
-fn initial_export(results: &Results) -> ExportStatus {
-    let state = if results.file_name.is_some() {
-        ResultsExportState::Saved
-    } else {
-        ResultsExportState::Saving
-    };
-    ResultsExport {
-        state,
-        path: results.file_name.as_ref().map(PathBuf::from),
-    }
-    .into()
-}
-
-pub fn update_benchmark_results_export(handle: ResultsHandle, export: ResultsExport) -> bool {
-    let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(shown) = shown.as_mut().filter(|shown| shown.handle == handle) else {
-        return false;
-    };
-    let export = ExportStatus::from(export);
-    if *shown.export != export {
-        shown.export = Arc::new(export);
-    }
-    true
-}
-
-pub fn benchmark_results_visible() -> bool {
-    VISIBLE.load(Ordering::Acquire)
-}
-
-/// Consumes a key-down edge from the title menu. The screen closes before the action runs.
-pub fn results_input(key: u8) -> Option<ResultsAction> {
-    let (action, callback) = {
-        let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
-        let action = shown.as_mut()?.input(key)?;
-        VISIBLE.store(false, Ordering::Release);
-        (action, shown.take()?.on_action)
-    };
-    callback(action);
-    Some(action)
-}
-
-pub(super) fn snapshot() -> Option<(Arc<Report>, Arc<ExportStatus>, usize)> {
-    if !benchmark_results_visible() {
-        return None;
-    }
-    let shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
-    let shown = shown.as_ref()?;
-    Some((
-        Arc::clone(&shown.report),
-        Arc::clone(&shown.export),
-        shown.focus,
-    ))
-}
-
 pub(super) fn curtain(output: (u32, u32)) -> Canvas {
     let (width, height) = (output.0 as usize, output.1 as usize);
     let mut canvas = Canvas::new(width, height, PAGE, atlas_for_rows(output.1));
@@ -393,8 +245,9 @@ pub(super) fn curtain(output: (u32, u32)) -> Canvas {
 
 pub(super) fn paint(
     report: &Report,
-    export: &ExportStatus,
+    export: &ResultsExport,
     focus: usize,
+    labels: super::Labels,
     output: (u32, u32),
 ) -> Canvas {
     let atlas = atlas_for_rows(output.1);
@@ -415,15 +268,11 @@ pub(super) fn paint(
         "Benchmark results"
     };
     let title_width = c.heading(left, px(48), title, TEXT, Align::Left);
-    let status = match export.state {
-        ResultsExportState::Saving => "Saving...",
-        ResultsExportState::Saved => "Saved",
-        ResultsExportState::Failed => "Save failed",
-        ResultsExportState::Unconfirmed => "Save not confirmed",
-    };
-    let status = match &export.file_name {
-        Some(file) => format!("{status}   {file}"),
-        None => status.into(),
+    let status = match export {
+        ResultsExport::Saving => "Saving...".to_owned(),
+        ResultsExport::Saved => format!("Saved   {}", pengvin_core::measurement::benchmark::export_name(&data.run_id)),
+        ResultsExport::Failed => "Save failed".to_owned(),
+        ResultsExport::Unconfirmed => "Save not confirmed".to_owned(),
     };
     let status_width = right - left - title_width - px(32);
     if let Some(timestamp) = &data.timestamp {
@@ -727,9 +576,10 @@ pub(super) fn paint(
         ("Upscaler", data.settings.upscaler.clone()),
         (
             "Frame gen.",
-            data.settings
-                .frame_generation
-                .map(|enabled| if enabled { "On" } else { "Off" }.into()),
+            match data.settings.shown_fps {
+                Some(fps) => Some(format!("On, {fps:.1} FPS")),
+                None => data.settings.frame_generation.map(|enabled| if enabled { "On" } else { "Off" }.into()),
+            },
         ),
         if let Some(cache) = &data.settings.shader_object_cache {
             ("Shader objects", Some(cache.clone()))
@@ -761,7 +611,7 @@ pub(super) fn paint(
     }
 
     c.rect(left, footer, right - left, 1, LINE);
-    for (index, &action) in results_actions(data.origin).iter().enumerate() {
+    for (index, &action) in data.origin.actions().iter().enumerate() {
         let x = left + index as i32 * px(136);
         let (surface, ink) = if index == focus {
             (ACCENT, ON_ACCENT)
@@ -783,7 +633,7 @@ pub(super) fn paint(
         right,
         footer + px(38),
         Font::Label,
-        "Arrow keys to choose   Enter to confirm",
+        labels.choose(),
         MUTED,
         Align::Right,
         0,
@@ -1459,393 +1309,4 @@ fn draw_histogram(
 fn run_time_s(windows: &[SegmentWindow]) -> Option<f64> {
     let (start, end) = windows.first().zip(windows.last())?;
     Some(end.end_ns.saturating_sub(start.start_ns) as f64 * 1e-9)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::hud::BenchmarkLayer;
-    use crate::hud::paint::png;
-    use pengvin_core::bench_stats::summarize_intervals;
-    use std::path::PathBuf;
-
-    fn fixture() -> Results {
-        let start = 6_000_000_000;
-        let mut samples = Vec::new();
-        let mut at = 0_u64;
-        for index in 0..360_u64 {
-            let frame_ns = 16_400_000 + (index * 7919 % 1733) * 1000;
-            at += frame_ns;
-            samples.push(FrameSample {
-                at_ns: at,
-                frame_ns,
-                sim_to_present_ns: None,
-                cpu_busy_ns: Some(5_600_000 + (index * 1177 % 2137) * 1000),
-                gpu_busy_ns: Some(10_100_000 + (index * 7919 % 1733) * 1000),
-                segment: Segment::Warmup,
-                compiles: Some(0),
-                links: Some(0),
-                hold_ns: Some(0),
-            });
-        }
-        at = start;
-        // Mirrors the measured segment of a real export: a 26.6 ms median, a fast tail and four
-        // late presents each followed by a ~1.3 ms repeat present.
-        let mut state = 0x2545_f491_4f6c_dd1d_u64;
-        let mut unit = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state >> 11) as f64 / (1_u64 << 53) as f64
-        };
-        let mut intervals = Vec::with_capacity(6452);
-        while intervals.len() < 6452 {
-            let spread = (0..4).map(|_| unit()).sum::<f64>() - 2.0;
-            let tail = if unit() < 0.06 { unit().powi(2) * 26.0 } else { 0.0 };
-            intervals.push((26_600_000.0 + spread * 8_700_000.0 + tail * 1e6) as u64);
-        }
-        for (index, late, repeat) in [
-            (500, 48_779_086, 1_940_664),
-            (1_800, 42_783_409, 1_661_311),
-            (3_200, 54_145_708, 1_242_627),
-            (5_600, 51_822_868, 1_334_619),
-        ] {
-            intervals[index] = late;
-            intervals[index + 1] = repeat;
-        }
-        for (index, frame_ns) in intervals.into_iter().enumerate() {
-            at += frame_ns;
-            samples.push(FrameSample {
-                at_ns: at,
-                frame_ns,
-                sim_to_present_ns: None,
-                cpu_busy_ns: Some(frame_ns * 32 / 100 + (index as u64 * 7_919 % 2_000_000)),
-                gpu_busy_ns: Some(frame_ns * 55 / 100 + (index as u64 * 1_177 % 1_500_000)),
-                segment: Segment::Measured,
-                compiles: Some(u64::from(frame_ns > 50_000_000)),
-                links: Some(0),
-                hold_ns: Some(0),
-            });
-        }
-        let measured_end = at + 1;
-        for index in 0..480_u64 {
-            let frame_ns = 14_900_000 + (index * 10_007 % 1201) * 1000;
-            at += frame_ns;
-            samples.push(FrameSample {
-                at_ns: at,
-                frame_ns,
-                sim_to_present_ns: None,
-                cpu_busy_ns: Some(6_100_000 + (index * 1177 % 2137) * 1000),
-                gpu_busy_ns: Some(11_300_000 + (index * 7919 % 1733) * 1000),
-                segment: Segment::Cooldown,
-                compiles: Some(0),
-                links: Some(0),
-                hold_ns: Some(0),
-            });
-        }
-        let previous = summarize_intervals(
-            samples
-                .iter()
-                .filter(|sample| sample.segment == Segment::Measured)
-                .map(|sample| sample.frame_ns + 650_000),
-        );
-        Results {
-            rush_hour: None,
-            origin: BenchmarkOrigin::CommandLine,
-            samples,
-            windows: vec![
-                SegmentWindow {
-                    segment: Segment::Warmup,
-                    start_ns: 0,
-                    end_ns: start,
-                },
-                SegmentWindow {
-                    segment: Segment::Measured,
-                    start_ns: start,
-                    end_ns: measured_end,
-                },
-                SegmentWindow {
-                    segment: Segment::Cooldown,
-                    start_ns: measured_end,
-                    end_ns: measured_end + 8_000_000_000,
-                },
-            ],
-            previous,
-            system: SystemInfo {
-                cpu: Some("AMD Ryzen 7 9800X3D".into()),
-                gpu: Some("AMD Radeon RX 9070 XT".into()),
-                driver: Some("RADV / Mesa 26.0".into()),
-                kernel: Some("Linux 6.18".into()),
-            },
-            settings: ResultsSettings {
-                render_extent: Some([1920, 1080]),
-                output_extent: Some([2560, 1440]),
-                upscaler: Some("FSR 4 Quality".into()),
-                frame_generation: Some(false),
-                cache: Some("Warm".into()),
-                shader_object_cache: None,
-            },
-            timestamp: Some("2026-12-10 18:24 UTC".into()),
-            file_name: Some("/synthetic/benchmarks/benchmark-synthetic-001.json".into()),
-        }
-    }
-
-    #[test]
-    fn curtain_takes_precedence_and_fills_the_output() {
-        let report = Arc::new(Report::new(fixture()));
-        let export = Arc::new(initial_export(&report.data));
-        let pending = || Some((Arc::clone(&report), Arc::clone(&export), 0));
-        let curtain = BenchmarkLayer::choose(true, pending);
-        let empty = BenchmarkLayer::choose(false, || None);
-        let results = BenchmarkLayer::choose(false, pending);
-        assert!(matches!(curtain, BenchmarkLayer::Curtain));
-        assert!(matches!(empty, BenchmarkLayer::None));
-        assert!(matches!(results, BenchmarkLayer::Results(..)));
-        let image = super::curtain((400, 200));
-        assert_eq!((image.width, image.height), (400, 200));
-        assert_eq!(image.pixels[0], [PAGE.0, PAGE.1, PAGE.2]);
-        assert!(
-            image.pixels.iter().any(|pixel| pixel[0] > 160),
-            "the curtain includes a legible label"
-        );
-    }
-
-    #[test]
-    fn results_navigation_confirms_the_visible_actions_for_each_origin() {
-        use BenchmarkOrigin::{CommandLine, InGame, Landing};
-        use ResultsAction::{BackToGame, ExitTitle, RunAgain};
-
-        let standard = &[BackToGame, RunAgain, ExitTitle][..];
-        let landing = &[BackToGame, RunAgain][..];
-        for (origin, expected) in [
-            (CommandLine, standard),
-            (InGame, standard),
-            (Landing, landing),
-        ] {
-            let mut data = fixture();
-            data.origin = origin;
-            let mut shown = Shown {
-                handle: ResultsHandle(0),
-                export: Arc::new(initial_export(&data)),
-                report: Arc::new(Report::new(data)),
-                focus: 0,
-                on_action: |_| {},
-            };
-            assert_eq!(results_actions(origin), expected);
-            for (forward, backward) in [(0x27, 0x25), (0x28, 0x26)] {
-                for &action in expected {
-                    assert_eq!(shown.input(0x0d), Some(action), "{origin:?}");
-                    assert_eq!(shown.input(0x08), Some(BackToGame), "{origin:?}");
-                    assert_eq!(shown.input(forward), None);
-                }
-                assert_eq!(shown.input(0x0d), Some(BackToGame));
-                for &action in expected.iter().rev() {
-                    assert_eq!(shown.input(backward), None);
-                    assert_eq!(shown.input(0x0d), Some(action), "{origin:?}");
-                }
-            }
-            for key in
-                (0..=u8::MAX).filter(|key| ![0x0d, 0x08, 0x25, 0x26, 0x27, 0x28].contains(key))
-            {
-                assert_eq!(shown.input(key), None, "{origin:?} key={key}");
-            }
-        }
-    }
-
-    #[test]
-    fn export_update_preserves_focus_and_ignores_a_closed_or_replaced_report() {
-        let handle = show_benchmark_results(fixture(), |_| {});
-        results_input(0x27);
-        let (report, _, _) = snapshot().unwrap();
-        let export = || ResultsExport {
-            state: ResultsExportState::Saved,
-            path: Some("/synthetic/home/PengVIn/benchmarks/synthetic.json".into()),
-        };
-
-        assert!(update_benchmark_results_export(handle, export()));
-        let (updated, status, focus) = snapshot().unwrap();
-        assert!(Arc::ptr_eq(&report, &updated));
-        assert_eq!(focus, 1);
-        assert_eq!(status.state, ResultsExportState::Saved);
-        assert_eq!(status.file_name.as_deref(), Some("synthetic.json"));
-
-        assert_eq!(results_input(0x08), Some(ResultsAction::BackToGame));
-        assert!(!update_benchmark_results_export(handle, export()));
-        show_benchmark_results(fixture(), |_| {});
-        assert!(!update_benchmark_results_export(handle, export()));
-        results_input(0x08);
-    }
-
-    #[test]
-    fn percentile_is_nearest_rank_and_needs_twenty_intervals() {
-        let intervals: Vec<u64> = (1..=100).map(|ms| ms * 1_000_000).collect();
-        assert_eq!(percentile_ms(&intervals, 0.95), Some(95.0));
-        assert_eq!(percentile_ms(&intervals[..19], 0.95), None);
-    }
-
-    #[test]
-    fn detail_derives_percentiles_hitches_mean_fps_and_a_full_histogram() {
-        let sample = |at_ns, frame_ns| FrameSample {
-            at_ns,
-            frame_ns,
-            sim_to_present_ns: None,
-            cpu_busy_ns: Some(10_000_000),
-            gpu_busy_ns: None,
-            segment: Segment::Measured,
-            compiles: Some(0),
-            links: Some(0),
-            hold_ns: Some(0),
-        };
-        let mut samples: Vec<_> = (0..20)
-            .map(|index| sample((index + 1) * 20_000_000, 20_000_000))
-            .collect();
-        samples.push(sample(21 * 20_000_000, 100_000_000));
-        let mut data = fixture();
-        data.samples = samples;
-        let detail = Report::new(data).detail.unwrap();
-
-        assert_eq!(detail.p95_frame_ms, Some(20.0));
-        assert_eq!(detail.cpu_avg_ms, Some(10.0));
-        assert_eq!(detail.cpu_p95_ms, Some(10.0));
-        assert_eq!(detail.gpu_avg_ms, None);
-        assert_eq!(detail.worst_hitch_ms, Some(100.0));
-        assert!((detail.segment_fps[1].unwrap() - 42.0).abs() < 1e-9);
-        assert_eq!(detail.segment_fps[0], None);
-        assert_eq!(detail.histogram.total(), 21);
-        assert_eq!(detail.histogram.counts[0], 20);
-        assert_eq!(detail.histogram.counts[Histogram::BINS - 1], 1);
-        assert!((detail.histogram.floor_ms - 20.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn histogram_keeps_cutoff_ties_and_counts_all_overflow_intervals() {
-        let mut frames = vec![16_000_000; 1979];
-        frames.resize(1997, 20_000_000);
-        frames.extend([40_000_000, 40_000_000, 100_000_000]);
-
-        let histogram = Histogram::new(&frames);
-
-        assert!((histogram.cutoff_ms - 40.0).abs() < 1e-9);
-        assert_eq!(histogram.total(), 2000);
-        assert_eq!(histogram.underflow, 0);
-        assert_eq!(histogram.counts[0], 1979);
-        assert_eq!(histogram.counts[Histogram::MAIN_BINS], 18);
-        assert!((histogram.position(20.0) - 0.8).abs() < 1e-9);
-        assert_eq!(histogram.counts[Histogram::BINS - 1], 2);
-        assert_eq!(histogram.overflow, 1);
-    }
-
-    #[test]
-    fn histogram_puts_repeat_presents_below_the_band_in_the_underflow_bin() {
-        let mut frames = vec![26_000_000; 1_000];
-        frames[..4].copy_from_slice(&[1_242_627, 1_334_619, 1_661_311, 1_940_664]);
-        frames.sort_unstable();
-
-        let histogram = Histogram::new(&frames);
-
-        assert_eq!(histogram.underflow, 4);
-        assert_eq!(histogram.total(), 1_000);
-        assert!(histogram.floor_ms >= 24.0, "the axis opens at p5, not at 1.24 ms");
-    }
-
-    #[test]
-    fn plot_resets_the_trailing_mean_across_gaps() {
-        let frames = [Some(2), Some(14), Some(2), Some(2), None, Some(5)]
-            .into_iter()
-            .enumerate()
-            .map(|(index, busy_ms)| FrameSample {
-                at_ns: (index as u64 + 1) * 300_000_000,
-                frame_ns: 300_000_000,
-                sim_to_present_ns: None,
-                cpu_busy_ns: busy_ms.map(|ms| ms * 1_000_000),
-                gpu_busy_ns: None,
-                segment: Segment::Measured,
-                compiles: None,
-                links: None,
-                hold_ns: None,
-            })
-            .collect::<Vec<_>>();
-        let frames: Vec<_> = frames.iter().collect();
-
-        let columns = plot_columns(&frames, Metric::Cpu, |at| ((at - 1) / 600_000_000) as i32);
-
-        assert_eq!(columns.len(), 3);
-        assert!((columns[0].mean - 8.0).abs() < 1e-9);
-        assert!((columns[1].mean - 2.0).abs() < 1e-9);
-        assert!(columns[1].connected);
-        assert!(!columns[2].connected);
-        assert!((columns[2].mean - 5.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn plot_band_keeps_a_single_spike_out_of_a_column() {
-        let frames = (0..30)
-            .map(|index| FrameSample {
-                at_ns: (index as u64 + 1) * 1_000_000,
-                frame_ns: 1_000_000,
-                sim_to_present_ns: None,
-                cpu_busy_ns: Some(if index == 15 { 14_000_000 } else { 3_000_000 + index as u64 * 100_000 }),
-                gpu_busy_ns: None,
-                segment: Segment::Measured,
-                compiles: None,
-                links: None,
-                hold_ns: None,
-            })
-            .collect::<Vec<_>>();
-        let frames: Vec<_> = frames.iter().collect();
-
-        let columns = plot_columns(&frames, Metric::Cpu, |_| 0);
-
-        assert_eq!(columns.len(), 1);
-        let (low, high) = columns[0].band();
-        assert!(high < 10.0, "the spike leaked into the band: {low}..{high}");
-        assert!(high > low);
-    }
-
-    #[test]
-    fn result_layout_matches_goldens_at_four_resolutions() {
-        let report = Report::new(fixture());
-        let pending = |origin| {
-            let mut data = fixture();
-            data.origin = origin;
-            data.file_name = None;
-            Report::new(data)
-        };
-        let landing = pending(BenchmarkOrigin::Landing);
-        let pending = pending(BenchmarkOrigin::InGame);
-        let failed = ExportStatus::from(ResultsExport {
-            state: ResultsExportState::Failed,
-            path: None,
-        });
-        let saved = initial_export(&report.data);
-        let saving = initial_export(&pending.data);
-        let goldens =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/benchmark-results");
-        let regenerate = std::env::var_os("BENCHMARK_RESULTS_PICTURES").map(PathBuf::from);
-        for (width, height, shown, export, suffix) in [
-            (1280, 720, &pending, &saving, ""),
-            (1920, 1080, &report, &saved, ""),
-            (2560, 1440, &report, &failed, ""),
-            (3840, 2160, &report, &saved, ""),
-            (1280, 720, &landing, &saving, "-landing"),
-        ] {
-            let image = paint(shown, export, 0, (width, height));
-            assert_eq!(
-                (image.width, image.height),
-                (width as usize, height as usize)
-            );
-            assert_eq!(
-                image.pixels[image.width * 20],
-                [PAGE.0, PAGE.1, PAGE.2]
-            );
-            let bytes = png(&image);
-            let name = format!("results-{width}x{height}{suffix}.png");
-            if let Some(directory) = &regenerate {
-                std::fs::write(directory.join(name), bytes).unwrap();
-            } else {
-                let expected = std::fs::read(goldens.join(&name)).unwrap();
-                assert!(bytes == expected, "golden differs for {name}");
-            }
-        }
-    }
 }

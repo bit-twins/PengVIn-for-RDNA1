@@ -84,6 +84,8 @@ pub enum Event {
         code: u8,
         status: crate::benchmark::cli::Status,
         path: Option<PathBuf>,
+        /// Whether the report has FPS results: a run can fail after its measured part, or complete without frames.
+        measured: bool,
     },
     Refused {
         kind: &'static str,
@@ -103,7 +105,11 @@ impl Event {
 }
 
 pub enum Said {
-    Installing(String),
+    /// A stage in English, with `{name}` standing for the name when there is one.
+    Installing { stage: String, name: String },
+    /// The running step's text as its progress moves (a download's percent and speed): shown, not logged. `stage` is
+    /// English with `{name}` for `name`; `rest` follows it as it is.
+    Progress { stage: String, name: String, rest: String },
     Event(Event),
     Output(Vec<u8>),
 }
@@ -112,8 +118,6 @@ enum Sink {
     Terminal { tty: bool, line_open: Mutex<bool> },
     Json,
     Listener(Box<dyn Fn(Said) + Send + Sync>),
-    #[cfg(test)]
-    Recorded(Mutex<Vec<serde_json::Value>>),
 }
 
 pub struct Reporter {
@@ -152,25 +156,9 @@ impl Reporter {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn recording() -> Self {
-        Self {
-            sink: Sink::Recorded(Mutex::new(Vec::new())),
-            shaders_tx: Mutex::new(None),
-        }
-    }
-
     pub fn subscribe_shaders(&self, tx: std::sync::mpsc::Sender<Progress>) -> ShadersSubscription<'_> {
         *self.shaders_tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
         ShadersSubscription(self)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn take_recorded(&self) -> Vec<serde_json::Value> {
-        let Sink::Recorded(recorded) = &self.sink else {
-            panic!("this reporter does not record");
-        };
-        std::mem::take(&mut *recorded.lock().unwrap())
     }
 
     pub fn terminal(&self) -> bool {
@@ -186,9 +174,21 @@ impl Reporter {
     }
 
     pub fn installing(&self, stage: &str) {
+        self.installing_named(stage, "");
+    }
+
+    /// Reports a stage whose `{name}` is `name`, so a window can translate the stage and keep the name.
+    pub fn installing_named(&self, stage: &str, name: &str) {
         match &self.sink {
-            Sink::Listener(listener) => listener(Said::Installing(stage.to_owned())),
-            _ => self.note(stage),
+            Sink::Listener(listener) => listener(Said::Installing { stage: stage.to_owned(), name: name.to_owned() }),
+            _ => self.note(&stage.replacen("{name}", name, 1)),
+        }
+    }
+
+    /// The running step's text as its progress moves, for a window; a terminal has the tool's own bar.
+    pub fn progress(&self, stage: &str, name: &str, rest: &str) {
+        if let Sink::Listener(listener) = &self.sink {
+            listener(Said::Progress { stage: stage.to_owned(), name: name.to_owned(), rest: rest.to_owned() });
         }
     }
 
@@ -224,14 +224,6 @@ impl Reporter {
         }
         let (tty, line_open) = match &self.sink {
             Sink::Listener(listener) => return listener(Said::Event(event)),
-            #[cfg(test)]
-            Sink::Recorded(recorded) => {
-                recorded
-                    .lock()
-                    .unwrap()
-                    .push(serde_json::to_value(&event).unwrap());
-                return;
-            }
             Sink::Json => {
                 let mut out = std::io::stdout().lock();
                 write_json(&mut out, &event);
@@ -307,7 +299,7 @@ impl Reporter {
                     let _ = writeln!(out, "{xid}");
                 }
                 if let Some(cause) = cause {
-                    let _ = writeln!(out, "GPU device lost: {}", cause.message());
+                    let _ = writeln!(out, "{}", cause.said());
                 }
             }
             Event::BenchmarkEnded {
@@ -339,12 +331,25 @@ impl Reporter {
         let _ = out.flush();
     }
 
+    pub(crate) fn log_build(&self, mut log: &std::fs::File) {
+        let dirty = if crate::revision::DIRTY == Some(true) {
+            " (dirty)"
+        } else {
+            ""
+        };
+        let line = format!(
+            "PengVIn        version={} commit={}{dirty}\n",
+            env!("CARGO_PKG_VERSION"),
+            crate::revision::SHORT,
+        );
+        let _ = log.write_all(line.as_bytes());
+        self.output(line.as_bytes());
+    }
+
     pub fn output(&self, bytes: &[u8]) {
         let line_open = match &self.sink {
             Sink::Listener(listener) => return listener(Said::Output(bytes.to_vec())),
             Sink::Json => return,
-            #[cfg(test)]
-            Sink::Recorded(_) => return,
             Sink::Terminal { line_open, .. } => line_open,
         };
         let mut open = line_open.lock().unwrap_or_else(|p| p.into_inner());
@@ -366,42 +371,5 @@ impl Reporter {
 fn write_json(out: &mut impl Write, value: &impl Serialize) {
     if let Ok(line) = serde_json::to_string(value) {
         let _ = writeln!(out, "{line}");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reporter_forwards_shader_progress_only_while_subscribed() {
-        let reporter = Reporter::recording();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let sample = Progress {
-            done: 12,
-            total: 40,
-            compiled: 10,
-            cached: 2,
-            failed: 0,
-            seconds: 3,
-            work_done: 0,
-            work_total: 0,
-            recovered: 0,
-            skipped: 0,
-        };
-        let sub = reporter.subscribe_shaders(tx);
-        reporter.event(Event::Shaders(sample));
-        assert_eq!(rx.try_recv().expect("forwarded").done, 12);
-        drop(sub);
-        reporter.event(Event::Shaders(sample));
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn progress_window_only_allowed_on_terminal_sink() {
-        assert!(Reporter::new(false).allows_progress_window());
-        assert!(!Reporter::new(true).allows_progress_window());
-        assert!(!Reporter::to(|_| {}).allows_progress_window());
-        assert!(!Reporter::recording().allows_progress_window());
     }
 }

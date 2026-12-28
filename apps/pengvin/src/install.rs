@@ -1,14 +1,19 @@
+use std::fs::File;
+use std::io::{self, Seek};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use pengvin_core::paths;
+use rustix::fs::{self as at, AtFlags, Dir, FileType, Mode, OFlags};
+use rustix::io::Errno;
 
 use crate::revision;
 use crate::run::Reporter;
 use crate::run::failure::{At, Failure};
 use crate::setup::tool;
 
-pub mod kerosene;
 pub mod steam;
 
 const EXE: &str = "pengvin";
@@ -31,11 +36,13 @@ pub fn current() -> PathBuf {
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// The checkout this program was built from, as install.sh's. Cheat Menu, Villain Wear and
-    /// Kerosene are built from it into the mods folders that switch them on, unless an earlier
+    /// The checkout this program was built from, as install.sh's. Cheat Menu, Villain Wear and the
+    /// other mods PengVIn builds are built from it into the mods folders that switch them on, unless an earlier
     /// build of the same source is kept; one switched off waits until a player switches it on.
     #[arg(long, value_name = "FOLDER")]
     pub source: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "source")]
+    staged: bool,
     /// What install.sh passed before mods were built on demand: Kerosene's folder (mods/kerosene)
     /// of the checkout, from which it had built every mod beside this program.
     #[arg(long, value_name = "FOLDER", hide = true)]
@@ -95,6 +102,16 @@ fn channel_of(folder: &Path, commit: &str) -> Channel {
     std::fs::read_to_string(folder.join("channel")).map_or(Channel::Stable, |record| recorded_channel(&record, commit))
 }
 
+/// Whether this process is a stable release, rather than a nightly or a build of one's own.
+pub fn stable_release() -> bool {
+    runs_installed()
+        && installed().is_some_and(|installed| {
+            let record = installed.exe.parent().and_then(|folder| std::fs::read_to_string(folder.join("channel")).ok());
+            let record = record.unwrap_or_default();
+            matches!(record.trim().split_once(' '), Some(("main", full)) if short(full) == installed.commit)
+        })
+}
+
 pub fn runs_installed() -> bool {
     let running = std::env::current_exe().and_then(std::fs::canonicalize).ok();
     running.is_some() && running == installed().map(|installed| installed.exe)
@@ -104,59 +121,175 @@ pub(crate) fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
 }
 
-fn in_use() -> Vec<PathBuf> {
+fn in_use() -> impl Iterator<Item = PathBuf> {
     std::fs::read_dir("/proc")
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|process| std::fs::read_link(process.path().join("exe")).ok())
         .filter_map(|exe| exe.parent().map(Path::to_path_buf))
-        .collect()
 }
 
-fn prune(keep: &Path) {
-    let real = |folder: &Path| std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
-    let (keep, running) = (real(keep), in_use());
-    for version in std::fs::read_dir(versions()).into_iter().flatten().flatten() {
-        let folder = real(&version.path());
-        if folder != keep && !running.contains(&folder) {
-            let _ = std::fs::remove_dir_all(folder);
+struct Folder(OwnedFd);
+
+impl Folder {
+    fn open(parent: impl AsFd, path: impl rustix::path::Arg) -> io::Result<Self> {
+        let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        Ok(Self(at::openat(parent, path, flags, Mode::empty())?))
+    }
+
+    fn ensure(parent: impl AsFd, path: &Path) -> io::Result<Self> {
+        match at::mkdirat(&parent, path, Mode::from_raw_mode(0o777)) {
+            Ok(()) | Err(Errno::EXIST) => Self::open(parent, path),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn contains(&self, name: &str, kind: FileType) -> io::Result<bool> {
+        match at::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) if FileType::from_raw_mode(stat.st_mode) == kind => Ok(true),
+            Ok(_) => Err(Errno::INVAL.into()),
+            Err(Errno::NOENT) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn copy_exe(&self, mut input: File, partial: &str, name: &str) -> io::Result<()> {
+        input.rewind()?;
+        let mode = input.metadata()?.permissions().mode() & 0o777;
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let mut output = File::from(at::openat(&self.0, partial, flags, Mode::from_raw_mode(mode))?);
+        io::copy(&mut input, &mut output)
+            .and_then(|_| output.set_permissions(std::fs::Permissions::from_mode(mode)))
+            .and_then(|_| {
+                drop(output);
+                at::renameat(&self.0, partial, &self.0, name).map_err(Into::into)
+            })
+            .inspect_err(|_| {
+                let _ = at::unlinkat(&self.0, partial, AtFlags::empty());
+            })
+    }
+
+    fn prune(&self, active: &Self, keep: impl IntoIterator<Item = PathBuf>) {
+        let Ok(active) = at::fstat(&active.0) else { return };
+        let mut kept = vec![active];
+        kept.extend(keep.into_iter().filter_map(|path| at::stat(path).ok()));
+        self.clear(Some(&kept));
+    }
+
+    fn clear(&self, versions: Option<&[at::Stat]>) {
+        let Ok(entries) = Dir::read_from(&self.0) else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            let Ok(stat) = at::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW) else { continue };
+            let keep = |target: at::Stat| versions.is_some_and(|files| {
+                files.iter().any(|s| (s.st_dev, s.st_ino) == (target.st_dev, target.st_ino))
+            });
+            let flags = match FileType::from_raw_mode(stat.st_mode) {
+                FileType::Directory => {
+                    let Ok(child) = Self::open(&self.0, name) else { continue };
+                    if versions.is_some() && at::fstat(&child.0).map_or(true, keep) {
+                        continue;
+                    }
+                    child.clear(None);
+                    AtFlags::REMOVEDIR
+                }
+                FileType::Symlink if versions.is_some() => {
+                    if at::statat(&self.0, name, AtFlags::empty()).is_ok_and(keep) {
+                        continue;
+                    }
+                    AtFlags::empty()
+                }
+                _ if versions.is_some() => continue,
+                _ => AtFlags::empty(),
+            };
+            let _ = at::unlinkat(&self.0, name, flags);
         }
     }
 }
 
+fn unique_temp_suffix() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}.{seq}", std::process::id())
+}
+
 pub fn install(args: &Args) -> Result<Installed, Failure> {
     let exe = std::env::current_exe().at("this program's own file")?;
+    let mut input = File::open(&exe).at(exe.display())?;
     let mut hasher = blake3::Hasher::new();
-    hasher
-        .update_reader(std::fs::File::open(&exe).at(exe.display())?)
-        .at(exe.display())?;
+    hasher.update_reader(&mut input).at(exe.display())?;
     let name = format!("{}-{}", short(revision::COMMIT), &hasher.finalize().to_hex()[..8]);
-    let folder = versions().join(&name);
+    let versions_dir = versions();
+    std::fs::create_dir_all(paths::data_home()).at(versions_dir.display())?;
+    let builds = Folder::ensure(at::CWD, &versions_dir).at(versions_dir.display())?;
+    let folder = versions_dir.join(&name);
     let to = folder.join(EXE);
-    std::fs::create_dir_all(&folder).at(folder.display())?;
-    let partial = tempfile::NamedTempFile::new_in(&folder).at(folder.display())?;
-    std::fs::copy(&exe, partial.path()).at(partial.path().display())?;
-    partial.persist(&to).map_err(|error| error.error).at(to.display())?;
+    let build = Folder::ensure(&builds.0, Path::new(&name)).at(folder.display())?;
+    if !build.contains(EXE, FileType::RegularFile).at(to.display())? {
+        build.copy_exe(input, &format!(".partial.{}", unique_temp_suffix()), EXE).at(to.display())?;
+    }
+    let mut checkout = args.checkout();
+    if let Some((source, _)) = &mut checkout && args.staged {
+        let staging = paths::data_home().join("staging/source");
+        let stored = folder.join("source");
+        if source.canonicalize().at(source.display())? != staging.canonicalize().at(staging.display())? {
+            return Err(Failure::Source("The update folder changed.".into()));
+        }
+        let exists = build.contains("source", FileType::Directory).at(stored.display())?;
+        crate::mod_builds::Source::verified(if exists { stored.clone() } else { staging.clone() })
+            .map_err(|why| Failure::Source(why.to_string()))?;
+        if !exists {
+            at::renameat(at::CWD, &staging, &build.0, "source")
+                .map_err(io::Error::from)
+                .at(stored.display())?;
+        }
+        *source = stored;
+    }
+    let previous = std::fs::canonicalize(current()).ok();
+    shortcut(&current().join(EXE))?;
+    activate(&folder)?;
     // The Mods page lists the default mods folder once the install made it, with the mods it offers to build.
     let _ = std::fs::create_dir_all(paths::mods());
     // The mods are extra: whatever happens to them, the install stands.
-    if let Some((source, adopt)) = args.checkout() {
+    if let Some((source, adopt)) = checkout {
         crate::mod_builds::install(&crate::mod_builds::Source::installer(source), &mods_folders(), adopt.as_deref());
     }
-    let link = current();
-    let next = link.with_file_name(".current");
-    let _ = std::fs::remove_file(&next);
-    std::os::unix::fs::symlink(Path::new("versions").join(&name), &next).at(next.display())?;
-    shortcut(&link.join(EXE))?;
-    std::fs::rename(&next, &link).at(link.display())?;
-    prune(&folder);
+    builds.prune(&build, in_use().chain(previous));
     let commit = short(revision::COMMIT).to_owned();
     Ok(Installed {
         channel: channel_of(&folder, &commit),
         commit,
         exe: to,
     })
+}
+
+fn activate(folder: &Path) -> Result<(), Failure> {
+    let link = current();
+    let next = link.with_file_name(format!(".current.{}", unique_temp_suffix()));
+    let version = folder.file_name().ok_or_else(|| Failure::Source("Missing build ID".into()))?;
+    std::os::unix::fs::symlink(Path::new("versions").join(version), &next).at(next.display())?;
+    std::fs::rename(&next, &link).inspect_err(|_| {
+        let _ = std::fs::remove_file(&next);
+    }).at(link.display())
+}
+
+pub fn roll_back(failed: &Path) -> bool {
+    let Ok(_lock) = crate::mod_builds::lock() else { return false };
+    let Ok(previous) = std::env::current_exe().and_then(std::fs::canonicalize) else { return false };
+    let Some(folder) = previous.parent() else { return false };
+    if previous == failed || !previous.is_file() || !versions().canonicalize().is_ok_and(|v| Some(v.as_path()) == folder.parent())
+        || !installed().is_some_and(|active| active.exe == failed) || activate(folder).is_err()
+    {
+        return false;
+    }
+    if let Ok(source) = crate::mod_builds::Source::of_running() {
+        crate::mod_builds::install(&source, &mods_folders(), None);
+    }
+    true
 }
 
 fn desktop_home() -> PathBuf {
@@ -191,7 +324,7 @@ struct Distrobox {
 impl Distrobox {
     fn current() -> Option<Self> {
         let name = std::env::var("CONTAINER_ID").ok().filter(|name| !name.is_empty())?;
-        if !Path::new("/run/.containerenv").exists() && !Path::new("/.dockerenv").exists() {
+        if !tool::in_container() {
             return None;
         }
         // A rootful box is entered through sudo, which a menu entry cannot answer.
@@ -290,120 +423,194 @@ pub enum Channel {
     Unstable,
 }
 
-fn installer(mode: &str, channel: Channel) -> Result<Command, Failure> {
-    if channel == Channel::Unstable {
-        return Err(Failure::Requirement(
-            "The GitHub installer supports only the Stable channel. Select Stable to continue.".into(),
-        ));
+/// Where updates come from: Radicle, or another git host. Only Radicle's are signed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Host {
+    #[default]
+    Radicle,
+    GitHub,
+    GitLab,
+    Custom,
+}
+
+/// How a git host is fetched from.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fetch {
+    #[default]
+    Git,
+    Gh,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct UpdateSource {
+    pub host: Host,
+    /// The repository's address.
+    pub address: String,
+    pub fetch: Fetch,
+    /// For a custom fetch: bash, given the mirror folder and the address, fills the mirror's main and unstable.
+    pub command: String,
+}
+
+impl Default for UpdateSource {
+    /// PengVIn-RDNA1 ships on GitHub; signed Radicle releases stay available by switching the host.
+    fn default() -> Self {
+        Self {
+            host: Host::GitHub,
+            address: "https://github.com/bit-twins/PengVIn-for-RDNA1.git".into(),
+            fetch: Fetch::Git,
+            command: String::new(),
+        }
     }
+}
+
+impl UpdateSource {
+    /// Whether this source can offer the Nightly (`unstable`) channel at all. The default source is
+    /// the fork's GitHub mirror, which carries no `unstable` branch (install.sh then has no Nightly
+    /// release to offer), so Nightly is unavailable there. Radicle's signed channel and any chosen
+    /// git or custom host may carry `unstable`; offering it there is the chooser's choice, and a
+    /// host without the branch surfaces install.sh's failure instead of being silently downgraded.
+    pub fn supports_unstable(&self) -> bool {
+        *self != Self::default()
+    }
+
+    fn args(&self) -> Result<Vec<String>, Failure> {
+        let address = self.address.trim();
+        let address = match self.host {
+            // install.sh reads --radicle as "leave the host empty", its signed Radicle channel.
+            Host::Radicle => return Ok(vec!["--radicle".to_owned()]),
+            _ if address.is_empty() => return Err(Failure::Requirement("Add the update address first".into())),
+            _ => address,
+        };
+        let fetch = match self.fetch {
+            Fetch::Git => "git",
+            Fetch::Gh => "gh",
+            Fetch::Custom if self.command.trim().is_empty() => {
+                return Err(Failure::Requirement("Add the fetch command first".into()));
+            }
+            Fetch::Custom => self.command.trim(),
+        };
+        Ok(vec![format!("--host={address}"), format!("--fetch={fetch}")])
+    }
+}
+
+fn installer(mode: &str, channel: Channel, source: &UpdateSource) -> Result<Command, Failure> {
     let mut command = Command::new("bash");
     command.args(["-c", include_str!("../../../install.sh"), "install.sh", mode]);
+    if channel == Channel::Unstable {
+        command.arg("--unstable");
+    }
+    command.args(source.args()?);
     Ok(command)
 }
 
-fn update_command(
-    channel: Channel,
-    restore: Option<&str>,
-    clean_builds: bool,
-    progress: bool,
-) -> Result<Command, Failure> {
-    if restore.is_some() {
-        return Err(Failure::Requirement(
-            "Restoring an older build is not supported by the GitHub installer.".into(),
-        ));
-    }
-    if clean_builds {
-        return Err(Failure::Requirement(
-            "Clean builds are not supported by the GitHub installer. Turn off clean_builds to update.".into(),
-        ));
-    }
-    let mut command = installer("--update", channel)?;
-    if progress {
-        command
-            .arg("--progress")
-            .env("CARGO_TERM_PROGRESS_WHEN", "always")
-            .env("CARGO_TERM_PROGRESS_WIDTH", "120")
-            .env("CARGO_TERM_COLOR", "never");
-    }
-    Ok(command)
-}
-
-fn hex40(text: &str) -> bool {
-    text.len() == 40 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn build_commit() -> Option<&'static str> {
-    hex40(revision::COMMIT).then_some(revision::COMMIT)
-}
-
-/// The full embedded build SHA when it belongs to the installed folder; otherwise its recorded prefix.
-fn current_identity(current: &Installed) -> String {
-    match build_commit() {
-        Some(full) if full.to_ascii_lowercase().starts_with(&current.commit.to_ascii_lowercase()) => {
-            full.to_owned()
-        }
-        _ => current.commit.clone(),
-    }
-}
-
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Build {
     pub commit: String,
     pub date: String,
     pub subject: String,
+    pub notes: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
     pub commit: String,
     pub notes: String,
+    /// Whether the currently installed commit appears in the channel's release history.
+    pub installed_in_history: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Releases {
     pub offer: Option<Offer>,
+    pub installed_notes: String,
     pub previous: Vec<Build>,
 }
 
-/// Checks the GitHub branch head. Legacy Unstable preferences downgrade to Stable here, and both
-/// startup and manual checks use the same bare read-only `--check` call.
-pub fn available(_channel: Channel, _refresh: bool) -> Result<Releases, Failure> {
+fn is_commit(id: &str) -> bool {
+    id.len() == 40 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Notes shown below the subject when rolling back to an earlier build: the body after a blank
+/// line, or the whole message when a plain multi-line list has no separate title.
+fn previous_notes(message: &str) -> &str {
+    if let Some((_, body)) = message.split_once("\n\n") {
+        body.trim()
+    } else if let Some((_, body)) = message.split_once("\r\n\r\n") {
+        body.trim()
+    } else if message.contains('\n') {
+        message
+    } else {
+        ""
+    }
+}
+
+/// `install.sh --check --history` prints the newest release ID on its own line, then one NUL-ended
+/// record per build: commit, date, subject and whole message, split by tabs.
+fn parse_history(text: &str, current: &str) -> Result<Releases, Failure> {
+    let (newest, history) = text.split_once('\n').unwrap_or((text, ""));
+    let newest = newest.trim_end_matches('\r');
+    if !is_commit(newest) {
+        return Err(Failure::Fetch("Invalid release ID".into()));
+    }
+    let mut offer = (current != short(newest)).then(|| Offer {
+        commit: short(newest).to_owned(),
+        notes: String::new(),
+        installed_in_history: false,
+    });
+    let mut installed_in_history = false;
+    let mut installed_notes = String::new();
+    let mut previous = Vec::new();
+    for record in history.split('\0') {
+        let mut fields = record.trim_start_matches('\n').splitn(4, '\t');
+        let (Some(commit), Some(date), Some(subject)) = (fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        if !is_commit(commit) {
+            continue;
+        }
+        let message = fields.next().unwrap_or_default().trim();
+        if short(commit) == current {
+            installed_in_history = true;
+            installed_notes = message.to_owned();
+        } else if commit == newest {
+            if let Some(offer) = &mut offer {
+                offer.notes = message.to_owned();
+            }
+        } else {
+            previous.push(Build {
+                commit: commit.to_owned(),
+                date: date.to_owned(),
+                subject: subject.to_owned(),
+                notes: previous_notes(message).to_owned(),
+            });
+        }
+    }
+    if let Some(offer) = &mut offer {
+        offer.installed_in_history = installed_in_history;
+    }
+    Ok(Releases { offer, installed_notes, previous })
+}
+
+pub fn available(channel: Channel, source: &UpdateSource, refresh: bool) -> Result<Releases, Failure> {
     let current = installed().ok_or_else(|| Failure::Source("No installed build found".into()))?;
-    let output = installer("--check", Channel::Stable)?.output().at("update check")?;
+    let mut command = installer("--check", channel, source)?;
+    if refresh {
+        command.arg("--refresh");
+    }
+    let output = command.arg("--history").output().at("update check")?;
     if !output.status.success() {
         let why = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let why = if why.is_empty() {
-            "Could not read the latest GitHub release.".to_owned()
-        } else {
-            why
-        };
         return Err(if output.status.code() == Some(12) {
             Failure::Requirement(why)
         } else {
             Failure::Fetch(why)
         });
     }
-    parse_releases(&current_identity(&current), &String::from_utf8_lossy(&output.stdout))
-}
-
-fn parse_releases(current: &str, text: &str) -> Result<Releases, Failure> {
-    let mut lines = text.lines();
-    let newest = lines.next().unwrap_or_default().trim_end_matches('\r');
-    if !hex40(newest) || lines.any(|line| !line.trim().is_empty()) {
-        return Err(Failure::Fetch("Invalid GitHub release ID".into()));
-    }
-    let up_to_date = if current == "unknown" {
-        false
-    } else if hex40(current) {
-        newest.eq_ignore_ascii_case(current)
-    } else {
-        short(newest).eq_ignore_ascii_case(current)
-    };
-    Ok(Releases {
-        offer: (!up_to_date).then(|| Offer {
-            commit: short(newest).to_owned(),
-            notes: String::new(),
-        }),
-        previous: Vec::new(),
-    })
+    parse_history(&String::from_utf8_lossy(&output.stdout), &current.commit)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -415,24 +622,48 @@ pub enum Updated {
 pub fn update(
     reporter: &Reporter,
     channel: Channel,
+    source: &UpdateSource,
     restore: Option<&str>,
     clean_builds: bool,
 ) -> Result<Updated, Failure> {
-    let command = update_command(channel, restore, clean_builds, reporter.listens())?;
     let previous = installed();
-    reporter.note("update: syncing with GitHub");
+    reporter.note(match source.host {
+        Host::Radicle => "update: syncing with Radicle",
+        Host::GitHub => "update: syncing with GitHub",
+        _ => "update: fetching from the chosen update host",
+    });
+    let mut command = installer("--update", channel, source)?;
+    if let Some(commit) = restore {
+        command.arg(format!("--restore={commit}"));
+    }
+    if clean_builds {
+        command.arg("--clean-builds");
+    }
+    if reporter.listens() {
+        command
+            .arg("--progress")
+            .env("CARGO_TERM_PROGRESS_WHEN", "always")
+            .env("CARGO_TERM_PROGRESS_WIDTH", "120")
+            .env("CARGO_TERM_COLOR", "never");
+    }
     let status = tool::status(command, reporter).at("update")?;
     if !status.success() {
         return Err(match status.code() {
             Some(12) => Failure::Requirement("Missing update requirements".into()),
             Some(14) => Failure::Locked("Another update is running".into()),
-            Some(20) => Failure::Fetch("Could not fetch the GitHub release".into()),
+            Some(20) => Failure::Fetch("Could not fetch the release".into()),
             Some(30) => Failure::Source("Could not update the source checkout".into()),
             Some(40) => Failure::Build("Could not install the release".into()),
             _ => Failure::Tool(format!("update: {status}")),
         });
     }
     let current = installed().ok_or_else(|| Failure::Build("No installed build found".into()))?;
+    if restore.is_some_and(|commit| short(commit) != current.commit) {
+        return Err(Failure::Build(
+            "The installed build does not match the selected commit".into(),
+        ));
+    }
+    // A switch of channel onto the build already installed is no new build.
     if previous.is_some_and(|previous| previous.commit == current.commit && previous.exe == current.exe) {
         return Ok(Updated::Already(current.commit));
     }
@@ -446,7 +677,11 @@ pub fn update(
 fn note_mesa_pin(reporter: &Reporter) {
     use crate::setup::mesa::{Mesa, MesaPinStatus};
     let Ok(resolved) = crate::settings::resolve(None, None, &[]) else { return };
-    let report = Mesa::of(&resolved.settings).pin_report(true);
+    let settings = &resolved.settings;
+    let choice = crate::run::driver::Driver::choose(settings, &pengvin_core::gpu::gpus());
+    let bundled =
+        crate::run::driver::active_radv(settings, &choice).is_some_and(|active| active.bundled);
+    let report = Mesa::radv_pin_report(settings, bundled);
     if matches!(report.status, MesaPinStatus::Stale | MesaPinStatus::Unknown)
         && let Some(warning) = report.warning
     {
@@ -518,57 +753,162 @@ mod tests {
     use super::*;
 
     #[test]
-    fn github_installer_uses_only_the_supported_modes() {
-        let check = installer("--check", Channel::Stable).unwrap();
-        let update = update_command(Channel::Stable, None, false, true).unwrap();
-        assert_eq!(check.get_args().skip(3).collect::<Vec<_>>(), [std::ffi::OsStr::new("--check")]);
+    fn prune_unlinks_symlinks_without_deleting_targets_and_keeps_active_versions() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let versions_dir = root.path().join("versions");
+        let outside_dir = root.path().join("outside");
+        std::fs::create_dir_all(&versions_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let precious = outside_dir.join("precious.txt");
+        std::fs::write(&precious, b"do not delete").unwrap();
+
+        let keep_dir = versions_dir.join("keep-build");
+        let running_dir = versions_dir.join("running-build");
+        let old_dir = versions_dir.join("old-build");
+        std::fs::create_dir_all(&keep_dir).unwrap();
+        std::fs::create_dir_all(&running_dir).unwrap();
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::write(old_dir.join("pengvin"), b"old").unwrap();
+
+        let link_outside = versions_dir.join("link-outside");
+        let link_keep = versions_dir.join("link-keep");
+        let broken_link = versions_dir.join("broken-link");
+        let stray_file = versions_dir.join("notes.txt");
+        let nested_link = old_dir.join("nested-link");
+        std::os::unix::fs::symlink(&outside_dir, &link_outside).unwrap();
+        std::os::unix::fs::symlink(&keep_dir, &link_keep).unwrap();
+        std::os::unix::fs::symlink(root.path().join("missing"), &broken_link).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, &nested_link).unwrap();
+        std::fs::write(&stray_file, b"keep unrelated regular file").unwrap();
+
+        let active = Folder::open(at::CWD, &keep_dir).unwrap();
+        Folder::open(at::CWD, &versions_dir).unwrap().prune(&active, [running_dir.clone()]);
+
+        assert!(precious.is_file(), "symlink target contents must never be deleted");
+        assert_eq!(std::fs::read(&precious).unwrap(), b"do not delete");
+        assert!(link_outside.symlink_metadata().is_err(), "stale symlink itself should be unlinked");
+        assert!(broken_link.symlink_metadata().is_err(), "dangling symlink should be unlinked");
+        assert!(!old_dir.exists(), "stale version directory should be removed");
+        assert!(stray_file.is_file(), "unrelated regular files in versions/ must be skipped");
+        assert_eq!(std::fs::read(&stray_file).unwrap(), b"keep unrelated regular file");
+        assert!(keep_dir.is_dir(), "kept version directory must remain");
+        assert!(running_dir.is_dir(), "running version directory must remain");
+        assert!(link_keep.symlink_metadata().is_ok(), "symlink pointing to kept version must remain");
+    }
+
+    #[test]
+    fn update_source_default_is_the_github_fork() {
+        let source = UpdateSource::default();
+        assert_eq!(source.host, Host::GitHub);
+        assert_eq!(source.address, "https://github.com/bit-twins/PengVIn-for-RDNA1.git");
+        assert_eq!(source.fetch, Fetch::Git);
+        assert_eq!(source.command, "");
+        assert_eq!(
+            source.args().unwrap(),
+            [
+                "--host=https://github.com/bit-twins/PengVIn-for-RDNA1.git".to_owned(),
+                "--fetch=git".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn radicle_update_source_passes_the_radicle_flag() {
+        // install.sh takes --radicle as its signed channel: it leaves the host empty
+        // instead of falling back to the fork's GitHub address.
+        let source = UpdateSource {
+            host: Host::Radicle,
+            address: "https://example.invalid/leftover.git".to_owned(),
+            fetch: Fetch::Gh,
+            command: "leftover".to_owned(),
+        };
+        assert_eq!(source.args().unwrap(), ["--radicle".to_owned()]);
+    }
+
+    #[test]
+    fn git_hosts_pass_their_host_and_fetch_to_install_sh() {
+        let gitlab = UpdateSource {
+            host: Host::GitLab,
+            address: "https://gitlab.example.invalid/pengvin.git".to_owned(),
+            fetch: Fetch::Gh,
+            command: String::new(),
+        };
+        assert_eq!(
+            gitlab.args().unwrap(),
+            [
+                "--host=https://gitlab.example.invalid/pengvin.git".to_owned(),
+                "--fetch=gh".to_owned(),
+            ]
+        );
+        let custom = UpdateSource {
+            host: Host::Custom,
+            address: "https://example.invalid/pengvin.git".to_owned(),
+            fetch: Fetch::Custom,
+            command: "my-fetch".to_owned(),
+        };
+        assert_eq!(
+            custom.args().unwrap(),
+            [
+                "--host=https://example.invalid/pengvin.git".to_owned(),
+                "--fetch=my-fetch".to_owned(),
+            ]
+        );
+        let no_address = UpdateSource { host: Host::GitHub, address: "  ".to_owned(), ..UpdateSource::default() };
+        assert!(no_address.args().is_err(), "a git host without an address is refused");
+        let no_command = UpdateSource { fetch: Fetch::Custom, ..custom };
+        let no_command = UpdateSource { command: String::new(), ..no_command };
+        assert!(no_command.args().is_err(), "a custom fetch without a command is refused");
+    }
+
+    #[test]
+    fn installer_command_carries_the_channel_and_update_source() {
+        let fork = UpdateSource::default();
+        let check = installer("--check", Channel::Stable, &fork).unwrap();
+        assert_eq!(
+            check.get_args().skip(3).collect::<Vec<_>>(),
+            [
+                std::ffi::OsStr::new("--check"),
+                std::ffi::OsStr::new("--host=https://github.com/bit-twins/PengVIn-for-RDNA1.git"),
+                std::ffi::OsStr::new("--fetch=git"),
+            ]
+        );
+        let radicle = UpdateSource { host: Host::Radicle, address: String::new(), ..fork.clone() };
+        let update = installer("--update", Channel::Unstable, &radicle).unwrap();
         assert_eq!(
             update.get_args().skip(3).collect::<Vec<_>>(),
-            [std::ffi::OsStr::new("--update"), std::ffi::OsStr::new("--progress")]
+            [
+                std::ffi::OsStr::new("--update"),
+                std::ffi::OsStr::new("--unstable"),
+                std::ffi::OsStr::new("--radicle"),
+            ]
         );
-        assert!(installer("--check", Channel::Unstable).is_err());
-        assert!(update_command(Channel::Unstable, None, false, true).is_err());
-        assert!(update_command(Channel::Stable, Some("0123456789ab"), false, true).is_err());
-        assert!(update_command(Channel::Stable, None, true, true).is_err());
     }
 
     #[test]
-    fn github_check_accepts_one_full_sha_and_handles_legacy_or_unknown_identities() {
+    fn check_accepts_one_full_sha_and_reads_its_history() {
         let commit = "0123456789abcdef0123456789abcdef01234567";
-        let stdout = format!("{commit}\n");
-        assert!(parse_releases(commit, &stdout).unwrap().offer.is_none());
-        assert!(parse_releases(&commit.to_ascii_uppercase(), &stdout).unwrap().offer.is_none());
-        assert!(parse_releases(&commit[..12], &stdout).unwrap().offer.is_none());
-        for current in ["unknown", "fedcba987654", "fedcba9876543210fedcba9876543210fedcba98"] {
-            let offer = parse_releases(current, &stdout).unwrap().offer.expect(current);
-            assert_eq!(offer.commit, &commit[..12]);
-            assert!(offer.notes.is_empty());
-            assert!(parse_releases(current, &stdout).unwrap().previous.is_empty());
-        }
-        let bads = [
-            String::new(),
-            "0123456789ab\n".to_owned(),
-            "not-a-commit\n".to_owned(),
-            format!("{commit}\nextra\n"),
-            format!("{commit}\0notes\n"),
-        ];
-        for bad in &bads {
-            assert!(parse_releases(commit, bad).is_err(), "{bad:?}");
-        }
-    }
+        let older = "fedcba9876543210fedcba9876543210fedcba98";
+        let text = format!(
+            "{commit}\n{commit}\t2026-01-02\tNewest subject\tNewest subject\n\nNewest notes\0{older}\t2025-12-01\tOlder subject\tOlder subject\n\nOlder notes\0"
+        );
+        let releases = parse_history(&text, "unknown").unwrap();
+        let offer = releases.offer.expect("a different current build is offered the newest");
+        assert_eq!(offer.commit, short(commit));
+        assert_eq!(offer.notes, "Newest subject\n\nNewest notes");
+        assert!(!offer.installed_in_history);
+        assert_eq!(releases.previous.len(), 1);
+        assert_eq!(releases.previous[0].commit, older);
+        assert_eq!(releases.previous[0].subject, "Older subject");
+        assert_eq!(releases.previous[0].notes, "Older notes");
 
-    #[test]
-    fn full_build_identity_is_used_only_when_it_matches_the_installed_folder() {
-        let exe = PathBuf::from("/tmp/pengvin");
-        let prefix = short(revision::COMMIT).to_owned();
-        let matching = Installed { commit: prefix.clone(), exe: exe.clone(), channel: Channel::Stable };
-        if let Some(full) = build_commit() {
-            assert_eq!(current_identity(&matching), full);
-        } else {
-            assert_eq!(current_identity(&matching), short("unknown"));
+        let current = parse_history(&text, short(commit)).unwrap();
+        assert!(current.offer.is_none(), "the newest build is already installed");
+        assert_eq!(current.installed_notes, "Newest subject\n\nNewest notes");
+        assert_eq!(current.previous.len(), 1);
+
+        for bad in ["", "0123456789ab\n", "not-a-commit\n"] {
+            assert!(parse_history(bad, "unknown").is_err(), "{bad:?}");
         }
-        let other = Installed { commit: "0123456789ab".into(), exe, channel: Channel::Stable };
-        assert_eq!(current_identity(&other), "0123456789ab");
     }
 
     #[test]

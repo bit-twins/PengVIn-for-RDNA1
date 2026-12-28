@@ -24,9 +24,40 @@ pub(crate) struct Desc {
     nodes: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Action {
+    Single { kind: u32, stride: u32, bytes: u64 },
+    ZeroStride,
+    ThreadDimensions,
+    StateChanging,
+}
+
+fn classify(stride: u32, arguments: &[[u32; 4]]) -> Action {
+    use crate::d3d12x::indirect::{
+        ARG_DISPATCH, ARG_DISPATCH_MESH, ARG_DISPATCH_SINGLE, ARG_DRAW, ARG_DRAW_INDEXED,
+        USE_THREAD_DIMENSIONS,
+    };
+    let kind = match arguments {
+        [[ARG_DISPATCH_SINGLE, flags, ..]] if flags & USE_THREAD_DIMENSIONS == 0 => ARG_DISPATCH_SINGLE,
+        [[ARG_DISPATCH_SINGLE, ..]] => return Action::ThreadDimensions,
+        [[kind @ (ARG_DRAW | ARG_DRAW_INDEXED | ARG_DISPATCH | ARG_DISPATCH_MESH), ..]] => *kind,
+        _ => return Action::StateChanging,
+    };
+    if stride == 0 {
+        return Action::ZeroStride;
+    }
+    let bytes = match kind {
+        ARG_DRAW => 16,
+        ARG_DRAW_INDEXED => 20,
+        _ => 12,
+    };
+    Action::Single { kind, stride, bytes }
+}
+
 #[repr(C)]
 struct Signature {
     object: Object,
+    action: Action,
     stride: u32,
     arguments: Vec<[u32; 4]>,
 }
@@ -52,12 +83,23 @@ pub(crate) extern "win64" fn create(
         unsafe { std::slice::from_raw_parts(desc.arguments, desc.count as usize) }.to_vec()
     };
     tracing::debug!(stride = desc.stride, ?arguments, "command signature");
+    let action = classify(desc.stride, &arguments);
     let signature = Box::new(Signature {
         object: Object::new(&FUNCTIONS),
+        action,
         stride: desc.stride,
         arguments,
     });
     object::hand_out(COMMAND_SIGNATURE, signature, iid, &SIGNATURE_IIDS, out)
+}
+
+#[inline]
+pub(crate) fn action(this: This) -> Option<Action> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes one of our signatures.
+    Some(unsafe { (*this.cast::<Signature>()).action })
 }
 
 pub(crate) fn layout<'a>(this: This) -> Option<(u32, &'a [[u32; 4]])> {
@@ -117,10 +159,11 @@ mod tests {
         let (stride, arguments) = layout(signature).expect("one of our signatures");
         assert_eq!(stride, 20);
         assert_eq!(arguments, &expected[..]);
+        assert_eq!(action(signature), Some(Action::StateChanging));
+        assert_eq!(action(std::ptr::null()), None);
         assert_eq!(
             slot::<extern "win64" fn(This) -> u32>(signature, 0x10)(signature),
             0
         );
     }
-
 }

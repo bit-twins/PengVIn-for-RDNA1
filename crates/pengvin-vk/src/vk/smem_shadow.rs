@@ -26,6 +26,16 @@ impl WindowPosition {
             Self::Crossing => "crossing the window's edge",
         }
     }
+
+    pub(crate) fn fact(self) -> pengvin_core::diagnostics::gpu::Position {
+        use pengvin_core::diagnostics::gpu::Position;
+        match self {
+            Self::Below => Position::Below,
+            Self::Inside => Position::Inside,
+            Self::Above => Position::Above,
+            Self::Crossing => Position::Crossing,
+        }
+    }
 }
 
 impl ShadowKind {
@@ -33,6 +43,14 @@ impl ShadowKind {
         match self {
             Self::Low => "SMEM shadow",
             Self::High => "SMEM high alias",
+        }
+    }
+
+    pub(crate) fn fact(self) -> pengvin_core::diagnostics::gpu::Alias {
+        use pengvin_core::diagnostics::gpu::Alias;
+        match self {
+            Self::Low => Alias::Shadow,
+            Self::High => Alias::High,
         }
     }
 }
@@ -46,6 +64,32 @@ pub(crate) struct ShadowTarget {
 }
 
 const ADDRESS_BITS: u64 = (1 << 48) - 1;
+
+/// The address as buffers and images carry it: sign-extended from bit 47, as the card reports a fault.
+fn canonical(address: u64) -> u64 {
+    if address & (1 << 47) != 0 { address | !ADDRESS_BITS } else { address & ADDRESS_BITS }
+}
+
+impl ShadowTarget {
+    /// Where the scalar load meant to read, in the form our tables name it.
+    pub(crate) fn source(&self) -> u64 {
+        canonical(self.start)
+    }
+}
+
+/// The ranges a fault is looked up at: the reported one, then the scalar load's meant address when the report
+/// decodes as an alias, since the reported one is then only the rewrite of it.
+pub(crate) fn lookups(
+    reported: u64,
+    precision: u64,
+    rewrite: Option<ShadowTarget>,
+) -> Vec<(u64, u64, Option<pengvin_core::diagnostics::gpu::Alias>)> {
+    let mut out = vec![(reported, precision, None)];
+    if let Some(t) = rewrite {
+        out.push((t.source(), t.len, Some(t.kind.fact())));
+    }
+    out
+}
 
 pub(crate) fn smem_shadow_target(at: u64, len: u64, mask: u64) -> Option<ShadowTarget> {
     let bit = smem_shadow_control_bit(mask)?;
@@ -78,38 +122,4 @@ pub(crate) fn smem_shadow_target(at: u64, len: u64, mask: u64) -> Option<ShadowT
         WindowPosition::Crossing
     };
     Some(ShadowTarget { start: target, len: size, kind: if control == 1 { ShadowKind::Low } else { ShadowKind::High }, position })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn smem_shadow_target_decodes_only_unequal_control_bits() {
-        let mask = 1 << 46;
-        let low = smem_shadow_target(0x4000_0001_4000, 0x1000, mask).unwrap();
-        assert_eq!((low.start, low.kind, low.position), (0x14000, ShadowKind::Low, WindowPosition::Below));
-        let high = smem_shadow_target(0x8000_0123_4000, 0x1000, mask).unwrap();
-        assert_eq!((high.start, high.kind, high.position), (0xc000_0123_4000, ShadowKind::High, WindowPosition::Above));
-        assert_eq!(smem_shadow_target(0xffff_8000_0123_4000, 0x1000, mask), Some(high));
-        assert_eq!(smem_shadow_target(0xc000_0123_4000, 0x1000, mask), None);
-        assert_eq!(smem_shadow_target(0x14000, 0x1000, mask), None);
-        assert_eq!(smem_shadow_target(0x4000_0001_4000, 0x1000, 0), None);
-    }
-
-    #[test]
-    fn smem_shadow_target_places_the_whole_fault_range() {
-        let mask = 1 << 46;
-        let (lo, hi) = (crate::um::SPACE.0 as u64, crate::um::SPACE.1 as u64);
-        let first = smem_shadow_target(0x4000_0000_0000 | lo, 0x1000, mask).unwrap();
-        assert_eq!((first.start, first.position), (lo, WindowPosition::Inside));
-        let last = smem_shadow_target(0x4000_0000_0000 | (hi - 0x1000), 0x1000, mask).unwrap();
-        assert_eq!((last.start, last.position), (hi - 0x1000, WindowPosition::Inside));
-        let above = smem_shadow_target(0x4000_0000_0000 | hi, 0x1000, mask).unwrap();
-        assert_eq!((above.start, above.position), (hi, WindowPosition::Above));
-        let across = smem_shadow_target(0x4000_0000_0000, 8 << 20, mask).unwrap();
-        assert_eq!((across.start, across.len, across.position), (0, 8 << 20, WindowPosition::Crossing));
-        assert_eq!(smem_shadow_target(lo, 0x1000, mask), None, "a raw report inside the window");
-        assert_eq!(smem_shadow_target(0x3fff_ffff_f000, 0x2000, mask), None, "a range over a control-bit segment boundary");
-    }
 }

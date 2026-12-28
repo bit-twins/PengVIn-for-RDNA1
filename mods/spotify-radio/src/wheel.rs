@@ -456,7 +456,6 @@ pub extern "C" fn draw(o: &Overlay) {
         }
     });
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

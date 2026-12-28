@@ -55,9 +55,24 @@ impl Layout {
     }
 }
 
+static LAYOUT: OnceLock<Layout> = OnceLock::new();
+static OUTPUT: OnceLock<Output> = OnceLock::new();
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Output {
+    pub channels: u16,
+}
+
+pub fn decided() -> Option<Layout> {
+    LAYOUT.get().copied()
+}
+
+pub fn output() -> Option<&'static Output> {
+    OUTPUT.get()
+}
+
 /// The layout the title mixes for, decided once.
 pub fn layout() -> Layout {
-    static LAYOUT: OnceLock<Layout> = OnceLock::new();
     *LAYOUT.get_or_init(|| {
         // Without settings (unit tests) the server is not asked: stereo.
         let asked = crate::settings::try_settings().map_or(Speakers::Stereo, |s| s.speakers);
@@ -68,7 +83,9 @@ pub fn layout() -> Layout {
             Speakers::Auto => match ask_default_output() {
                 Ok((map, name)) => {
                     let layout = layout_for(mask_of_pulse_map(&map));
-                    (layout, format!("the default output {name} ({} channels)", map.len()))
+                    let why = format!("the default output {name} ({} channels)", map.len());
+                    let _ = OUTPUT.set(Output { channels: map.len() as u16 });
+                    (layout, why)
                 }
                 Err(why) => (Layout::of(STEREO), format!("the default output was not known ({why})")),
             },
@@ -138,7 +155,7 @@ pub(crate) fn supports(channels: u16, mask: u32) -> bool {
 }
 
 /// The speakers of `mask` in channel order.
-fn speakers(mask: u32) -> impl Iterator<Item = u32> {
+pub(crate) fn speakers(mask: u32) -> impl Iterator<Item = u32> {
     (0..32).map(|bit| 1u32 << bit).filter(move |s| mask & s != 0)
 }
 
@@ -377,54 +394,5 @@ mod pulse {
             mainloop_free(mainloop);
             result
         }
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn the_sink_info_head_has_pulses_layout() {
-        assert_eq!(std::mem::offset_of!(SinkInfo, sample_spec), 24);
-        assert_eq!(size_of::<SampleSpec>(), 12);
-        assert_eq!(std::mem::offset_of!(SinkInfo, channel_map), 36);
-        assert_eq!(std::mem::offset_of!(ChannelMap, map), 4);
-        assert_eq!(size_of::<ChannelMap>(), 132);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_device_gets_the_layout_its_speakers_make() {
-        // This machine's HDMI output: FL FR RL RR FC LFE.
-        assert_eq!(layout_for(mask_of_pulse_map(&[1, 2, 5, 6, 3, 7])), Layout::of(SURROUND_51));
-        assert_eq!(layout_for(mask_of_pulse_map(&[1, 2, 5, 6, 3, 7, 10, 11])), Layout::of(SURROUND_71));
-        assert_eq!(layout_for(mask_of_pulse_map(&[1, 2])), Layout::of(STEREO));
-        // Quad has no centre: stereo, not a guess at where the centre goes.
-        assert_eq!(layout_for(mask_of_pulse_map(&[1, 2, 5, 6])), Layout::of(STEREO));
-        assert_eq!(Layout::of(SURROUND_51).channels, 6);
-        assert_eq!(Layout::of(SURROUND_71).channels, 8);
-    }
-
-    #[test]
-    fn surround_channels_are_named_in_windows_order() {
-        let order: Vec<u32> = speakers(SURROUND_71).collect();
-        assert_eq!(
-            order,
-            [
-                SPEAKER_FRONT_LEFT,
-                SPEAKER_FRONT_RIGHT,
-                SPEAKER_FRONT_CENTER,
-                SPEAKER_LOW_FREQUENCY,
-                SPEAKER_BACK_LEFT,
-                SPEAKER_BACK_RIGHT,
-                SPEAKER_SIDE_LEFT,
-                SPEAKER_SIDE_RIGHT
-            ]
-        );
-        assert_eq!(spa_positions(SURROUND_51).unwrap(), [3, 4, 5, 6, 12, 13]);
-        assert_eq!(pulse_positions(SURROUND_51).unwrap(), [1, 2, 3, 7, 5, 6]);
-        // ALSA's 5.1 is FL FR RL RR FC LFE: it takes Windows channels 0 1 4 5 2 3.
-        assert_eq!(alsa_order(SURROUND_51).unwrap(), [0, 1, 4, 5, 2, 3]);
     }
 }

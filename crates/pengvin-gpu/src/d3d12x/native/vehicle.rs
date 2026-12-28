@@ -1,5 +1,5 @@
-use pengvin_shader::ShaderOptions;
 use pengvin_shader::spirv::MeshTopology;
+use pengvin_shader::ShaderOptions;
 use sha2::{Digest, Sha256};
 
 const TRANSFORM_SKIN: [u8; 32] = [
@@ -7,12 +7,10 @@ const TRANSFORM_SKIN: [u8; 32] = [
     0xc1, 0xb1, 0x7d, 0x6a, 0xa8, 0x79, 0x0a, 0xcc, 0x95, 0xf1, 0x4b, 0x51, 0xb9, 0x11, 0x1f, 0xe4,
 ];
 
-pub(super) fn matches_abi(opts: &ShaderOptions, vgprs: u16) -> bool {
+pub(super) fn mesh_abi(opts: &ShaderOptions, vgprs: u16) -> bool {
     let target = &opts.target;
-    target.native_lanes()
-        && target.native_mix_f16
-        && target.turns
-        && target.f2i_sat
+    let supported = target.on_nvk() || target.native_lanes() && target.native_mix_f16 && target.turns && target.f2i_sat;
+    supported
         && opts.wave64
         && opts.vgprs == vgprs
         && opts.float_mode == 0xc0
@@ -29,13 +27,17 @@ pub(super) fn matches_abi(opts: &ShaderOptions, vgprs: u16) -> bool {
         && opts.payload_bytes == 0
         && opts.vs_pos_format == 4
         && opts.vs_clip_cntl == 0
+        && opts.ps_input_splits.is_empty()
+        && opts.table_cbvs.0.is_empty()
+        && !opts.vertex_buffer_extents.0
+}
+
+pub(super) fn matches_abi(opts: &ShaderOptions, vgprs: u16) -> bool {
+    mesh_abi(opts, vgprs)
         && opts.vs_out_config == 14
         && opts.ps_in_control == 8
         && opts.ps_input_cntl == [0, 1, 2, 3, 0x404, 0x0308_0005, 0x0308_0006, 0x0308_0007]
-        && opts.ps_input_splits.is_empty()
         && opts.pixel_reads.0 == Some([0x3f1f, 0x3f0f, 0x1f07, 0x0f07])
-        && opts.table_cbvs.0.is_empty()
-        && !opts.vertex_buffer_extents.0
 }
 
 pub(super) fn matches(code: &[u8], opts: &ShaderOptions) -> bool {

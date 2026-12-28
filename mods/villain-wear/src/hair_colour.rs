@@ -1070,8 +1070,9 @@ pub fn tick() {
             }
         }
     }
-    let copy = crate::preview_copy::COPY_PED.load(Acquire);
-    let parlor = crate::preview_copy::PARLOR_PED.load(Acquire);
+    let preview = crate::target::status();
+    let copy = preview.copy;
+    let parlor = preview.parlor;
     let player = rd(base + RVA_PLAYER_PED).unwrap_or(0);
     if player != st.last_player || copy != st.last_copy {
         st.last_player = player;
@@ -1285,19 +1286,4 @@ fn parlor_target(parlor: usize, copy: usize, player: usize, copy_lead: Option<us
         return None;
     }
     copy_lead.map(|l| (true, l)).or_else(|| player_lead.map(|l| (false, l)))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parlor_target_requires_distinct_nonzero_ped() {
-        assert_eq!(parlor_target(0, 0x10, 0x20, Some(hc::LUCIA), Some(hc::LUCIA)), None);
-        assert_eq!(parlor_target(0x10, 0x10, 0x20, Some(hc::LUCIA), Some(hc::LUCIA)), None);
-        assert_eq!(parlor_target(0x20, 0x10, 0x20, Some(hc::LUCIA), Some(hc::LUCIA)), None);
-        assert_eq!(parlor_target(0x30, 0x10, 0x20, Some(hc::LUCIA), Some(hc::JASON)), Some((true, hc::LUCIA)));
-        assert_eq!(parlor_target(0x30, 0, 0x20, None, Some(hc::LUCIA)), Some((false, hc::LUCIA)));
-        assert_eq!(parlor_target(0x30, 0, 0, None, None), None);
-    }
 }

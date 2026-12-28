@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void, CString};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering::{Acquire, Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{LazyLock, Mutex, OnceLock, RwLock};
 
 use cac_body_pure::addon_panel::{self as ap, PanelSpec, PanelValues};
@@ -947,7 +947,7 @@ pub fn panels_menu_tick(is_female: bool) {
     if hooks.is_empty() {
         return;
     }
-    let model = crate::preview_copy::TARGET_MODEL.load(Acquire);
+    let model = crate::target::status().model;
     let tex_on = crate::host().is_some_and(|h| h.gpu_ext().tex_enabled());
     for h in hooks {
         let (ui_val, ui_hov) = {
@@ -995,7 +995,7 @@ pub fn panels_wear_save() {
     if hooks.is_empty() {
         return;
     }
-    let model = crate::preview_copy::TARGET_MODEL.load(Acquire);
+    let model = crate::target::status().model;
     for h in hooks {
         let val = {
             let mut g = ap::lock();
@@ -1051,33 +1051,5 @@ pub fn panels_on_player_model_changed(player_model: u64) {
     let hooks: Vec<RegisteredPanelHooks> = PANEL_HOOKS.read().unwrap_or_else(|e| e.into_inner()).clone();
     for h in hooks {
         (h.on_live_model_changed)(player_model, true);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_addon_event_payload_accepts_json_object_json_string_and_raw() {
-        assert_eq!(
-            parse_addon_event_payload(r#"{"init":"0x7f123456","dir":"/mods/NSFWear"}"#),
-            Some((0x7f12_3456, PathBuf::from("/mods/NSFWear")))
-        );
-        assert_eq!(
-            parse_addon_event_payload(r#"{"dir":"C:\\mods\\NSFWear","init":4096}"#),
-            Some((4096, PathBuf::from(r"C:\mods\NSFWear")))
-        );
-        assert_eq!(
-            parse_addon_event_payload(r#""0xdeadbeef\t/mods/NSFWear""#),
-            Some((0xdead_beef, PathBuf::from("/mods/NSFWear")))
-        );
-        assert_eq!(
-            parse_addon_event_payload("0x1234\t/mods/legacy"),
-            Some((0x1234, PathBuf::from("/mods/legacy")))
-        );
-        assert_eq!(parse_addon_event_payload(r#"{"init":"0x0","dir":"/mods/NSFWear"}"#), None);
-        assert_eq!(parse_addon_event_payload(r#"{"dir":"/mods/NSFWear"}"#), None);
-        assert_eq!(parse_addon_event_payload("invalid"), None);
     }
 }

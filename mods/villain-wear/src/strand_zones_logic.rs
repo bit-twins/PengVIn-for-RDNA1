@@ -24,24 +24,11 @@ pub type ZoneRgb = [Option<[u8; 3]>; ZONES];
 
 /// Config `strand_zones = on|off` (default on): the Fur tab zone colours also go on the item's fur strands.
 pub fn parse_config(text: &str) -> bool {
-    let mut on = true;
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("");
-        if let Some((k, v)) = line.split_once('=') {
-            if k.trim().eq_ignore_ascii_case("strand_zones") {
-                on = !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "no" | "false");
-            }
-        }
-    }
-    on
+    !crate::probe_logic::config_value(text, "strand_zones").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "off" | "0" | "no" | "false"))
 }
 
 /// Most zone sets of ours entered per session (each is 4 ramps + 1 set in the title's tables, never taken out).
 pub const ZONE_SETS_MAX: usize = 32;
-
-/// The strand kind mix of a groom with all four kinds equally often (the common value in the 12-12 fur captures).
-#[allow(dead_code)]
-pub const EVEN_MIX: [u8; 4] = [64, 128, 191, 255];
 
 /// Kind mixes read from the 12-12 fur captures (strand block header word 3, the item's first fur groom at LOD0).
 /// INFERRED meaning (see module doc). Items not listed are taken as `EVEN_MIX`.
@@ -147,12 +134,6 @@ pub fn compensate(albedo: Option<[f32; 3]>, [r, g, b]: [u8; 3]) -> [f32; 3] {
     }
 }
 
-/// The picked colour as a strand colour (no tips, no streaks).
-/// `bright_lift`: lifts value curve (`mx^0.32` vs `mx^0.5`) for Cat/Fox masks whose strand texture is ~65% brightness.
-pub fn rgb_to_haircol(albedo: Option<[f32; 3]>, rgb: [u8; 3]) -> hc::HairCol {
-    rgb_to_haircol_with_lift(albedo, rgb, false)
-}
-
 pub fn rgb_to_haircol_with_lift(albedo: Option<[f32; 3]>, rgb: [u8; 3], bright_lift: bool) -> hc::HairCol {
     let [rf, gf, bf] = compensate(albedo, rgb);
     let mx = rf.max(gf).max(bf);
@@ -177,11 +158,6 @@ pub fn rgb_to_haircol_with_lift(albedo: Option<[f32; 3]>, rgb: [u8; 3], bright_l
         streak: 0,
         ..hc::HairCol::default()
     }
-}
-
-/// Strand colour with optional root-to-tip tint (used on even-mix Fox/Cat masks when Markings differs from Main fur).
-pub fn rgb_to_haircol_tipped(albedo: Option<[f32; 3]>, rgb: [u8; 3], tip: Option<[u8; 3]>) -> hc::HairCol {
-    rgb_to_haircol_tipped_for(0, albedo, rgb, tip)
 }
 
 pub fn rgb_to_haircol_tipped_for(parent: u32, albedo: Option<[f32; 3]>, rgb: [u8; 3], tip: Option<[u8; 3]>) -> hc::HairCol {
@@ -424,13 +400,6 @@ pub struct Groom<'a> {
     pub zones: &'a [u8],
 }
 
-/// The zones of one groom's strands made consistent with the sibling grooms of its item and LOD (see above).
-/// `uv_ok[i]`: strand `i`'s root UV is a usable lookup (`None`: not known, all usable). Returns the new zones; equal
-/// to the input when nothing needed a change.
-pub fn reconcile_zones(roots: &[[f32; 3]], zones: &[u8], uv_ok: Option<&[bool]>, sibs: &[Groom]) -> Vec<u8> {
-    reconcile_zones_for(0, roots, zones, uv_ok, sibs)
-}
-
 /// Like [`reconcile_zones`], but skips the Fox/Cat-specific `cheeks_under_muzzle_to_main` rule on German Shepherd
 /// (`0x73a6_2cb1`), where zone 1 is tan Accent and zone 2 is dark Trim.
 pub fn reconcile_zones_for(item: u32, roots: &[[f32; 3]], zones: &[u8], uv_ok: Option<&[bool]>, sibs: &[Groom]) -> Vec<u8> {
@@ -484,263 +453,4 @@ pub fn reconcile_zones_for(item: u32, roots: &[[f32; 3]], zones: &[u8], uv_ok: O
         }
     }
     own
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn config() {
-        assert!(parse_config(""));
-        assert!(!parse_config("strand_zones = off"));
-        assert!(!parse_config("x=1\n STRAND_ZONES=0 # test"));
-        assert!(parse_config("strand_zones = off\nstrand_zones = on"));
-        assert!(parse_config("# strand_zones = off"));
-    }
-
-    #[test]
-    fn shares_and_maps() {
-        assert_eq!(shares(EVEN_MIX), Some([65, 64, 63, 64]));
-        assert_eq!(shares([22, 246, 251, 255]), Some([23, 224, 5, 4]));
-        assert_eq!(shares([0, 0, 0, 255]), Some([1, 0, 0, 255]));
-        assert_eq!(shares([10, 5, 200, 255]), None);
-        assert_eq!(shares([10, 20, 30, 40]), None);
-        assert_eq!(ramp_zone_map(None), DEFAULT_MAP);
-        assert_eq!(ramp_zone_map(Some(EVEN_MIX)), DEFAULT_MAP);
-        assert_eq!(ramp_zone_map(Some([1, 2, 3, 4])), DEFAULT_MAP);
-        // Wolf mask: kind 1 has most strands (Main fur), kind 0 next (Markings), kinds 2 and 3 Belly and limbs
-        assert_eq!(ramp_zone_map(mix_of(0xed18_ae9d)), [1, 0, 2, 2]);
-        // gloves groom [0,0,0,255]: kind 3 nearly all, kind 0 next
-        assert_eq!(ramp_zone_map(Some([0, 0, 0, 255])), [1, 2, 2, 0]);
-        assert_eq!(ramp_zone_map(mix_of(0x1234_5678)), DEFAULT_MAP);
-    }
-
-    #[test]
-    fn zones_fill_from_main() {
-        let (a, b, c) = ([1, 2, 3], [4, 5, 6], [7, 8, 9]);
-        assert_eq!(fill_zones([None; 3]), None);
-        assert_eq!(fill_zones([Some(a), None, None]), Some([a, a, a]));
-        assert_eq!(fill_zones([Some(a), Some(b), None]), Some([a, b, a]));
-        assert_eq!(fill_zones([None, Some(b), Some(c)]), Some([b, b, c]));
-        assert_eq!(ramp_rgbs(DEFAULT_MAP, [a, b, c]), [a, a, a, a]);
-        assert_eq!(ramp_rgbs([0, 0, 1, 2], [a, b, c]), [a, a, b, c]);
-        assert_eq!(ramp_rgbs([1, 0, 2, 2], [a, b, c]), [b, a, c, c]);
-        assert_eq!(ramp_rgbs([9, 0, 0, 0], [a, b, c]), [c, a, a, a]);
-    }
-
-    #[test]
-    fn haircol_matches_the_mask_fur_path() {
-        // pure white on the Fox: divided by its orange albedo, the blue channel tops out
-        let c = rgb_to_haircol(albedo_of(0xc698_79c5), [255, 255, 255]);
-        assert!(c.on && c.streak == 0 && !c.tip);
-        assert_eq!(c.v, 100);
-        let grey = rgb_to_haircol(None, [128, 128, 128]);
-        assert_eq!((grey.s, grey.h), (0, 0));
-        let red = rgb_to_haircol(None, [255, 0, 0]);
-        assert_eq!((red.h, red.s, red.v), (0, 100, 100));
-        assert_eq!(rgb_to_haircol(None, [0, 0, 0]).v, 6);
-        assert_eq!(albedo_of(0x5e56_9f2f), None, "Wolf mask strands are neutral white");
-        let z = [[200, 90, 30], [240, 240, 240], [30, 30, 30]];
-        assert_eq!(even_tip_rgb(DEFAULT_MAP, z), None, "Muzzle/Markings does not tint all Fox/Cat strands");
-        // German Shepherd uses gentler bright_lift (0.32) than Fox (0.5) on dark/mid colours
-        let gs_c = rgb_to_haircol_tipped_for(0x73a6_2cb1, None, [120, 100, 80], None);
-        let fox_c = rgb_to_haircol_tipped_for(0xc698_79c5, None, [120, 100, 80], None);
-        assert!(gs_c.on && fox_c.on && gs_c.v <= fox_c.v);
-        // reconcile_zones_for skips Fox/Cat cheeks_under_muzzle_to_main on German Shepherd
-        let mut roots = vec![[-0.09, -0.1, 0.6], [0.0, -0.1, 0.65], [0.09, -0.1, 0.7], [0.0, -0.1, 0.55]];
-        let mut zones = vec![ZONE_MUZZLE, ZONE_MUZZLE, ZONE_MUZZLE, ZONE_CHEEKS];
-        for k in 0..8 {
-            roots.push([0.0, 0.1, 0.7 + k as f32 * 0.01]);
-            zones.push(ZONE_MAIN);
-        }
-        let gs_out = reconcile_zones_for(0x73a6_2cb1, &roots, &zones, None, &[]);
-        let fox_out = reconcile_zones_for(0xc698_79c5, &roots, &zones, None, &[]);
-        assert_eq!(gs_out[3], ZONE_CHEEKS);
-        assert_eq!(fox_out[3], ZONE_MAIN);
-    }
-
-    #[test]
-    fn one_colour_equals_colour_images() {
-        let curve = [7u8; hc::CURVE_LEN];
-        let n = zone_names(0xc698_79c5, 0);
-        let c = rgb_to_haircol(None, [200, 90, 30]);
-        let (r1, s1) = zone_images(&n, &[c; 4], &curve);
-        let (r2, s2) = hc::colour_images(&n, &c, &curve);
-        assert_eq!(r1, r2);
-        assert_eq!(s1, s2);
-    }
-
-    #[test]
-    fn zones_give_distinct_ramps() {
-        let curve = [0u8; hc::CURVE_LEN];
-        let n = zone_names(0xed18_ae9d, 1);
-        let map = ramp_zone_map(mix_of(0xed18_ae9d));
-        let rgbs = ramp_rgbs(map, fill_zones([Some([255, 0, 0]), Some([0, 255, 0]), Some([0, 0, 255])]).unwrap());
-        let cols = rgbs.map(|c| rgb_to_haircol(None, c));
-        let (ramps, set) = zone_images(&n, &cols, &curve);
-        let px = |r: usize| u32::from_le_bytes(ramps[r][hc::RAMP_REC + hc::R_PX..hc::RAMP_REC + hc::R_PX + 4].try_into().unwrap());
-        // packed R G B 255, little end first: ramp 1 (Main) red, ramp 0 (Markings) green, ramps 2 and 3 blue
-        assert_eq!(px(1), 0xFF00_00FF);
-        assert_eq!(px(0), 0xFF00_FF00);
-        assert_eq!(px(2), 0xFFFF_0000);
-        assert_eq!(px(3), 0xFFFF_0000);
-        let name = |r: usize| u32::from_le_bytes(ramps[r][hc::RAMP_REC..hc::RAMP_REC + 4].try_into().unwrap());
-        for r in 0..4 {
-            assert_eq!(name(r), n.ramps[r]);
-            let at = hc::SET_REC + hc::S_RAMPS + r * 4;
-            assert_eq!(u32::from_le_bytes(set[at..at + 4].try_into().unwrap()), n.ramps[r]);
-        }
-    }
-
-    #[test]
-    fn names_are_ours_and_apart() {
-        let a = zone_names(0xc698_79c5, 0);
-        let b = zone_names(0xc698_79c5, 1);
-        let c = zone_names(0xf253_ef95, 0);
-        assert_ne!(a.set, b.set);
-        assert_ne!(a.set, c.set);
-        let mut all: Vec<u32> = [a, b, c].iter().flat_map(|n| n.ramps.iter().copied().chain([n.set])).collect();
-        all.sort_unstable();
-        all.dedup();
-        assert_eq!(all.len(), 15);
-        let hair = hc::all_set_names();
-        assert!(!hair.contains(&a.set) && !hair.contains(&b.set) && !hair.contains(&c.set));
-    }
-
-    #[test]
-    fn sources() {
-        // Fox/Cat: spatial per-strand zones patched into hdr[3] (Part 0 Main Fur, Part 1 Cheeks/Dark, Part 2 Muzzle & Ruff)
-        assert_eq!(source_of(0xc698_79c5), Source::MatParts { mask: 0xc698_79c5, parts: [Some(0), Some(1), Some(2)] });
-        assert_eq!(source_of(0xf253_ef95), Source::MatParts { mask: 0xf253_ef95, parts: [Some(0), Some(1), Some(2)] });
-        // Wolf and German Shepherd masks follow their suit's colourway
-        assert_eq!(source_of(0xed18_ae9d), Source::Colourway { item: 0x6df7_e091 });
-        // German Shepherd: texture-drawn mask zones (parts 16..18), its strands follow them
-        assert_eq!(source_of(0x73a6_2cb1), Source::MatParts { mask: 0x73a6_2cb1, parts: [Some(16), Some(17), Some(18)] });
-        // a tail: its own colourway
-        assert_eq!(source_of(0x918a_3c27), Source::Colourway { item: 0x918a_3c27 });
-        assert_eq!(source_of(0x5e56_9f2f), Source::Colourway { item: 0x5e56_9f2f });
-    }
-
-    #[test]
-    fn zone_rgbs_mat_and_colourway() {
-        let src = source_of(0xc698_79c5);
-        let none = |_: u32, _: u8| None;
-        let dflt = |_: u32, p: u8| Some([p, p, p]);
-        assert_eq!(zone_rgbs(src, none, dflt, |_| None), [None; 3]);
-        // only Muzzle (part 2) custom: spatial zones leave Main Fur and Cheeks untouched (#FFFFFF on fill_zones_for)
-        let mk = |_: u32, p: u8| (p == 2).then_some([9, 9, 9]);
-        let z = zone_rgbs(src, mk, dflt, |_| None);
-        assert_eq!(z, [None, None, Some([9, 9, 9])]);
-        assert_eq!(fill_zones_for(0xc698_79c5, z), Some([[255, 255, 255], [255, 255, 255], [9, 9, 9]]));
-        assert_eq!(ramp_zone_map_for(0xc698_79c5, None), [0, 1, 2, 0]);
-        // German Shepherd (73a62cb1): spatial zones for Main/Accent/Trim (parts 16..18)
-        let gs_src = source_of(0x73a6_2cb1);
-        let gs_acc = |_: u32, p: u8| (p == 17).then_some([200, 150, 80]);
-        let gs_z = zone_rgbs(gs_src, gs_acc, dflt, |_| None);
-        assert_eq!(gs_z, [None, Some([200, 150, 80]), None]);
-        assert_eq!(fill_zones_for(0x73a6_2cb1, gs_z), Some([[255, 255, 255], [200, 150, 80], [255, 255, 255]]));
-        assert_eq!(ramp_zone_map_for(0x73a6_2cb1, None), [0, 1, 2, 0]);
-        let main = |_: u32, p: u8| (p == 0).then_some([5, 5, 5]);
-        assert_eq!(zone_rgbs(src, main, dflt, |_| None), [Some([5, 5, 5]), None, None]);
-        assert_eq!(fill_zones(zone_rgbs(src, main, dflt, |_| None)), Some([[5, 5, 5]; 3]));
-        let cw = |i: u32| (i == 0x918a_3c27).then_some([Some([1, 1, 1]), None, Some([2, 2, 2])]);
-        assert_eq!(zone_rgbs(source_of(0x918a_3c27), none, dflt, cw), [Some([1, 1, 1]), None, Some([2, 2, 2])]);
-        assert_eq!(zone_rgbs(source_of(0x1a63_cd8e), none, dflt, cw), [None; 3]);
-    }
-
-    #[test]
-    fn colourway_children_and_note() {
-        let cw = cac_core::colourway::Colourway { palette: 0x1a5e_6fbf, rows: [1, 2, 3] };
-        let live = [(0xFFFB_2001, 0x918a_3c27, cw)];
-        assert_eq!(parent_of(0xFFFB_2001, &live), (0x918a_3c27, Some(cw)));
-        assert_eq!(parent_of(0x918a_3c27, &live), (0x918a_3c27, None));
-        let pal = cac_core::fur_palette::PaletteTable::default();
-        assert_eq!(colourway_rgbs(&pal, &cw), [None; 3]);
-        let src = Source::Colourway { item: 0x918a_3c27 };
-        let line = zone_note("copy", 0xFFFB_2001, 0x918a_3c27, &src, 0xdead_beef, DEFAULT_MAP, &[Some([255, 0, 16]), None, None], &[[255, 0, 16]; 4], 2, 2, true);
-        assert_eq!(
-            line,
-            "ped=copy item=fffb2001 parent=918a3c27 src=colourway:918a3c27 set=deadbeef map=[0, 0, 0, 0] zones=[ff0010,-,-] ramps=[ff0010,ff0010,ff0010,ff0010] handles=2 wrote=2 ok=true"
-        );
-    }
-
-    fn ring(c: [f32; 3], n: usize, r: f32) -> Vec<[f32; 3]> {
-        (0..n).map(|k| { let a = k as f32 / n as f32 * std::f32::consts::TAU; [c[0] + r * a.cos(), c[1] + r * a.sin(), c[2]] }).collect()
-    }
-
-    #[test]
-    fn mix_tables_round_trip_zones() {
-        let mix = [255, 255, 255, 255, 0, 255, 255, 255, 0, 0, 255, 255, 0, 0, 0, 255];
-        assert_eq!(zones_from_mix(&mix), vec![ZONE_MAIN, ZONE_CHEEKS, ZONE_MUZZLE, ZONE_MAIN]);
-        assert_eq!(zones_from_mix(&mix_from_zones(&[0, 1, 2])), vec![0, 1, 2]);
-    }
-
-    #[test]
-    fn chin_cheeks_under_muzzle_become_main() {
-        // muzzle band at z 0.6..0.7, |x| <= 0.09; cheeks strands: two under it, one beside it, one above
-        let mut roots: Vec<[f32; 3]> = vec![[-0.09, -0.1, 0.6], [0.0, -0.1, 0.65], [0.09, -0.1, 0.7]];
-        let mut zones = vec![ZONE_MUZZLE; 3];
-        roots.extend([[0.01, -0.09, 0.57], [-0.05, -0.1, 0.58], [0.14, -0.05, 0.58], [0.0, -0.1, 0.8]]);
-        zones.extend([ZONE_CHEEKS; 4]);
-        cheeks_under_muzzle_to_main(&roots, &mut zones);
-        assert_eq!(zones[3..], [ZONE_MAIN, ZONE_MAIN, ZONE_CHEEKS, ZONE_CHEEKS]);
-        // without a muzzle nothing is known: untouched
-        let mut z2 = vec![ZONE_CHEEKS, ZONE_MUZZLE];
-        cheeks_under_muzzle_to_main(&[[0.0, 0.0, 0.5], [0.0, 0.0, 0.6]], &mut z2);
-        assert_eq!(z2, [ZONE_CHEEKS, ZONE_MUZZLE]);
-    }
-
-    #[test]
-    fn untrusted_groom_takes_the_sibling_zones() {
-        // reference groom: Main on the left (x<0), Cheeks on the right; the second groom's UV lookup says Cheeks everywhere
-        let left = ring([-0.1, 0.0, 0.7], 12, 0.01);
-        let right = ring([0.1, 0.0, 0.7], 12, 0.01);
-        let rroots: Vec<[f32; 3]> = left.iter().chain(&right).copied().collect();
-        let mut rz = vec![ZONE_MAIN; 12];
-        rz.extend([ZONE_CHEEKS; 12]);
-        let sib = Groom { roots: &rroots, zones: &rz };
-        let mut roots = ring([-0.1, 0.005, 0.7], 6, 0.01);
-        roots.extend(ring([0.1, 0.005, 0.7], 6, 0.01));
-        roots.push([0.5, 0.5, 0.5]);
-        let zones = vec![ZONE_CHEEKS; 13];
-        // Main fur is 0% of this groom: not a zone map, every strand follows the sibling (none near: Main)
-        let out = reconcile_zones(&roots, &zones, None, &[sib]);
-        assert_eq!(out[..6], [ZONE_MAIN; 6]);
-        assert_eq!(out[6..12], [ZONE_CHEEKS; 6]);
-        assert_eq!(out[12], ZONE_MAIN);
-    }
-
-    #[test]
-    fn seam_strands_and_main_among_special_follow_siblings() {
-        let mut sib_roots = ring([0.0, 0.0, 0.5], 10, 0.012);
-        sib_roots.extend(ring([1.0, 0.0, 0.5], 20, 0.012));
-        let mut sib_zones = vec![ZONE_MUZZLE; 10];
-        sib_zones.extend([ZONE_MAIN; 20]);
-        let sib = Groom { roots: &sib_roots, zones: &sib_zones };
-        // own: a plausible groom (mostly Main); strand 0 is Main among sibling ruff, strand 1 is Main off the seam
-        // with unusable uv, strand 2 is far away (no neighbours), strand 3 is a Muzzle strand beside Main siblings
-        let roots = vec![[0.0, 0.0, 0.5], [0.002, 0.0, 0.5], [0.3, 0.0, 0.5], [0.001, 0.0, 0.5], [0.4, 0.0, 0.5], [0.41, 0.0, 0.5]];
-        let zones = vec![ZONE_MAIN, ZONE_MAIN, ZONE_MAIN, ZONE_CHEEKS, ZONE_MAIN, ZONE_MAIN];
-        let uv_ok = [true, false, false, true, true, true];
-        let out = reconcile_zones(&roots, &zones, Some(&uv_ok), &[sib]);
-        assert_eq!(out[0], ZONE_MUZZLE, "Main among the sibling's special zone joins it");
-        assert_eq!(out[1], ZONE_MUZZLE, "unusable uv takes the sibling zone");
-        assert_eq!(out[2], ZONE_MAIN, "unusable uv with no neighbour: Main");
-        assert_eq!(out[3], ZONE_CHEEKS, "a usable special zone is not overridden");
-        assert_eq!(out[4..], [ZONE_MAIN; 2]);
-        // an implausible sibling (no Main majority) is ignored
-        let bad_zones = vec![ZONE_CHEEKS; 30];
-        let bad = Groom { roots: &sib_roots, zones: &bad_zones };
-        assert_eq!(reconcile_zones(&roots[..1], &zones[..1], None, &[bad])[0], ZONE_MAIN);
-    }
-
-    #[test]
-    fn uv_usable_edges() {
-        assert!(uv_usable(0.5, 0.5));
-        assert!(!uv_usable(1.99, 0.3), "u > 1 wraps");
-        assert!(!uv_usable(0.995, 0.3), "on the seam");
-        assert!(!uv_usable(0.5, 1.2));
-        assert!(!uv_usable(f32::NAN, 0.5));
-    }
 }

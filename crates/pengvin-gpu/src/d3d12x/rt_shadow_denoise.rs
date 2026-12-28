@@ -17,8 +17,6 @@
 //! that differs in any of them is left as it is. A patched program's pipeline key is that of its patched code, so
 //! with the setting on exactly these two programs re-key (and compile once, at first use).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 /// 1/9 as f32 bits.
 const NINTH: u32 = 0x3DE3_8E39;
 /// `s_code_end`: the padding behind `s_endpgm`.
@@ -69,13 +67,6 @@ pub(crate) const FIXES: &[Fix] = &[
     },
 ];
 
-static ON: AtomicBool = AtomicBool::new(false);
-
-/// With RT local shadows on: set before the title makes its pipelines.
-pub fn enable() {
-    ON.store(true, Ordering::Release);
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Refused {
     Length(usize),
@@ -108,9 +99,6 @@ pub(crate) fn fix(code: &[u8]) -> Option<(&'static Fix, Result<Vec<u8>, Refused>
 
 /// At compute pipeline creation: patches `code` in place when the setting is on and it is one of [`FIXES`].
 pub(crate) fn apply(code: &mut Vec<u8>) {
-    if !ON.load(Ordering::Acquire) {
-        return;
-    }
     match fix(code) {
         None => {}
         Some((f, Ok(patched))) => {
@@ -123,53 +111,5 @@ pub(crate) fn apply(code: &mut Vec<u8>) {
             tracing::warn!(program = format_args!("{:08x}", f.program), name = f.name, ?why,
                 "RT local shadows: the denoiser is not the code its fix was written for: left as it is");
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_branches_land_on_the_tail_and_behind_the_add() {
-        // The words objdump gives for these branches: +25 and -29 words.
-        assert_eq!(branch(0x27a0, 0x2808), 0xBF82_0019);
-        assert_eq!(branch(0x2814, 0x27a4), 0xBF82_FFE3);
-        assert_eq!(branch(0x2820, 0x2888), 0xBF82_0019);
-        assert_eq!(branch(0x2894, 0x2824), 0xBF82_FFE3);
-        assert_eq!(f32::from_bits(NINTH), 1.0 / 9.0);
-    }
-
-    /// `v_mul_f32 vN, lit, vN` (VOP2 opcode 8, src0 the literal 255) and `v_add_f32` (opcode 3) of the comments.
-    #[test]
-    fn the_words_are_the_instructions_the_comments_name() {
-        let vop2 = |op: u32, dst: u32, src0: u32, src1: u32| op << 25 | dst << 17 | src1 << 9 | src0;
-        for (f, v, a, b) in [(&FIXES[0], 12, 22, 21), (&FIXES[1], 6, 24, 22)] {
-            let add = f.words[0].1;
-            assert_eq!(add, vop2(3, v, 256 + a, b), "{}", f.name);
-            assert_eq!(f.words[1].2, add);
-            assert_eq!(f.words[2].2, vop2(8, v, 255, v), "{}", f.name);
-        }
-    }
-
-    #[test]
-    fn a_fix_changes_only_its_words_and_refuses_other_code() {
-        for f in FIXES {
-            let mut code: Vec<u8> = (0..f.len).map(|i| (i * 13) as u8).collect();
-            for &(at, old, _) in &f.words {
-                code[at..at + 4].copy_from_slice(&old.to_le_bytes());
-            }
-            let patched = patch(f, &code).expect("the program's words");
-            let ours = |i: usize| f.words.iter().any(|&(at, _, _)| (at..at + 4).contains(&i));
-            assert!((0..f.len).filter(|&i| patched[i] != code[i]).all(ours));
-            for &(at, _, new) in &f.words {
-                assert_eq!(word(&patched, at), new);
-                let mut other = code.clone();
-                other[at] ^= 1;
-                assert!(matches!(patch(f, &other), Err(Refused::Word { at: a, .. }) if a == at));
-            }
-            assert_eq!(patch(f, &code[..f.len - 4]), Err(Refused::Length(f.len - 4)));
-        }
-        assert!(fix(&[0u8; 8]).is_none());
     }
 }

@@ -1,16 +1,24 @@
 //! `pengvin fg-replay`: offline deterministic A/B comparison of Vulkan frame generation backends
 //! (Intel XeFG, NVIDIA DLSS-G Full/Lite) on identical captured `.pvfg` gameplay frames.
 
-use std::io::Write;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use pengvin_gpu::settings::Settings as GpuSettings;
 use pengvin_gpu::vk::context::VkContext;
-use pengvin_gpu::vk::dlssg::capture::{FileHeader, Reader};
-use pengvin_gpu::vk::dlssg::replay::{BackendReport, BackendSpec, diff_heatmap_rgba, run_backend};
+use pengvin_gpu::vk::dlssg::capture::{CapturedFrame, FileHeader, Reader};
+use pengvin_gpu::vk::dlssg::replay::{BackendReport, BackendSpec, run_backend};
 use pengvin_gpu::vk::dlssg::{self, Mode, Shown};
+
+use crate::replay::Export;
+use crate::run::driver::{Driver, FrameGenerationKernels, gpus};
+use crate::run::plan::nvxrt_env;
+use crate::run::spec::driver_variable;
+use crate::settings::Settings;
 
 #[derive(Parser, Debug)]
 pub struct Args {
@@ -19,9 +27,12 @@ pub struct Args {
     /// Comma-separated list of backends to compare (e.g. `xefg:2,dlssg:2,dlssg-lite:2,dlssg:3`).
     #[arg(long, default_value = "xefg:2,dlssg:2")]
     pub backends: String,
-    /// Step stride through the captured frames (`1` = normal replay, `2` = feed even frames to 2x FG and score against real odd ground-truth frames).
+    /// Use every Nth input frame. Set N to the multiplier to compare against the skipped frames.
     #[arg(long, default_value_t = 1)]
     pub stride: usize,
+    /// Compare a rectangle against held-out frames at each phase (stride must match the multiplier).
+    #[arg(long, value_name = "X,Y,WIDTH,HEIGHT")]
+    pub region: Option<String>,
     /// Output directory for `report.json`, sample PNGs, and optional MP4 comparison videos.
     #[arg(long)]
     pub out: Option<PathBuf>,
@@ -40,112 +51,49 @@ pub struct Args {
     pub fps: Option<f64>,
 }
 
-fn configure_vulkan_env(settings: &crate::settings::Settings) {
-    let dlssg_dir = settings.paths.dlssg();
-    let nvxrt = dlssg_dir.join("nvxrt");
-    if nvxrt.is_dir() {
-        let mut paths = vec![nvxrt];
-        if let Some(prev) = std::env::var_os("VK_ADD_LAYER_PATH") {
-            paths.extend(std::env::split_paths(&prev));
+fn replay_vulkan(
+    settings: &Settings,
+    driver: &Driver,
+    dlssg_modes: &[Mode],
+    inherited: impl Iterator<Item = (OsString, OsString)>,
+) -> Result<(GpuSettings, BTreeMap<String, Option<OsString>>)> {
+    if let Some(problem) = driver.problem(settings) {
+        bail!(problem);
+    }
+    let mut gpu = GpuSettings::for_tools();
+    gpu.card = settings.driver.gpu;
+    let mut env = BTreeMap::new();
+    let mut layer_path = None;
+    for (key, value) in inherited {
+        if key == "VK_ADD_LAYER_PATH" {
+            layer_path = Some(value);
+        } else if let Some(key) = key.to_str().filter(|key| driver_variable(key)) {
+            env.insert(key.to_owned(), None);
         }
-        if let Ok(joined) = std::env::join_paths(paths) {
-            // SAFETY: called before Vulkan or worker threads start.
-            unsafe { std::env::set_var("VK_ADD_LAYER_PATH", joined) };
+    }
+    let folder = settings.paths.dlssg();
+    if !dlssg_modes.is_empty() && folder.is_dir() {
+        let use_nvxrt = driver.frame_generation_kernels(settings, &gpus()) == FrameGenerationKernels::Nvxrt;
+        let layer = folder.join(dlssg::LAYER_FOLDER);
+        if use_nvxrt && layer.is_dir() {
+            let mut paths = vec![layer];
+            if let Some(prev) = layer_path {
+                paths.extend(std::env::split_paths(&prev));
+            }
+            if let Ok(joined) = std::env::join_paths(paths) {
+                env.insert("VK_ADD_LAYER_PATH".to_owned(), Some(joined));
+            }
+            env.extend(nvxrt_env(settings).into_iter().map(|(key, value)| (key, Some(value.into()))));
         }
-        let cache = crate::setup::dlssg_cache(settings);
-        // SAFETY: called before Vulkan or worker threads start.
-        unsafe { std::env::set_var("NVXRT_CACHE", cache) };
+        gpu.dlssg = Some(dlssg::Asked { use_nvxrt, mode: Mode::Full, shown: Shown::new(6).unwrap(), folder });
     }
-}
-
-struct FfmpegPipe {
-    child: std::process::Child,
-    stdin: Option<std::process::ChildStdin>,
-}
-
-impl FfmpegPipe {
-    fn spawn(out_mp4: &Path, width: u32, height: u32, fps: f64) -> Result<Self> {
-        let fps_str = format!("{fps:.3}");
-        let mut child = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-loglevel",
-                "error",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgba",
-                "-s",
-                &format!("{width}x{height}"),
-                "-r",
-                &fps_str,
-                "-i",
-                "-",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "fast",
-                "-crf",
-                "14",
-                "-pix_fmt",
-                "yuv420p",
-            ])
-            .arg(out_mp4)
-            .stdin(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("failed to start ffmpeg for {}", out_mp4.display()))?;
-        let stdin = child.stdin.take();
-        Ok(Self { child, stdin })
+    for (key, value) in driver.env(settings) {
+        env.insert(key, Some(value.into()));
     }
-
-    fn write_frame(&mut self, rgba: &[u8]) -> Result<()> {
-        if let Some(stdin) = &mut self.stdin {
-            stdin.write_all(rgba).context("writing frame to ffmpeg")?;
-        }
-        Ok(())
+    if gpu.dlssg.as_ref().is_some_and(|asked| asked.use_nvxrt) {
+        env.remove("NVK_EXPERIMENTAL");
     }
-
-    fn finish(mut self) -> Result<()> {
-        drop(self.stdin.take());
-        let status = self.child.wait().context("waiting for ffmpeg")?;
-        if !status.success() {
-            bail!("ffmpeg exited with {status}");
-        }
-        Ok(())
-    }
-}
-
-fn save_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
-    let mut child = Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-loglevel",
-            "error",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "-s",
-            &format!("{width}x{height}"),
-            "-i",
-            "-",
-            "-vf",
-            "format=rgb24",
-            "-frames:v",
-            "1",
-        ])
-        .arg(path)
-        .stdin(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("failed to start ffmpeg for {}", path.display()))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(rgba).context("writing PNG frame to ffmpeg")?;
-    }
-    let status = child.wait()?;
-    if !status.success() {
-        bail!("ffmpeg PNG export exited with {status}");
-    }
-    Ok(())
+    Ok((gpu, env))
 }
 
 fn build_side_by_side_video(out_dir: &Path, a: &BackendSpec, b: &BackendSpec, fps: f64) -> Result<PathBuf> {
@@ -202,32 +150,6 @@ fn build_side_by_side_video(out_dir: &Path, a: &BackendSpec, b: &BackendSpec, fp
     Ok(out)
 }
 
-fn compute_vmaf_ffmpeg(gen_mp4: &Path, gt_mp4: &Path) -> Option<f64> {
-    let output = Command::new("ffmpeg")
-        .args(["-hide_banner", "-i"])
-        .arg(gen_mp4)
-        .arg("-i")
-        .arg(gt_mp4)
-        .args(["-lavfi", "libvmaf=log_fmt=json:log_path=-", "-f", "null", "-"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    for line in stderr.lines().rev() {
-        if let Some(pos) = line.find("VMAF score:") {
-            let rest = line[pos + "VMAF score:".len()..].trim();
-            if let Ok(val) = rest.split_whitespace().next().unwrap_or("").parse::<f64>()
-                && val.is_finite()
-            {
-                return Some(val);
-            }
-        }
-    }
-    None
-}
-
 fn print_summary(header: &FileHeader, stride: usize, reports: &[(BackendReport, Option<f64>)]) {
     println!(
         "\nFG Replay Summary ({}x{}, render {}x{}, {} captured frames, stride {}):",
@@ -259,6 +181,56 @@ fn print_summary(header: &FileHeader, stride: usize, reports: &[(BackendReport, 
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Region {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+}
+
+impl Region {
+    fn parse(value: &str, width: u32, height: u32) -> Result<Self> {
+        let coords = value.split(',').map(|s| s.trim().parse::<usize>()).collect::<Result<Vec<_>, _>>()?;
+        let [x, y, w, h] = coords[..] else { bail!("--region expects X,Y,WIDTH,HEIGHT") };
+        if w == 0 || h == 0 || x.saturating_add(w) > width as usize || y.saturating_add(h) > height as usize {
+            bail!("--region must be nonempty and inside {width}x{height}");
+        }
+        Ok(Self { x, y, width: w, height: h })
+    }
+
+    fn mae(self, width: u32, a: &[u8], b: &[u8]) -> f64 {
+        let mut sum = 0u64;
+        for y in self.y..self.y + self.height {
+            let start = 4 * (y * width as usize + self.x);
+            for i in (start..start + self.width * 4).step_by(4) {
+                for c in 0..3 {
+                    sum += u64::from(a[i + c].abs_diff(b[i + c]));
+                }
+            }
+        }
+        sum as f64 / (self.width * self.height * 3) as f64
+    }
+}
+
+fn visual_output(
+    header: &FileHeader,
+    frames: &[CapturedFrame],
+    stride: usize,
+    video: bool,
+) -> (Option<usize>, bool) {
+    if !dlssg::replay::supports_sdr_output(header) {
+        eprintln!("Replay images and quality metrics require an SDR RGBA8 capture. Continuing with GPU timings.");
+        return (None, false);
+    }
+    let sample_step = dlssg::replay::sample_step(frames, stride);
+    if sample_step.is_none() {
+        eprintln!("No continuous frame interval at this stride. Continuing replay without sample PNGs.");
+    }
+    // A stride-one video includes the real frames even when every pair resets.
+    (sample_step, video && (stride == 1 || sample_step.is_some()))
+}
+
 pub fn run(args: Args) -> Result<()> {
     let specs: Vec<BackendSpec> = args
         .backends
@@ -287,27 +259,40 @@ pub fn run(args: Args) -> Result<()> {
         args.capture.display()
     );
 
+    let region = args.region.as_deref().map(|r| Region::parse(r, header.width, header.height)).transpose()?;
+    if region.is_some() && specs.iter().any(|spec| spec.multiplier != args.stride) {
+        bail!("--region requires --stride equal to each backend's multiplier");
+    }
+    if region.is_some() && !dlssg::replay::supports_sdr_output(&header) {
+        bail!("Region metrics require an SDR RGBA8 capture. Use dev.fg_capture_sample for live HDR previews.");
+    }
     let resolved = crate::settings::resolve(None, None, &[]).map_err(|e| anyhow::anyhow!("{e}"))?;
     let settings = &resolved.settings;
-    configure_vulkan_env(settings);
 
     let need_xefg = specs.iter().any(|s| s.mode == Mode::Xefg);
-    let need_dlssg = specs.iter().any(|s| matches!(s.mode, Mode::Full | Mode::Lite));
+    let dlssg_modes: Vec<Mode> = specs.iter().map(|s| s.mode).filter(|m| matches!(m, Mode::Full | Mode::Lite)).collect();
     let need_apex = specs.iter().any(|s| s.mode == Mode::Apex);
 
     let xefg_dir = settings.paths.xefg();
-    let dlssg_dir = settings.paths.dlssg();
     let apex_dir = settings.paths.apex_nr();
 
-    let mut gpu = pengvin_gpu::settings::Settings::for_tools();
+    let driver = Driver::choose(settings, &gpus());
+    let (mut gpu, env) = replay_vulkan(settings, &driver, &dlssg_modes, std::env::vars_os())?;
+    for (key, value) in env {
+        // SAFETY: replay defers the log writer and has not started Vulkan or worker threads.
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+    crate::logging::start_writer();
     if need_xefg && xefg_dir.is_dir() {
         gpu.xefg = Some(dlssg::xefg::Asked { folder: xefg_dir.clone(), enabled: false, shown: Shown::new(6).unwrap() });
     }
-    if need_dlssg && dlssg_dir.is_dir() {
-        gpu.dlssg = Some(dlssg::Asked { mode: Mode::Full, shown: Shown::new(6).unwrap(), folder: dlssg_dir.clone() });
-    }
     if need_apex && apex_dir.is_dir() {
-        gpu.apex_nr = Some(dlssg::Asked { mode: Mode::Apex, shown: Shown::new(6).unwrap(), folder: apex_dir.clone() });
+        gpu.apex_nr = Some(dlssg::Asked { use_nvxrt: false, mode: Mode::Apex, shown: Shown::new(6).unwrap(), folder: apex_dir.clone() });
     }
     pengvin_gpu::settings::install(gpu);
 
@@ -344,13 +329,10 @@ pub fn run(args: Args) -> Result<()> {
 
     let ctx = VkContext::global().map_err(|e| anyhow::anyhow!("VkContext::global: {e}"))?;
     let out_dir = args.out.clone().unwrap_or_else(|| args.capture.with_extension("replay"));
-    std::fs::create_dir_all(&out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
-    let frames_dir = out_dir.join("frames");
-    std::fs::create_dir_all(&frames_dir)?;
-
-    let sample_step = (frames.len() / args.stride.max(1)) / 2;
+    let (sample_step, write_video) = visual_output(&header, &frames, args.stride, args.video);
+    let mut region_errors = Vec::new();
+    let mut export = Export::new(&out_dir, [header.width, header.height], write_video, sample_step)?;
     let mut reports = Vec::new();
-    let mut saved_gt_png = false;
 
     let source_fps = args
         .source_fps
@@ -372,74 +354,56 @@ pub fn run(args: Args) -> Result<()> {
 
     for &spec in &specs {
         let vid_fps = backend_fps(spec);
-        if args.video {
+        if write_video {
             println!("Replaying {} (video {:.2} fps, speed {:.2}x) ...", spec.display_name(), vid_fps, speed);
         } else {
             println!("Replaying {} ...", spec.display_name());
         }
-        let mp4_path = out_dir.join(format!("{}.mp4", spec.label()));
-        let want_vmaf = args.stride == spec.multiplier && args.stride >= 2;
-        let mut pipe = if args.video || want_vmaf {
-            Some(FfmpegPipe::spawn(&mp4_path, header.width, header.height, vid_fps)?)
-        } else {
-            None
-        };
-        let gt_mp4_path = out_dir.join(format!("ground_truth_{}x.mp4", spec.multiplier));
-        let mut gt_pipe = if want_vmaf {
-            Some(FfmpegPipe::spawn(&gt_mp4_path, header.width, header.height, vid_fps)?)
-        } else {
-            None
-        };
+        let label = spec.label();
+        let paired = sample_step.is_some() && args.stride == spec.multiplier && args.stride >= 2;
+        let mut video = (write_video || paired).then(|| export.video(&label, vid_fps)).transpose()?;
+        let mut reference = paired
+            .then(|| export.video(&format!("ground_truth_{}x", spec.multiplier), vid_fps))
+            .transpose()?;
+        let mut sampled = false;
         let report = run_backend(ctx, &header, &frames, spec, args.stride, |step| {
-            if want_vmaf {
-                if let (Some(p), Some(gp)) = (&mut pipe, &mut gt_pipe) {
-                    for (gen_img, gt_img) in step.generated_rgba.iter().zip(step.ground_truth_rgba.iter()) {
-                        p.write_frame(gen_img).map_err(|e| e.to_string())?;
-                        gp.write_frame(gt_img).map_err(|e| e.to_string())?;
+            if let Some(video) = &mut video {
+                if let Some(reference) = &mut reference {
+                    for (frame, real) in step.generated_rgba.iter().zip(step.ground_truth_rgba) {
+                        video.frame(frame)?;
+                        reference.frame(real)?;
                     }
-                }
-            } else if let Some(p) = &mut pipe {
-                for gen_img in step.generated_rgba {
-                    p.write_frame(gen_img).map_err(|e| e.to_string())?;
-                }
-                if args.stride == 1 {
-                    p.write_frame(step.real_rgba).map_err(|e| e.to_string())?;
+                } else {
+                    for frame in step.generated_rgba {
+                        video.frame(frame)?;
+                    }
+                    if args.stride == 1 {
+                        video.frame(step.real_rgba)?;
+                    }
                 }
             }
-            if step.step == sample_step
-                && let Some(gen0) = step.generated_rgba.first()
-            {
-                let png = frames_dir.join(format!("{}_step{:04}.png", spec.label(), step.step));
-                let _ = save_rgba_png(&png, header.width, header.height, gen0);
-                if let Some(gt) = step.ground_truth_rgba.first() {
-                    let heatmap = diff_heatmap_rgba(gen0, gt);
-                    let hm_png = frames_dir.join(format!("{}_step{:04}_heatmap.png", spec.label(), step.step));
-                    let _ = save_rgba_png(&hm_png, header.width, header.height, &heatmap);
-                    if !saved_gt_png {
-                        let gt_png = frames_dir.join(format!("ground_truth_step{:04}.png", step.step));
-                        let _ = save_rgba_png(&gt_png, header.width, header.height, gt);
-                        saved_gt_png = true;
-                    }
+            for (index, pixels) in step.generated_rgba.iter().enumerate() {
+                let reference = step.ground_truth_rgba.get(index).copied();
+                if let (Some(region), Some(gt)) = (region, reference) {
+                    let source = &frames[step.capture_index - args.stride + 1 + index];
+                    region_errors.push(serde_json::json!({
+                        "backend": label, "step": step.step, "phase": index + 1,
+                        "reference_frame": source.meta.title_frame,
+                        "mae": region.mae(header.width, pixels, gt),
+                    }));
                 }
+                sampled |= Some(step.step) == sample_step;
+                export.sample(step.step, index, &label, pixels, reference.map(|gt| ("ground_truth", gt)))?;
             }
             Ok(())
         })
         .map_err(anyhow::Error::msg)?;
-        if let Some(p) = pipe {
-            p.finish()?;
+        if let Some(sample_step) = sample_step && !sampled {
+            eprintln!("{label} generated no sample at step {sample_step}.");
         }
-        if let Some(gp) = gt_pipe {
-            gp.finish()?;
-        }
-        let vmaf = if want_vmaf && mp4_path.is_file() && gt_mp4_path.is_file() {
-            let score = compute_vmaf_ffmpeg(&mp4_path, &gt_mp4_path);
-            if !args.video {
-                let _ = std::fs::remove_file(&mp4_path);
-                let _ = std::fs::remove_file(&gt_mp4_path);
-            }
-            score
-        } else {
-            None
+        let vmaf = match video {
+            Some(video) => video.score(reference.as_mut())?,
+            None => None,
         };
         reports.push((report, vmaf));
     }
@@ -479,12 +443,16 @@ pub fn run(args: Args) -> Result<()> {
             "motion_size": header.motion_size,
             "frame_count": header.frame_count,
             "stride": args.stride,
+            "sample_step": sample_step,
+            "sample_directory": export.frames.as_deref().and_then(Path::file_name).and_then(|name| name.to_str()),
             "backends": json_reports,
+            "region": args.region,
+            "region_errors": region_errors,
         }))?,
     )?;
     println!("\nReport written to {}", report_path.display());
 
-    if args.video && specs.len() >= 2 {
+    if write_video && specs.len() >= 2 {
         let cmp_fps = backend_fps(specs[0]).max(backend_fps(specs[1]));
         let cmp = build_side_by_side_video(&out_dir, &specs[0], &specs[1], cmp_fps)?;
         println!("Side-by-side video: {} ({:.2} fps)", cmp.display(), cmp_fps);

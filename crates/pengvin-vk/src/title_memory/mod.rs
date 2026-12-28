@@ -1,8 +1,5 @@
 use std::fmt;
 
-pub(crate) mod physical;
-pub(crate) mod resident;
-
 pub(crate) const WINDOW_BYTES: usize = 1 << 37;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

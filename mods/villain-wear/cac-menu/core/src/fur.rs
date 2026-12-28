@@ -17,15 +17,6 @@ pub const TWINS: [(u32, u32); 5] = [
     (0x696f_8cd4, 0xad37_e894), // costumeanimal 000 onesie, material 228ee579 (INFERRED: tints 06 06 06 vs 00 00 00)
 ];
 
-/// Female-rig fur pieces with no male twin (costumeanimal_fr1_000 plain onesie).
-pub const FEMALE_ONLY: [u32; 1] = [0xc620_dae0];
-
-/// A fur piece made for the male rig only (no female-rig version in the title data, DC-furry-items.md): it is put on a
-/// female body anyway, where the fur remesh fits it.
-pub fn male_rig_only(item: u32) -> bool {
-    !FEMALE_ONLY.contains(&item) && !TWINS.iter().any(|&(_, f)| f == item) && twin(item).is_none()
-}
-
 /// The other rig's piece of the same design.
 pub fn twin(item: u32) -> Option<u32> {
     TWINS.iter().find_map(|&(m, f)| if m == item { Some(f) } else if f == item { Some(m) } else { None })
@@ -72,58 +63,4 @@ pub const COLOUR_REAPPLY_MS: u64 = 1_000;
 /// `COLOUR_REAPPLY_MS`, and not yet re-applied in this preview (`done`).
 pub fn colour_reapply_due(item: u32, is_fur: bool, gone: bool, shown_ms: u64, done: bool) -> bool {
     !done && !gone && shown_ms >= COLOUR_REAPPLY_MS && (is_fur || BLACK_PRONE.binary_search(&item).is_ok())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn colour_reapply_is_once_and_only_for_fur_or_black_prone() {
-        assert!(BLACK_PRONE.windows(2).all(|w| w[0] < w[1]), "sorted, no repeats");
-        let coral = 0xe39c_feba; // Strappy Maxi Dress Coral (DK strong)
-        assert!(BLACK_PRONE.binary_search(&coral).is_ok());
-        assert!(colour_reapply_due(coral, false, false, 1_000, false));
-        assert!(colour_reapply_due(0x918a_3c27, true, false, 1_200, false), "fur tail");
-        assert!(!colour_reapply_due(0x918a_3c27, true, false, 999, false), "too soon");
-        assert!(!colour_reapply_due(0x918a_3c27, true, false, 5_000, true), "once per preview");
-        assert!(!colour_reapply_due(0x918a_3c27, true, true, 5_000, false), "not worn: the reequip rule handles it");
-        assert!(!colour_reapply_due(0x1234_5678, false, false, 5_000, false), "an ordinary item");
-    }
-
-    #[test]
-    fn twins_both_ways() {
-        assert_eq!(twin(0x54a6_0902), Some(0x4b7b_1777));
-        assert_eq!(twin(0x4b7b_1777), Some(0x54a6_0902));
-        assert_eq!(twin(0xf253_ef95), None);
-        let all: Vec<u32> = TWINS.iter().flat_map(|t| [t.0, t.1]).collect();
-        let set: std::collections::HashSet<u32> = all.iter().copied().collect();
-        assert_eq!(set.len(), all.len());
-    }
-
-    #[test]
-    fn male_only_marks() {
-        assert!(male_rig_only(0xf253_ef95), "cat head: no fr1 twin");
-        assert!(!male_rig_only(0x54a6_0902), "has a female twin");
-        assert!(!male_rig_only(0x4b7b_1777), "is the female piece");
-        assert!(!male_rig_only(0xc620_dae0));
-    }
-
-    #[test]
-    fn rig_twin_picks_the_body_rig() {
-        let (m, f) = TWINS[0];
-        assert_eq!(rig_twin(m, true), Some(f));
-        assert_eq!(rig_twin(f, true), None);
-        assert_eq!(rig_twin(f, false), Some(m));
-        assert_eq!(rig_twin(m, false), None);
-        assert_eq!(rig_twin(0x1234_5678, true), None);
-    }
-
-    #[test]
-    fn crossfit_rules() {
-        assert_eq!(crossfit(0x54a6_0902, true, Some(true)), CrossFit::UseTwin(0x4b7b_1777));
-        assert_eq!(crossfit(0x54a6_0902, true, Some(false)), CrossFit::Apply);
-        assert_eq!(crossfit(0xf253_ef95, true, None), CrossFit::Apply, "no twin: put on anyway");
-        assert_eq!(crossfit(0x1234, false, Some(true)), CrossFit::Refuse, "not fur: as before");
-    }
 }

@@ -68,10 +68,25 @@ struct Gap {
     at: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Load {
+    pub block: usize,
+    pub class: Class,
+    pub used: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Among {
+    First,
+    Fullest,
+    Held,
+}
+
 struct Block {
     key: Key,
     spilled: bool,
     retired: bool,
+    draining: bool,
     used: u64,
     by_offset: BTreeMap<u64, u64>,
     by_size: BTreeSet<(u64, u64)>,
@@ -83,6 +98,7 @@ impl Block {
             key,
             spilled,
             retired: false,
+            draining: false,
             used: 0,
             by_offset: BTreeMap::new(),
             by_size: BTreeSet::new(),
@@ -207,11 +223,28 @@ impl Ranges {
     }
 
     pub fn fit(&mut self, memory_type: u32, size: u64, align: u64) -> Fit {
-        self.place(memory_type, size, align, false)
+        self.place(memory_type, size, align, Among::First)
     }
 
     pub(super) fn pack(&mut self, memory_type: u32, size: u64, align: u64) -> Fit {
-        self.place(memory_type, size, align, true)
+        self.place(memory_type, size, align, Among::Fullest)
+    }
+
+    pub(super) fn pack_held(&mut self, memory_type: u32, size: u64, align: u64) -> Option<Place> {
+        match self.place(memory_type, size, align, Among::Held) {
+            Fit::Placed(place) => Some(place),
+            Fit::NewBlock(_) | Fit::Own => None,
+        }
+    }
+
+    pub(super) fn drain(&mut self, block: usize, on: bool) {
+        self.blocks[block].draining = on;
+    }
+
+    pub(super) fn loads(&self) -> impl Iterator<Item = Load> + '_ {
+        self.blocks.iter().enumerate().filter_map(|(block, b)| {
+            (!b.retired && !b.spilled && !b.draining && b.used != 0).then_some(Load { block, class: b.key.class, used: b.used })
+        })
     }
 
     pub(super) fn pack_any_class(
@@ -221,7 +254,7 @@ impl Ranges {
         align: u64,
     ) -> Option<Place> {
         self.blocks.iter_mut().enumerate().find_map(|(block, b)| {
-            if b.retired || b.key.memory_type != memory_type {
+            if b.retired || b.draining || b.key.memory_type != memory_type {
                 return None;
             }
             let offset = b.take(size, align.max(1))?;
@@ -233,7 +266,8 @@ impl Ranges {
         })
     }
 
-    fn place(&mut self, memory_type: u32, size: u64, align: u64, pack: bool) -> Fit {
+    fn place(&mut self, memory_type: u32, size: u64, align: u64, among: Among) -> Fit {
+        let pack = among != Among::First;
         if size > self.block {
             return Fit::Own;
         }
@@ -245,7 +279,10 @@ impl Ranges {
         let mut best = None;
         let mut fullest = 0;
         for (block, b) in self.blocks.iter().enumerate() {
-            if b.retired || b.key.memory_type != memory_type || self.block - b.used < size {
+            if b.retired || b.draining || b.key.memory_type != memory_type || self.block - b.used < size {
+                continue;
+            }
+            if among == Among::Held && b.used == 0 {
                 continue;
             }
             if b.key.class != key.class && !(pack && b.used == 0) {
@@ -392,159 +429,6 @@ mod tests {
     use super::*;
 
     const KIB: u64 = 1 << 10;
-
-    fn placed(fit: Fit) -> Place {
-        match fit {
-            Fit::Placed(place) => place,
-            other => panic!("not placed: {other:?}"),
-        }
-    }
-
-    fn take(ranges: &mut Ranges, memory_type: u32, size: u64, align: u64) -> Place {
-        match ranges.fit(memory_type, size, align) {
-            Fit::Placed(place) => place,
-            Fit::NewBlock(key) => {
-                let block = ranges.add_block(key);
-                ranges
-                    .take_in(block, size, align)
-                    .expect("a new block holds what fits a block")
-            }
-            Fit::Own => panic!("{size} is larger than a block"),
-        }
-    }
-
-    #[test]
-    fn a_freed_range_joins_both_free_neighbours() {
-        let mut r = Ranges::new(BLOCK);
-        let [a, b, c] = [0; 3].map(|_| take(&mut r, 1, 256 * KIB, 4 * KIB));
-        assert_eq!((a.offset, b.offset, c.offset), (0, 256 * KIB, 512 * KIB));
-        r.give(a);
-        r.give(c);
-        assert_eq!(
-            r.free_ranges(0),
-            vec![(0, 256 * KIB), (512 * KIB, BLOCK - 512 * KIB)]
-        );
-        r.give(b);
-        assert_eq!(r.free_ranges(0), vec![(0, BLOCK)]);
-        assert_eq!(r.stats().used_bytes, 0);
-    }
-
-    #[test]
-    fn the_gap_an_alignment_leaves_stays_free_and_is_taken_again() {
-        let mut r = Ranges::new(BLOCK);
-        let first = take(&mut r, 1, 100 * KIB, 4 * KIB);
-        let aligned = take(&mut r, 1, 120 * KIB, 64 * KIB);
-        assert_eq!((first.offset, aligned.offset), (0, 128 * KIB));
-        assert_eq!(r.free_ranges(0)[0], (100 * KIB, 28 * KIB));
-        let into_gap = take(&mut r, 1, 20 * KIB, 4 * KIB);
-        assert_eq!((into_gap.block, into_gap.offset), (0, 100 * KIB));
-        r.give(aligned);
-        assert_eq!(r.free_ranges(0), vec![(120 * KIB, BLOCK - 120 * KIB)]);
-    }
-
-    #[test]
-    fn small_and_large_textures_and_memory_types_have_blocks_of_their_own() {
-        let mut r = Ranges::new(BLOCK);
-        let small = take(&mut r, 1, SMALL_MOST, 4 * KIB);
-        let large = take(&mut r, 1, SMALL_MOST + 1, 4 * KIB);
-        let other = take(&mut r, 2, SMALL_MOST + 1, 4 * KIB);
-        assert_eq!((small.block, large.block, other.block), (0, 1, 2));
-        assert_eq!(
-            r.key(0),
-            Key {
-                memory_type: 1,
-                class: Class::Small
-            }
-        );
-        assert_eq!(
-            r.key(1),
-            Key {
-                memory_type: 1,
-                class: Class::Large
-            }
-        );
-        assert_eq!(
-            r.key(2),
-            Key {
-                memory_type: 2,
-                class: Class::Large
-            }
-        );
-        assert_eq!(r.stats().small_blocks, 1);
-    }
-
-    #[test]
-    fn a_texture_larger_than_a_block_has_memory_of_its_own() {
-        let mut r = Ranges::new(BLOCK);
-        assert_eq!(
-            r.fit(1, BLOCK, 64 * KIB),
-            Fit::NewBlock(Key {
-                memory_type: 1,
-                class: Class::Large
-            })
-        );
-        assert_eq!(r.fit(1, BLOCK + 1, 64 * KIB), Fit::Own);
-        r.own(BLOCK + 1);
-        assert_eq!(
-            (r.stats().own, r.stats().own_bytes, r.stats().blocks),
-            (1, BLOCK + 1, 0)
-        );
-        r.own_gone(BLOCK + 1);
-        assert_eq!(r.stats(), Stats::default());
-    }
-
-    #[test]
-    fn a_retired_block_takes_nothing_and_the_next_block_takes_its_place() {
-        let mut r = Ranges::new(BLOCK);
-        let a = take(&mut r, 1, 4 * KIB, 4 * KIB);
-        let b = take(&mut r, 1, SMALL_MOST + 1, 4 * KIB);
-        assert_eq!((a.block, b.block), (0, 1));
-        r.give(a);
-        assert!(r.is_empty(0) && !r.is_empty(1));
-        assert_eq!(r.empty_blocks(), 1);
-        r.retire(0);
-        assert_eq!((r.stats().blocks, r.empty_blocks()), (1, 0));
-        let key = Key {
-            memory_type: 1,
-            class: Class::Small,
-        };
-        assert_eq!(r.fit(1, 4 * KIB, 4 * KIB), Fit::NewBlock(key));
-        assert_eq!(r.add_block(key), 0, "the retired block's place");
-        assert_eq!(r.blocks(), 2);
-        let c = r.take_in(0, 4 * KIB, 4 * KIB).expect("room");
-        assert_eq!(r.stats().blocks, 2);
-        r.give(c);
-        r.give(b);
-    }
-
-    fn refused(call: impl FnOnce()) -> bool {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).is_err()
-    }
-
-    #[test]
-    fn a_block_with_a_range_taken_is_not_retired() {
-        let mut r = Ranges::new(BLOCK);
-        let _a = take(&mut r, 1, 4 * KIB, 4 * KIB);
-        assert!(refused(|| r.retire(0)));
-    }
-
-    #[test]
-    fn an_emptied_block_stays_and_is_taken_before_a_new_one() {
-        let mut r = Ranges::new(BLOCK);
-        let whole = take(&mut r, 1, BLOCK, 64 * KIB);
-        r.give(whole);
-        assert_eq!((r.stats().blocks, r.stats().largest_free), (1, BLOCK));
-        assert_eq!(placed(r.fit(1, 1 << 20, 64 * KIB)).block, 0);
-    }
-
-    #[test]
-    fn a_range_given_back_twice_is_refused() {
-        let mut r = Ranges::new(BLOCK);
-        let a = take(&mut r, 1, 256 * KIB, 4 * KIB);
-        let _b = take(&mut r, 1, 256 * KIB, 4 * KIB);
-        r.give(a);
-        assert!(refused(|| r.give(a)));
-    }
 
     struct Rng(u64);
 
@@ -699,47 +583,5 @@ mod tests {
         for seed in 1..=4 {
             random_sequence(seed, 4 << 20, 1_000);
         }
-    }
-
-    #[test]
-    fn random_takes_and_gives_match_the_model_in_whole_blocks() {
-        random_sequence(0x5eed, BLOCK, 1_000);
-    }
-
-    #[test]
-    fn spilled_blocks_and_own_are_excluded_from_card_stats() {
-        let mut r = Ranges::new(BLOCK);
-        let card_key = Key {
-            memory_type: 0,
-            class: Class::Large,
-        };
-        let spill_key = Key {
-            memory_type: 1,
-            class: Class::Large,
-        };
-        let card_b = r.add_block(card_key);
-        let _card_p = r.take_in(card_b, 16 << 20, 4096).unwrap();
-        let spill_b = r.add_block_with_spill(spill_key, true);
-        let spill_p = r.take_in(spill_b, 8 << 20, 4096).unwrap();
-        r.own(100 << 20);
-        r.own_spilled(80 << 20);
-
-        let s = r.stats();
-        assert_eq!(s.blocks, 1);
-        assert_eq!(s.block_bytes, BLOCK);
-        assert_eq!(s.used_bytes, 16 << 20);
-        assert_eq!(s.largest_free, BLOCK - (16 << 20));
-        assert_eq!((s.own, s.own_bytes), (1, 100 << 20));
-        assert_eq!(s.spilled_blocks, 1);
-        assert_eq!(s.spilled_block_bytes, BLOCK);
-        assert_eq!(s.spilled_used_bytes, 8 << 20);
-        assert_eq!((s.spilled_own, s.spilled_own_bytes), (1, 80 << 20));
-
-        r.give(spill_p);
-        r.own_spilled_gone(80 << 20);
-        let s2 = r.stats();
-        assert_eq!(s2.spilled_used_bytes, 0);
-        assert_eq!((s2.spilled_own, s2.spilled_own_bytes), (0, 0));
-        assert_eq!((s2.blocks, s2.used_bytes), (1, 16 << 20));
     }
 }

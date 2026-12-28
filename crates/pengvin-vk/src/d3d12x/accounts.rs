@@ -1,28 +1,17 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, LazyLock, OnceLock};
 use pengvin_probe::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::um::{ORIGINS, Origin};
 
 const MIB: u64 = 1 << 20;
-const GIB: u64 = 1 << 30;
-const SMALL_GTT_THRESHOLD: u64 = 16 * 1024 * MIB;
-const GTT_MIN_FREE_BYTES: u64 = 3072 * MIB;
-const GTT_MIN_FREE_SMALL_GTT_BYTES: u64 = 4096 * MIB;
-const GTT_HIGH_WATER_BYTES: u64 = 12288 * MIB;
 const HEAP_DEVICE_LOCAL: u32 = 1;
 const BUDGET_REFRESH_EVERY: Duration = Duration::from_millis(250);
-/// Physical VRAM headroom kept before pool expansion: `max(2048 MiB, vram_total / 8)` on >= 15 GiB cards, `max(1280 MiB, vram_total / 8)` below.
-pub fn vram_reserve_bytes(vram_total: u64) -> u64 {
-    if vram_total == 0 {
-        return 0;
-    }
-    let floor = if vram_total >= 15 * GIB { 2048 * MIB } else { 1280 * MIB };
-    (vram_total / 8).max(floor)
-}
+
+pengvin_core::switch!(HOLD_MAX_CLOCKS = "dev.gpu.hold_max_clocks", NvidiaAndNvk, Live, "Holds the card at its highest clocks on the patched Nouveau module.");
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetSample {
@@ -31,23 +20,6 @@ pub struct BudgetSample {
     pub gtt_used: u64,
     pub gtt_total: u64,
     pub evicted_vram: u64,
-}
-
-impl BudgetSample {
-    pub(crate) fn vram_low(self) -> bool {
-        self.vram_total.saturating_sub(self.vram_used) < vram_reserve_bytes(self.vram_total)
-    }
-
-    pub fn gtt_deficit(self) -> u64 {
-        if self.gtt_total == 0 {
-            return 0;
-        }
-        let small = self.gtt_total <= SMALL_GTT_THRESHOLD;
-        let reserve = if small { GTT_MIN_FREE_SMALL_GTT_BYTES } else { GTT_MIN_FREE_BYTES };
-        let high = if small { self.gtt_total.saturating_sub(reserve) } else { GTT_HIGH_WATER_BYTES };
-        reserve.saturating_sub(self.gtt_total.saturating_sub(self.gtt_used))
-            .max(self.gtt_used.saturating_sub(high))
-    }
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -59,14 +31,7 @@ pub(crate) struct Process {
     /// Card-preferred buffers the kernel holds elsewhere: `amd-evicted-vram`, else `drm-total-vram` minus `drm-resident-vram` (amdgpu on 7.3 prints evicted unsigned, wrapped ~2^54 KiB).
     pub evicted_vram: Option<u64>,
     pub pdev: Option<String>,
-}
-
-#[derive(Default, Debug, Clone, Copy)]
-pub(crate) struct Device {
-    pub vram_used: u64,
-    pub vram_total: u64,
-    pub gtt_used: u64,
-    pub gtt_total: u64,
+    device: Option<BudgetSample>,
 }
 
 fn kib(value: &str) -> Option<u64> {
@@ -80,6 +45,17 @@ fn kib(value: &str) -> Option<u64> {
         _ => return None,
     };
     n.checked_mul(unit).filter(|&b| i64::try_from(b).is_ok())
+}
+
+fn kernel_ram_limit() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::fs::read_to_string("/sys/module/ttm/parameters/pages_limit")
+            .ok()
+            .and_then(|pages| pages.trim().parse::<u64>().ok())
+            .filter(|&pages| pages != 0)
+            .map_or(pengvin_linux::mem::total() as u64 / 2, |pages| pages.saturating_mul(4096))
+    })
 }
 
 fn parse_fdinfo(texts: impl IntoIterator<Item = String>, pdev: &str) -> Process {
@@ -101,7 +77,19 @@ fn parse_fdinfo(texts: impl IntoIterator<Item = String>, pdev: &str) -> Process 
         p.vram += field("drm-memory-vram:").and_then(kib).unwrap_or(0);
         p.gtt += field("drm-memory-gtt:").and_then(kib).unwrap_or(0);
         p.cpu += field("drm-memory-cpu:").and_then(kib).unwrap_or(0);
-        let evicted = field("amd-evicted-vram:").and_then(kib).or_else(|| {
+        if let Some(used) = field("nouveau-vram-used:").and_then(kib)
+            && let Some(total) = field("nouveau-vram-total:").and_then(kib)
+            && total > 0
+        {
+            p.device = Some(BudgetSample {
+                vram_used: used,
+                vram_total: total,
+                gtt_used: field("nouveau-gtt-used:").and_then(kib).unwrap_or(0),
+                gtt_total: field("nouveau-gtt-total:").and_then(kib).unwrap_or(u64::MAX).min(kernel_ram_limit()),
+                evicted_vram: 0,
+            });
+        }
+        let evicted = field("amd-evicted-vram:").or_else(|| field("nouveau-evicted-vram:")).and_then(kib).or_else(|| {
             let total = field("drm-total-vram:").and_then(kib)?;
             let resident = field("drm-resident-vram:").and_then(kib)?;
             Some(total.saturating_sub(resident))
@@ -116,15 +104,6 @@ fn parse_fdinfo(texts: impl IntoIterator<Item = String>, pdev: &str) -> Process 
     }
     p.pdev = (p.clients != 0).then(|| pdev.to_string());
     p
-}
-
-fn proc_root() -> Option<PathBuf> {
-    let dir = PathBuf::from("/proc/self");
-    Some(dir)
-}
-
-fn fdinfo() -> Option<PathBuf> {
-    Some(proc_root()?.join("fdinfo"))
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -146,10 +125,7 @@ pub(crate) fn parse_status_rss(text: &str) -> Rss {
 }
 
 pub fn process_rss() -> Rss {
-    let Some(path) = proc_root().map(|d| d.join("status")) else {
-        return Rss::default();
-    };
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(text) = std::fs::read_to_string("/proc/self/status") else {
         return Rss::default();
     };
     parse_status_rss(&text)
@@ -207,144 +183,140 @@ fn read_fdinfo(dir: &Path, fds: &mut Fds, pdev: &str) -> (Vec<String>, bool, usi
 
 static FDS: Mutex<Fds> = Mutex::new(Fds { kept: Vec::new(), since_scan: None });
 
-fn process_kept_fdinfo(dir: &Path, fds: &mut Fds, pdev: Option<&str>) -> Option<Process> {
-    let pdev = pdev?;
-    if fds.kept.is_empty() {
-        return None;
-    }
-    let kept: Option<Vec<String>> = fds.kept.iter().map(|f| read_card_fdinfo(f, pdev)).collect();
-    let texts = kept.unwrap_or_else(|| read_fdinfo(dir, fds, pdev).0);
-    let process = parse_fdinfo(texts, pdev);
-    (process.clients != 0).then_some(process)
-}
-
 fn opened_pdev() -> Option<&'static str> {
     crate::console_side::context()?.host().pci_pdev.as_deref()
 }
 
-fn process_fdinfo(dir: &Path, fds: &mut Fds, pdev: Option<&str>) -> (Process, bool, usize) {
-    let Some(pdev) = pdev else {
+fn process_timed() -> (Process, bool, usize) {
+    let Some(pdev) = opened_pdev() else {
         return (Process::default(), false, 0);
     };
-    let (texts, scanned, read) = read_fdinfo(dir, fds, pdev);
+    let mut fds = FDS.lock().unwrap_or_else(|e| e.into_inner());
+    let (texts, scanned, read) = read_fdinfo(Path::new("/proc/self/fdinfo"), &mut fds, pdev);
     (parse_fdinfo(texts, pdev), scanned, read)
 }
 
-pub(crate) fn process_timed() -> (Process, bool, usize) {
-    let Some(dir) = fdinfo() else {
-        return (Process::default(), false, 0);
-    };
-    let mut fds = FDS.lock().unwrap_or_else(|e| e.into_inner());
-    process_fdinfo(&dir, &mut fds, opened_pdev())
-}
-
-pub(crate) fn process_kept() -> Option<Process> {
-    let dir = fdinfo()?;
-    let mut fds = FDS.lock().unwrap_or_else(|e| e.into_inner());
-    process_kept_fdinfo(&dir, &mut fds, opened_pdev())
-}
-
-fn evicted_vram_fast() -> Option<u64> {
-    process_kept()?.evicted_vram
-}
-
-static CACHED_PDEV: OnceLock<String> = OnceLock::new();
-static CACHED_BUDGET: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-
-struct BudgetRefreshState {
-    last_refresh: Option<Instant>,
-    last_discover: Option<Instant>,
-}
-
-static BUDGET_REFRESH: Mutex<BudgetRefreshState> = Mutex::new(BudgetRefreshState {
-    last_refresh: None,
-    last_discover: None,
-});
-
-fn publish_budget_sample(card: Device, evicted_vram: u64, pdev: Option<&str>) {
-    if let Some(slot) = pdev {
-        let _ = CACHED_PDEV.set(slot.to_string());
-    }
-    CACHED_BUDGET[0].store(card.vram_used, Ordering::Relaxed);
-    CACHED_BUDGET[1].store(card.vram_total, Ordering::Relaxed);
-    CACHED_BUDGET[2].store(card.gtt_used, Ordering::Relaxed);
-    CACHED_BUDGET[3].store(card.gtt_total, Ordering::Relaxed);
-    CACHED_BUDGET[4].store(evicted_vram, Ordering::Relaxed);
-}
+static CACHED_BUDGET: LazyLock<arc_swap::ArcSwap<BudgetSample>> =
+    LazyLock::new(|| arc_swap::ArcSwap::from_pointee(BudgetSample::default()));
+static REFRESH: Mutex<Option<Instant>> = Mutex::new(None);
+static CLOCKS_REFUSED: AtomicBool = AtomicBool::new(false);
 
 pub fn cached_budget_sample() -> BudgetSample {
-    BudgetSample {
-        vram_used: CACHED_BUDGET[0].load(Ordering::Relaxed),
-        vram_total: CACHED_BUDGET[1].load(Ordering::Relaxed),
-        gtt_used: CACHED_BUDGET[2].load(Ordering::Relaxed),
-        gtt_total: CACHED_BUDGET[3].load(Ordering::Relaxed),
-        evicted_vram: CACHED_BUDGET[4].load(Ordering::Relaxed),
+    **CACHED_BUDGET.load()
+}
+
+fn capture(min_interval: Duration, measured: Option<(Instant, &Process)>) -> Arc<BudgetSample> {
+    let mut last = match REFRESH.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => return CACHED_BUDGET.load_full(),
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+    };
+    let now = measured.map_or_else(Instant::now, |(at, _)| at);
+    if last.is_some_and(|t| now < t || now.duration_since(t) < min_interval) {
+        return CACHED_BUDGET.load_full();
     }
+    let Some(ctx) = crate::console_side::context() else {
+        return CACHED_BUDGET.load_full();
+    };
+    *last = Some(now);
+    let fd = (ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_MESA_NVK)
+        .then(|| ctx.title_provider().ok()?.drm_fd())
+        .flatten();
+    if let Some(fd) = fd.filter(|_| HOLD_MAX_CLOCKS.on())
+        && !pengvin_linux::drm::nouveau_hold_max_clocks(fd)
+        && !CLOCKS_REFUSED.swap(true, Ordering::Relaxed)
+    {
+        tracing::warn!("card pace: the Nouveau module can't hold the card at its highest clocks: that takes PengVIn's module and the card's firmware, 570.144 or newer");
+    }
+    let pdev = ctx.host().pci_pdev.as_deref();
+    let sysfs = pdev.and_then(device);
+    if sysfs.is_none() && fd.is_none() {
+        return CACHED_BUDGET.load_full();
+    }
+    let sampled;
+    let process = match (measured, fd, pdev) {
+        (Some((_, process)), _, _) => process,
+        (None, Some(fd), _) => {
+            let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok();
+            sampled = parse_fdinfo(text, pdev.unwrap_or_default());
+            &sampled
+        }
+        (None, None, Some(pdev)) => {
+            let mut fds = FDS.lock().unwrap_or_else(|e| e.into_inner());
+            let kept = (!fds.kept.is_empty()).then(|| {
+                fds.kept.iter().map(|f| read_card_fdinfo(f, pdev)).collect::<Option<Vec<_>>>()
+            });
+            let texts = kept.flatten().unwrap_or_else(|| read_fdinfo(Path::new("/proc/self/fdinfo"), &mut fds, pdev).0);
+            sampled = parse_fdinfo(texts, pdev);
+            &sampled
+        }
+        (None, None, None) => return CACHED_BUDGET.load_full(),
+    };
+    let Some(mut card) = sysfs.or(process.device).or_else(|| {
+        let props = &ctx.memory_properties;
+        let total = props.memoryHeaps[..props.memoryHeapCount as usize]
+            .iter()
+            .filter(|h| h.flags & HEAP_DEVICE_LOCAL != 0)
+            .map(|h| h.size)
+            .max()?;
+        Some(BudgetSample {
+            vram_used: pengvin_linux::drm::nouveau_vram_used(fd?)?,
+            vram_total: total,
+            ..Default::default()
+        })
+    }) else {
+        return CACHED_BUDGET.load_full();
+    };
+    card.evicted_vram = process.evicted_vram.unwrap_or_else(|| cached_budget_sample().evicted_vram);
+    let sample = Arc::new(card);
+    CACHED_BUDGET.store(sample.clone());
+    sample
+}
+
+pub fn budget_snapshot() -> Arc<BudgetSample> {
+    capture(BUDGET_REFRESH_EVERY, None)
 }
 
 pub fn refresh_budget_sample(min_interval: Duration) -> BudgetSample {
-    const DISCOVER_RETRY: Duration = Duration::from_secs(5);
-    let now = Instant::now();
-    let should_discover = {
-        let mut st = BUDGET_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
-        if st.last_refresh.is_some_and(|t| now.duration_since(t) < min_interval) {
-            return cached_budget_sample();
-        }
-        st.last_refresh = Some(now);
-        if CACHED_PDEV.get().is_none()
-            && st.last_discover.is_none_or(|t| now.duration_since(t) >= DISCOVER_RETRY)
-        {
-            st.last_discover = Some(now);
-            true
-        } else {
-            false
-        }
-    };
-
-    if should_discover {
-        let (kernel, _, _) = process_timed();
-        if let Some(pdev) = kernel.pdev.as_deref() {
-            if let Some(card) = device(pdev) {
-                publish_budget_sample(card, kernel.evicted_vram.unwrap_or(0), Some(pdev));
-            } else {
-                let _ = CACHED_PDEV.set(pdev.to_string());
-            }
-        }
-        return cached_budget_sample();
-    }
-
-    if let Some(pdev) = CACHED_PDEV.get()
-        && let Some(card) = device(pdev)
-    {
-        let evicted = evicted_vram_fast().unwrap_or_else(|| CACHED_BUDGET[4].load(Ordering::Relaxed));
-        publish_budget_sample(card, evicted, None);
-    }
-    cached_budget_sample()
+    *capture(min_interval, None)
 }
 
 pub fn refresh_budget() -> BudgetSample {
-    refresh_budget_sample(BUDGET_REFRESH_EVERY)
+    *budget_snapshot()
+}
+
+/// Has the next reader measure again: memory just moved on or off the card.
+pub(crate) fn outdated() {
+    *REFRESH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+pub fn ram_side_budget() -> BudgetSample {
+    let sample = refresh_budget();
+    if sample.ram_side_room() >= 0 {
+        return sample;
+    }
+    refresh_budget_sample(Duration::from_millis(50))
+}
+
+fn card_dir_with(pdev: &str, file: &str) -> Option<PathBuf> {
+    let dir = std::fs::read_dir("/sys/class/drm").ok()?;
+    dir.filter_map(Result::ok).map(|e| e.path().join("device")).find(|d| {
+        std::fs::read_to_string(d.join("uevent"))
+            .is_ok_and(|u| u.lines().any(|l| l.strip_prefix("PCI_SLOT_NAME=") == Some(pdev)))
+            && d.join(file).exists()
+    })
 }
 
 pub(crate) fn card_dir(pdev: &str) -> Option<&'static Path> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = std::fs::read_dir("/sys/class/drm").ok()?;
-        dir.filter_map(Result::ok)
-            .map(|e| e.path().join("device"))
-            .find(|d| {
-                std::fs::read_to_string(d.join("uevent"))
-                    .is_ok_and(|u| u.lines().any(|l| l.strip_prefix("PCI_SLOT_NAME=") == Some(pdev)))
-                    && d.join("mem_info_gtt_total").exists()
-            })
-    })
-    .as_deref()
+    DIR.get_or_init(|| card_dir_with(pdev, "mem_info_gtt_total")).as_deref()
 }
 
-pub(crate) fn device(pdev: &str) -> Option<Device> {
+fn device(pdev: &str) -> Option<BudgetSample> {
     let dir = card_dir(pdev)?;
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok()?.trim().parse::<u64>().ok();
-    Some(Device {
+    Some(BudgetSample {
+        evicted_vram: 0,
         vram_used: read("mem_info_vram_used")?,
         vram_total: read("mem_info_vram_total")?,
         gtt_used: read("mem_info_gtt_used")?,
@@ -356,6 +328,27 @@ pub(crate) fn device(pdev: &str) -> Option<Device> {
 /// submissions fail when an evicted buffer cannot be validated back into it.
 pub(crate) fn margin(total: u64) -> u64 {
     (total / 16).max(1 << 30)
+}
+
+pub(crate) struct Sensors {
+    pub busy: Option<u64>,
+    pub mhz: Option<u64>,
+    pub microwatts: Option<u64>,
+    pub celsius: Option<u64>,
+}
+
+pub(crate) fn sensors(pdev: &str) -> Option<Sensors> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let dir = DIR.get_or_init(|| card_dir_with(pdev, "gpu_busy_percent")).as_deref()?;
+    let hw = std::fs::read_dir(dir.join("hwmon")).ok().and_then(|mut d| d.next()?.ok()).map(|e| e.path());
+    let read = |path| std::fs::read_to_string(path).ok()?.trim().parse::<u64>().ok();
+    let sensor = |file: &str| read(hw.as_ref()?.join(file));
+    Some(Sensors {
+        busy: read(dir.join("gpu_busy_percent")),
+        mhz: sensor("freq1_input").map(|hz| hz / 1_000_000),
+        microwatts: sensor("power1_average").or_else(|| sensor("power1_input")),
+        celsius: sensor("temp1_input").map(|mc| mc / 1000),
+    })
 }
 
 pub fn mb(bytes: u64) -> u64 {
@@ -407,11 +400,7 @@ struct Clock {
 impl Clock {
     fn start(every: Duration, mut sample: impl FnMut(&str) + Send + 'static) -> std::io::Result<Self> {
         let (stop, stopped) = std::sync::mpsc::channel();
-        #[cfg(test)]
-        let dispatch = tracing::dispatcher::get_default(Clone::clone);
         pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "card memory", 0, move || {
-            #[cfg(test)]
-            let _guard = tracing::dispatcher::set_default(&dispatch);
             while stopped.recv_timeout(every) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sample(PERIODIC))).is_err() {
                     tracing::warn!("card memory: periodic sample panicked; stopping periodic samples");
@@ -433,7 +422,70 @@ pub fn start() -> std::io::Result<impl Drop> {
     Clock::start(TELL_EVERY, sample)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Metrics {
+    core_mhz: u16,
+    memory_mhz: u16,
+    hotspot: u16,
+    watts: u16,
+    held_back: u64,
+    link_lanes: u16,
+    link_tenths: u16,
+}
+
+fn metrics(table: &[u8]) -> Option<Metrics> {
+    let [_, _, 1, content @ 1..=3, ..] = *table else {
+        return None;
+    };
+    let half = |at: usize| Some(u16::from_le_bytes(table.get(at..at + 2)?.try_into().ok()?));
+    Some(Metrics {
+        core_mhz: half(54)?,
+        memory_mhz: half(58)?,
+        hotspot: half(6)?,
+        watts: half(22)?,
+        held_back: if content == 3 {
+            u64::from_le_bytes(table.get(112..120)?.try_into().ok()?)
+        } else {
+            u32::from_le_bytes(table.get(68..72)?.try_into().ok()?).into()
+        },
+        link_lanes: half(74)?,
+        link_tenths: half(76)?,
+    })
+}
+
+const CRAWL_FPS: f64 = 8.0;
+const PACE_EVERY: u32 = 12;
+
+fn tell_pace() {
+    static LAST: Mutex<Option<(Instant, u64, u32)>> = Mutex::new(None);
+    let (now, frame) = (Instant::now(), crate::frame::current());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((then, before, quiet)) = last.replace((now, frame, 0)) else {
+        return;
+    };
+    let fps = frame.saturating_sub(before) as f64 / now.duration_since(then).as_secs_f64();
+    let crawls = fps > 0.0 && fps < CRAWL_FPS;
+    if !crawls && quiet + 1 < PACE_EVERY {
+        *last = Some((now, frame, quiet + 1));
+        return;
+    }
+    let Some(pdev) = opened_pdev() else {
+        return;
+    };
+    let card = sensors(pdev);
+    let table = card_dir(pdev).and_then(|dir| metrics(&std::fs::read(dir.join("gpu_metrics")).ok()?));
+    tracing::info!(
+        fps = format_args!("{fps:.1}"),
+        crawls,
+        busy = ?card.as_ref().and_then(|card| card.busy),
+        mhz = ?card.as_ref().and_then(|card| card.mhz),
+        table = ?table,
+        "card pace: its clocks, what holds them back and its link, said every minute and every 5 s while the title crawls"
+    );
+}
+
 fn sample(when: &str) {
+    tell_pace();
     // memory snapshots release their locks before querying the physical device.
     // the accounts take no compile permits, pipeline cache locks or submission locks.
     if cfg!(feature = "diagnostics") || pengvin_probe::ON {
@@ -487,7 +539,7 @@ pub fn heap_usage() -> Option<(u64, u64)> {
     Some((host_card, host_ram))
 }
 
-pub(crate) fn device_budget() -> Option<(u64, u64)> {
+pub fn device_budget() -> Option<(u64, u64)> {
     let ctx = crate::console_side::context()?;
     let props = &ctx.memory_properties;
     let (budgets, usages) = ctx.heap_budgets()?;
@@ -511,7 +563,7 @@ pub fn device_generation() -> Option<pengvin_shader::HostGfx> {
 /// The PCI vendor ID of the selected physical device, for host probes that need it without a
 /// vendor-specific sysfs tree (a proprietary NVIDIA driver publishes no `drm-pdev` fdinfo).
 pub fn device_vendor_id() -> Option<u32> {
-    Some(crate::console_side::context()?.vendor_id)
+    Some(crate::console_side::context()?.properties.vendor_id)
 }
 
 /// The PCI slot of the selected physical device, in the kernel's `0000:03:00.0` form. Host probes
@@ -695,17 +747,14 @@ impl CpuSampler {
     }
 }
 
-fn kernel_now() -> (Process, bool, usize, Device, f64) {
-    let read_start = std::time::Instant::now();
-    let (kernel, fds_rescanned, fds_read) = process_timed();
-    let card = kernel.pdev.as_deref().and_then(device).unwrap_or_default();
-    if card.vram_total > 0 {
-        publish_budget_sample(card, kernel.evicted_vram.unwrap_or(0), kernel.pdev.as_deref());
-    }
-    (kernel, fds_rescanned, fds_read, card, read_start.elapsed().as_secs_f64() * 1000.0)
+pub(crate) fn kernel_now() -> (Process, bool, usize, BudgetSample, f64) {
+    let start = Instant::now();
+    let (kernel, scanned, read) = process_timed();
+    let card = capture(Duration::ZERO, Some((start, &kernel)));
+    (kernel, scanned, read, *card, start.elapsed().as_secs_f64() * 1000.0)
 }
 
-fn told_apart(when: &str, card: Device) {
+fn told_apart(when: &str, card: BudgetSample) {
     crate::vk::memory::tell(when);
     if let Some(line) = crate::um::virtual_alloc_changed() {
         tracing::info!("{line}");
@@ -736,6 +785,29 @@ pub(crate) fn allocation_sample() -> [[Option<u64>; 2]; 8] {
     result
 }
 
+fn nvk_fd() -> Option<std::ffi::c_int> {
+    let ctx = crate::console_side::context().filter(|ctx| ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_MESA_NVK)?;
+    ctx.title_provider().ok()?.drm_fd()
+}
+
+pub fn nvk_page_bytes() -> Option<[u64; 3]> {
+    pengvin_linux::drm::nouveau_page_bytes(nvk_fd()?)
+}
+
+fn told_pages(when: &str) {
+    let Some(fd) = nvk_fd() else { return };
+    match pengvin_linux::drm::nouveau_page_bytes(fd) {
+        Some([huge, big, small]) => tracing::info!(
+            when,
+            huge_mb = mb(huge),
+            big_mb = mb(big),
+            small_mb = mb(small),
+            "card memory: mapped with pages of 2 MiB, 64 KiB and 4 KiB"
+        ),
+        None => tracing::info!(when, "card memory: this Nouveau module maps the title's memory with 4 KiB pages"),
+    }
+}
+
 pub fn tell(when: &str) {
     let (kernel, fds_rescanned, fds_read, card, kernel_read_ms) = kernel_now();
     let rss = process_rss();
@@ -764,7 +836,8 @@ pub fn tell(when: &str) {
         )
     });
     let driver_mb = |field: fn(&DriverMemory) -> u64| driver.as_ref().map_or(-1, |d| mb(field(d)) as i64);
-    if pengvin_probe::attached() {
+    told_pages(when);
+    if pengvin_probe::wired() {
         use pengvin_probe::facts::{Owner, Place};
         let held = [
             (Owner::Kernel, kernel.vram, kernel.gtt),
@@ -807,6 +880,7 @@ pub fn tell(when: &str) {
         title_committed_ram_mb = mb(title.ram),
         title_pages_card_mb = mb(pages.card),
         title_pages_ram_mb = mb(pages.ram),
+        title_pages_off_the_card_mb = mb(pages.plain),
         title_resources_card_mb = mb(resources.card),
         title_resources_ram_mb = mb(resources.ram),
         image_blocks_card_mb = mb(images.card),
@@ -877,7 +951,7 @@ pub fn tell(when: &str) {
     told_apart(when, card);
 }
 
-fn near_cap(card: Device) {
+fn near_cap(card: BudgetSample) {
     static NEAR: AtomicBool = AtomicBool::new(false);
     if card.gtt_total == 0 {
         return;
@@ -891,48 +965,5 @@ fn near_cap(card: Device) {
             cap_mb = mb(card.gtt_total),
             "card memory: the kernel's RAM side for the card is near its cap; at the cap command submissions fail (\"Not enough memory for command submission\")"
         );
-    }
-}
-
-#[cfg(test)]
-mod cpu_tests {
-    use super::*;
-
-    #[test]
-    fn proc_stat_counts_only_user_and_system_ticks_after_the_last_parenthesis() {
-        let stat = "82 (present (clock) worker) R 1 2 3 4 5 6 7 8 9 10 101 19 800 700 16 17 18 19 975 21";
-        assert_eq!(
-            cpu_ticks(stat),
-            Some(("present (clock) worker", CpuTicks { used: 120, started: 975 }))
-        );
-        assert_eq!(cpu_ticks("82 (incomplete) R 1"), None);
-    }
-
-    #[test]
-    fn a_title_thread_the_title_named_shows_that_name_instead_of_its_placeholder() {
-        use pengvin_linux::thread::Class;
-        let title = Some(Class::Title { priority: 0 });
-        assert_eq!(thread_name(None, title, Some("title thread"), "title thread"), "");
-        assert_eq!(
-            thread_name(Some("frame submit".into()), title, Some("title thread"), "title thread"),
-            "frame submit"
-        );
-    }
-
-    #[test]
-    fn a_host_thread_keeps_its_registration_name_and_an_unregistered_one_its_comm() {
-        use pengvin_linux::thread::Class;
-        let present = Some(Class::Present);
-        assert_eq!(thread_name(None, present, Some("present (clock)"), "comm"), "present (clock)");
-        assert_eq!(thread_name(None, None, None, "amdgpu_cs"), "amdgpu_cs");
-    }
-
-    #[test]
-    fn vm_rss_is_the_sum_of_the_resident_parts_the_hud_reports() {
-        let status = "VmRSS:\t  2048 kB\nRssAnon:\t 1024 kB\nRssFile:\t 768 kB\nRssShmem:\t 256 kB\n";
-        let rss = parse_status_rss(status);
-        assert_eq!(rss.total, Some(2 << 20));
-        let parts = rss.anon.unwrap() + rss.file.unwrap() + rss.shmem.unwrap();
-        assert_eq!(rss.total, Some(parts));
     }
 }

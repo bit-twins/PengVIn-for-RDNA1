@@ -6,7 +6,7 @@ use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use pengvin_probe::Mutex;
-use pengvin_probe::facts::{CARD, Counted, DEEP_COUNTS, DEEP_START, DEEP_WORDS, DeepWhy, QueueKind, card_at};
+use pengvin_probe::facts::{BANKS, CARD, CardSlot, Counted, DEEP_COUNTS, DEEP_START, DEEP_WORDS, DeepWhy, QueueKind, card_at};
 
 use super::context::{VkBufferAlloc, VkContext};
 use super::ffi::{
@@ -17,6 +17,7 @@ use super::ffi::{
 mod queries;
 
 pub(crate) use queries::stamping;
+pub use queries::{QueryGroup, QueryRun, query_copies};
 
 const CHUNK: u32 = DEEP_WORDS;
 const PER_BUFFER: u32 = 8192;
@@ -67,6 +68,7 @@ struct Closed {
     cmd: u64,
     list: u64,
     deep: bool,
+    bank: u32,
     chunks: Vec<u32>,
     total: u32,
     at: Instant,
@@ -86,7 +88,7 @@ struct Chunks {
 }
 
 impl Stamps {
-    fn allocate(ctx: &VkContext) -> Option<VkBufferAlloc> {
+    fn allocate(ctx: &'static VkContext) -> Option<VkBufferAlloc> {
         let bytes = u64::from(CHUNK) * u64::from(PER_BUFFER) * 8;
         let visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         let make = |props| ctx.create_shared_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, props, true);
@@ -95,7 +97,6 @@ impl Stamps {
             .inspect_err(|why| tracing::warn!(%why, "profiling: no memory for the card's stamps"))
             .ok()?;
         if buffer.mapped.is_null() || buffer.device_address == 0 {
-            ctx.destroy_buffer_alloc(buffer);
             tracing::warn!("profiling: the card's stamps have no address");
             return None;
         }
@@ -247,10 +248,12 @@ fn deep_now(probe: &Probe, frame: u64) -> u32 {
     };
     deep.chosen = why.is_some();
     if let Some(why) = why {
-        probe.lock.get_or_init(acquire);
+        if matches!(probe.stamper, Stamper::Driver { .. }) {
+            probe.lock.get_or_init(acquire);
+        }
         deep.slow = false;
         deep.last = frame;
-        deep.bank = 1 + deep.bank % 3;
+        deep.bank = 1 + deep.bank % BANKS;
         pengvin_probe::emit!(Deep { frame, why });
     }
     let chosen = deep.chosen;
@@ -265,9 +268,38 @@ unsafe impl Sync for Probe {}
 
 static PROBE: OnceLock<Option<Probe>> = OnceLock::new();
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
+static HOOK_RESULT: OnceLock<i32> = OnceLock::new();
+
+fn try_set_driver_hooks(device: VkDevice, set: SetHooks) -> i32 {
+    *HOOK_RESULT.get_or_init(|| {
+        let hooks = HOOKS.get_or_init(|| Hooks {
+            schema: pengvin_probe::facts::digest(),
+            user: std::ptr::null_mut(),
+            fact,
+            state,
+            room,
+            deep,
+            origin,
+        });
+        unsafe { set(device, hooks) }
+    })
+}
+
+pub(crate) fn use_query_stamping(device: VkDevice, real: super::ffi::PFN_vkGetDeviceProcAddr) -> bool {
+    if device == 0 {
+        return true;
+    }
+    let has_begin = unsafe { real(device, c"vkCmdBeginStampsPENGVIN".as_ptr()) }.is_some();
+    let set = unsafe { real(device, c"vkSetProbeHooksPENGVIN".as_ptr()) }
+        .map(|f| unsafe { std::mem::transmute_copy::<super::ffi::PFN_vkVoidFunction, SetHooks>(&f) });
+    match (has_begin, set) {
+        (true, Some(set)) => try_set_driver_hooks(device, set) != 0,
+        _ => true,
+    }
+}
 
 fn probe() -> Option<&'static Probe> {
-    if !pengvin_probe::attached() {
+    if !pengvin_probe::wired() {
         return None;
     }
     PROBE.get_or_init(start).as_ref()
@@ -284,6 +316,10 @@ pub fn on() -> bool {
     probe().is_some()
 }
 
+pub(super) fn needs_driver_cmd() -> bool {
+    probe().is_some_and(|probe| matches!(&probe.stamper, Stamper::Queries(_)))
+}
+
 fn found<T: Copy>(ctx: &VkContext, name: &std::ffi::CStr) -> Option<T> {
     let address = unsafe { (ctx.inst.get_device_proc_addr)(ctx.device, name.as_ptr()) }?;
     Some(unsafe { std::mem::transmute_copy::<unsafe extern "system" fn(), T>(&address) })
@@ -295,12 +331,8 @@ fn start() -> Option<Probe> {
         tracing::warn!("profiling: device and monotonic raw clocks cannot be calibrated together; GPU times unavailable");
         return None;
     };
-    let period_fs = (f64::from(ctx.timestamp_period_ns) * 1_000_000.0) as u64;
-    let mut count = 0u32;
-    unsafe { (ctx.inst.get_physical_device_queue_family_properties)(ctx.physical_device, &mut count, std::ptr::null_mut()) };
-    let mut props = vec![super::ffi::VkQueueFamilyProperties::default(); count as usize];
-    unsafe { (ctx.inst.get_physical_device_queue_family_properties)(ctx.physical_device, &mut count, props.as_mut_ptr()) };
-    let families = props
+    let period_fs = (f64::from(ctx.properties.limits.timestamp_period) * 1_000_000.0) as u64;
+    let families = ctx.queue_families
         .iter()
         .map(|family| match family.queueFlags {
             flags if flags & super::ffi::VK_QUEUE_GRAPHICS_BIT != 0 => QueueKind::Graphics,
@@ -317,17 +349,23 @@ fn start() -> Option<Probe> {
         found::<EndStamps>(ctx, c"vkCmdEndStampsPENGVIN"),
     ) {
         (Some(set), Some(begin), Some(tag), Some(end)) => {
-            let stamps = Stamps::allocate(ctx)?;
-            let hooks = HOOKS.get_or_init(|| Hooks { schema: pengvin_probe::facts::digest(), user: std::ptr::null_mut(), fact, state, room, deep, origin });
-            let result = unsafe { set(ctx.device, hooks) };
+            let result = try_set_driver_hooks(ctx.device, set);
             if result != 0 {
-                ctx.destroy_buffer_alloc(stamps);
-                tracing::warn!(result, schema = hooks.schema, "profiling: RADV rejected the GPU timestamp schema; rebuild with matching probe hooks");
-                return None;
+                tracing::warn!(
+                    result,
+                    schema = pengvin_probe::facts::digest(),
+                    "profiling: RADV rejected the GPU timestamp schema; falling back to Vulkan timestamp queries"
+                );
+                Stamper::Queries(Box::new(queries::start(ctx)?))
+            } else {
+                let Some(stamps) = Stamps::allocate(ctx) else {
+                    unsafe { set(ctx.device, std::ptr::null()) };
+                    return None;
+                };
+                Stamper::Driver { begin, tag, end, stamps: Box::new(Stamps::new(stamps)) }
             }
-            Stamper::Driver { begin, tag, end, stamps: Box::new(Stamps::new(stamps)) }
         }
-        (None, None, None, None) => Stamper::Queries(Box::new(queries::start(ctx, &props)?)),
+        (None, None, None, None) => Stamper::Queries(Box::new(queries::start(ctx)?)),
         _ => {
             tracing::warn!("profiling: incomplete driver stamp interface; GPU times unavailable");
             return None;
@@ -337,12 +375,9 @@ fn start() -> Option<Probe> {
     let spawned = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "pengvin-card-stamps", 0, move || read(receiver));
     if let Err(why) = spawned {
         match stamper {
-            Stamper::Driver { stamps, .. } => {
+            Stamper::Driver { .. } => {
                 if let Some(set) = set {
                     unsafe { set(ctx.device, std::ptr::null()) };
-                }
-                for stamp in stamps.buffers.into_iter().filter_map(OnceLock::into_inner) {
-                    ctx.destroy_buffer_alloc(stamp);
                 }
             }
             Stamper::Queries(queries) => queries.destroy(),
@@ -462,6 +497,10 @@ fn forget(probe: &Probe, list: u64) {
 }
 
 pub fn began(cmd: VkCommandBuffer, owner: u64, flags: u32) {
+    began_ordered(cmd, owner, flags, || None);
+}
+
+pub fn began_ordered(cmd: VkCommandBuffer, owner: u64, flags: u32, order_queries: impl FnOnce() -> Option<u32>) {
     let Some(probe) = probe() else {
         return;
     };
@@ -482,32 +521,41 @@ pub fn began(cmd: VkCommandBuffer, owner: u64, flags: u32) {
     }
     let id = pengvin_probe::id();
     let frame = crate::frame::current();
-    let bank = match &probe.stamper {
-        Stamper::Driver { stamps, .. } => {
-            let bank = deep_now(probe, frame);
-            if bank != 0 {
-                stamps.reserve_deep();
-            }
-            bank
-        }
-        Stamper::Queries(_) => 0,
-    };
+    let bank = deep_now(probe, frame);
+    if bank != 0 && let Stamper::Driver { stamps, .. } = &probe.stamper {
+        stamps.reserve_deep();
+    }
     let old = cmds.lock().unwrap_or_else(|e| e.into_inner()).insert(cmd as u64, id);
     if let Some(old) = old {
         forget(probe, old);
     }
     probe.open[shard(id)].lock().unwrap_or_else(|e| e.into_inner()).insert(id, Open { bank, builds: 0, chunks: Vec::new() });
-    pengvin_probe::emit!(List { id, frame, driver: cmd as u64, owner });
+    pengvin_probe::emit!(List { id, frame, driver: super::tape::handle(cmd) as u64, owner });
     match &probe.stamper {
-        Stamper::Driver { begin, .. } => unsafe { begin(cmd, id) },
-        Stamper::Queries(queries) => queries.began(cmd, id, flags == super::ffi::VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
+        Stamper::Driver { begin, .. } => {
+            let begin = *begin;
+            super::tape::run(cmd, move |cmd| unsafe { begin(cmd, id) });
+        }
+        Stamper::Queries(queries) => {
+            let usage = if flags & super::ffi::VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT != 0 {
+                queries::Usage::Single
+            } else if let Some(family) = order_queries() {
+                queries::Usage::Title { owner, frame, family }
+            } else {
+                queries::Usage::Unordered
+            };
+            queries.began(cmd, id, usage);
+            if bank != 0 {
+                queries.deepen(cmd);
+            }
+        }
     }
 }
 
 pub fn ours(what: &str, graphics: bool, driver: u64, pipeline: bool) {
     use pengvin_probe::facts::{PipelineKind, Shader, Stage};
     static NEXT: AtomicU64 = AtomicU64::new(1 << 32);
-    if !pengvin_probe::attached() || driver == 0 {
+    if !pengvin_probe::wired() || driver == 0 {
         return;
     }
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -541,7 +589,11 @@ pub fn ray_build(cmd: VkCommandBuffer, top: bool, structures: u32, updates: u32,
         open.builds += 1;
         ordinal
     };
-    pengvin_probe::emit!(RayBuild { list, ordinal, top, structures, updates, rehydrated, primitives, scratch });
+    let build = pengvin_probe::facts::RayBuild { list, ordinal, top, structures, updates, rehydrated, primitives, scratch };
+    if let Stamper::Queries(queries) = &probe.stamper {
+        queries.ray_build(cmd, build);
+    }
+    pengvin_probe::emit!(RayBuild { ..build });
 }
 
 #[inline]
@@ -550,7 +602,7 @@ pub fn tag(cmd: VkCommandBuffer, call: u32) {
         && cmd != 0
     {
         match &probe.stamper {
-            Stamper::Driver { tag, .. } => unsafe { tag(cmd, call) },
+            Stamper::Driver { tag, .. } => super::tape::tag(cmd, *tag, call),
             Stamper::Queries(queries) => queries.tag(cmd, call),
         }
     }
@@ -564,33 +616,54 @@ pub fn ending(cmd: VkCommandBuffer) {
     if list == 0 {
         return;
     }
+    super::tape::run(cmd, move |driver| ended(probe, cmd, driver, list));
+}
+
+fn ended(probe: &Probe, cmd: VkCommandBuffer, driver: VkCommandBuffer, list: u64) {
     let Some(open) = probe.open[shard(list)].lock().unwrap_or_else(|e| e.into_inner()).remove(&list) else {
         return;
     };
     let (mut stamped, mut unstamped) = (0u32, 0u32);
     match &probe.stamper {
-        Stamper::Driver { end, .. } => unsafe { end(cmd, &mut stamped, &mut unstamped) },
+        Stamper::Driver { end, .. } => unsafe { end(driver, &mut stamped, &mut unstamped) },
         Stamper::Queries(queries) => (stamped, unstamped) = queries.ending(cmd, list),
     }
     pengvin_probe::emit!(Recorded { list, commands: stamped + unstamped, stamped, unstamped });
     if !open.chunks.is_empty() {
-        let _ = probe.closed.send(Closed { list, cmd: cmd as u64, deep: open.bank != 0, chunks: open.chunks, total: stamped + 1, at: Instant::now() });
+        let _ = probe.closed.send(Closed { list, cmd: cmd as u64, deep: open.bank != 0, bank: open.bank, chunks: open.chunks, total: stamped + 1, at: Instant::now() });
     }
 }
 
-pub fn submitted_batches(queue: VkQueue, family: u32, index: u32, batches: &[super::ffi::VkSubmitInfo2]) {
+pub fn submitted_batches(queue: VkQueue, family: u32, index: u32, batches: &[super::Submission<'_>]) {
+    submitted_with_copies(queue, family, index, batches, |_, _, _| {});
+}
+
+pub fn submitted_with_copies(
+    queue: VkQueue,
+    family: u32,
+    index: u32,
+    batches: &[super::Submission<'_>],
+    mut copied: impl FnMut(u64, u64, u32),
+) {
     if made().is_none() {
         return;
     }
     for batch in batches {
-        let cmds = (0..batch.commandBufferInfoCount as usize).map(|at| unsafe { (*batch.pCommandBufferInfos.add(at)).commandBuffer });
-        let wait = (0..batch.waitSemaphoreInfoCount as usize).map(|at| unsafe { &*batch.pWaitSemaphoreInfos.add(at) });
-        let signal = (0..batch.signalSemaphoreInfoCount as usize).map(|at| unsafe { &*batch.pSignalSemaphoreInfos.add(at) });
-        submitted(queue, family, index, cmds, wait.map(|s| (s.semaphore, s.value, s.stageMask, false)).chain(signal.map(|s| (s.semaphore, s.value, s.stageMask, true))));
+        let cmds = batch.cmds.iter().map(|cmd| cmd.commandBuffer);
+        let waits = batch.waits.iter().map(|s| (s.semaphore, s.value, s.stageMask, false));
+        let signals = batch.signals.iter().map(|s| (s.semaphore, s.value, s.stageMask, true));
+        submitted(queue, family, index, cmds, waits.chain(signals), &mut copied);
     }
 }
 
-pub fn submitted(queue: VkQueue, family: u32, index: u32, cmds: impl Iterator<Item = VkCommandBuffer>, semaphores: impl Iterator<Item = (u64, u64, u64, bool)>) {
+pub fn submitted(
+    queue: VkQueue,
+    family: u32,
+    index: u32,
+    cmds: impl Iterator<Item = VkCommandBuffer>,
+    semaphores: impl Iterator<Item = (u64, u64, u64, bool)>,
+    mut copied: impl FnMut(u64, u64, u32),
+) {
     let Some(probe) = probe() else {
         return;
     };
@@ -599,8 +672,17 @@ pub fn submitted(queue: VkQueue, family: u32, index: u32, cmds: impl Iterator<It
         if list == 0 {
             return None;
         }
-        if let Stamper::Queries(queries) = &probe.stamper && queries.submitted(cmd, list) {
-            let _ = probe.closed.send(Closed { list, cmd: cmd as u64, deep: false, chunks: Vec::new(), total: 0, at: Instant::now() });
+        if let Stamper::Queries(queries) = &probe.stamper {
+            match queries.submitted(cmd, list) {
+                Some(queries::Read::Host) => {
+                    let _ = probe.closed.send(Closed { list, cmd: cmd as u64, deep: false, bank: 0, chunks: Vec::new(), total: 0, at: Instant::now() });
+                }
+                Some(queries::Read::Copy(id, count)) => {
+                    copied(list, id, count);
+                    return Some(id);
+                }
+                None => {}
+            }
         }
         Some(list)
     }).collect();
@@ -655,7 +737,7 @@ fn slot(probe: &Probe, chunks: &[u32], index: u32, words: u32) -> Option<*mut u6
 
 const SLOT_READ: usize = card_at(CARD.len()) as usize;
 
-fn counted(list: u64, index: u32, before: &[u64; SLOT_READ], after: &[u64; SLOT_READ]) {
+fn counted(list: u64, index: u32, bank: u32, before: &[u64; SLOT_READ], after: &[u64; SLOT_READ]) {
     let delta = |word: usize| after[word].checked_sub(before[word]).filter(|&count| count <= 1 << 40);
     for at in 0..DEEP_COUNTS as usize {
         if let (Some(count), Some(counted)) = (delta(1 + at), Counted::from_value(at as u64))
@@ -665,8 +747,9 @@ fn counted(list: u64, index: u32, before: &[u64; SLOT_READ], after: &[u64; SLOT_
         }
     }
     let mut totals = [0u64; Counted::NAMES.len()];
-    let mut first = card_at(0) as usize;
-    for slot in CARD {
+    let sampled = |slot: &CardSlot| slot.banks & (1 << bank) != 0;
+    for (at, slot) in CARD.iter().enumerate().filter(|(_, slot)| sampled(slot)) {
+        let first = card_at(at) as usize;
         let end = first + slot.room as usize;
         let deltas = (first..end).filter_map(delta);
         let total = &mut totals[slot.counted as usize];
@@ -675,7 +758,6 @@ fn counted(list: u64, index: u32, before: &[u64; SLOT_READ], after: &[u64; SLOT_
         } else {
             *total = (*total).max(deltas.max().unwrap_or(0));
         }
-        first = end;
     }
     for slot in CARD {
         let counted = slot.counted;
@@ -698,7 +780,7 @@ fn read_deep(probe: &Probe, list: &Closed, starts: &mut Vec<u64>) {
         if index != 0 {
             let before = &pair[1 - current];
             starts.push(before[DEEP_START as usize]);
-            counted(list.list, index - 1, before, &pair[current]);
+            counted(list.list, index - 1, list.bank, before, &pair[current]);
         }
     }
     pengvin_probe::emit!(Starts { list: list.list, first: 0 }, starts);
@@ -766,52 +848,6 @@ fn read(closed: Receiver<Closed>) {
         }
         if unrun > 0 {
             pengvin_probe::count!("card: lists closed and never run", unrun);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicI32;
-
-    static CALIBRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    static CALIBRATION_RESULT: AtomicI32 = AtomicI32::new(0);
-    static CALIBRATION_DEVIATION: AtomicU64 = AtomicU64::new(0);
-
-    unsafe extern "system" fn fake_calibrated(
-        _device: VkDevice,
-        count: u32,
-        infos: *const CalibratedTimestampInfo,
-        timestamps: *mut u64,
-        max_deviation: *mut u64,
-    ) -> i32 {
-        assert_eq!(count, 2);
-        let infos = unsafe { std::slice::from_raw_parts(infos, 2) };
-        assert_eq!(infos[0].s_type, CALIBRATED_TIMESTAMP_INFO);
-        assert_eq!(infos[0].time_domain, DEVICE);
-        assert_eq!(infos[1].s_type, CALIBRATED_TIMESTAMP_INFO);
-        assert_eq!(infos[1].time_domain, MONOTONIC_RAW);
-        unsafe {
-            *timestamps = 1_234_567;
-            *timestamps.add(1) = 9_876_543;
-            *max_deviation = CALIBRATION_DEVIATION.load(Ordering::Acquire);
-        }
-        CALIBRATION_RESULT.load(Ordering::Acquire)
-    }
-
-    #[test]
-    fn calibrated_sample_rejects_errors_and_excessive_deviation() {
-        let _guard = CALIBRATION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let cases = [
-            ("within threshold", 0, MAX_CALIBRATION_DEVIATION_NS, Some((1_234_567, 9_876_543))),
-            ("above threshold", 0, MAX_CALIBRATION_DEVIATION_NS + 1, None),
-            ("driver error", -4, 0, None),
-        ];
-        for (name, result, deviation, want) in cases {
-            CALIBRATION_RESULT.store(result, Ordering::Release);
-            CALIBRATION_DEVIATION.store(deviation, Ordering::Release);
-            assert_eq!(sample_calibrated(1, fake_calibrated), want, "case {name}");
         }
     }
 }

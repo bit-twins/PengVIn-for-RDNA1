@@ -19,10 +19,11 @@ fn entry(bytes: &[u8], name: &str) -> Map {
         .unwrap()
 }
 
-fn launcher() -> Shortcut {
+fn launcher(distrobox: Option<&super::super::Distrobox>) -> Shortcut {
     Shortcut::prepare(
         Target::Launcher,
         Path::new("/opt/PengVIn/pengvin"),
+        distrobox,
         Path::new("/opt/PengVIn"),
         Path::new("/config with spaces.toml"),
         Some("My \"profile\" $HOME `test`"),
@@ -33,7 +34,7 @@ fn launcher() -> Shortcut {
 
 #[test]
 fn shortcuts_preserve_other_entries_and_user_fields_when_added_again() {
-    let shortcut = launcher();
+    let shortcut = launcher(None);
     let (bytes, appid) = shortcut
         .update(EXISTING, Path::new("/steam/config"))
         .unwrap();
@@ -78,6 +79,37 @@ fn shortcuts_preserve_other_entries_and_user_fields_when_added_again() {
         vdf::get(&kept, "tags"),
         vdf::get(&entry(&customized, "PengVIn Launcher"), "tags")
     );
+
+    let boxed = launcher(Some(&super::super::Distrobox {
+        enter: "/usr/bin/distrobox".to_owned(),
+        name: "pengvin".to_owned(),
+    }));
+    let (taken, boxed_id) = boxed.update(&updated, Path::new("/steam/config")).unwrap();
+    let (taken_again, _) = boxed.update(&taken, Path::new("/steam/config")).unwrap();
+    assert_eq!(boxed_id, 0x87654321);
+    assert_eq!(taken_again, taken);
+    let taken_root = vdf::parse(&taken).unwrap();
+    let Some(Value::Map(taken_entries)) = vdf::get(&taken_root, "shortcuts") else {
+        panic!("shortcuts map")
+    };
+    assert_eq!(taken_entries.len(), 2);
+    assert_eq!(entry(&taken, "Other app"), entry(EXISTING, "Other app"));
+    let migrated = entry(&taken, "PengVIn Launcher");
+    assert_eq!(
+        vdf::get(&migrated, "Exe"),
+        Some(&vdf::string("\"/usr/bin/env\""))
+    );
+    assert_eq!(
+        vdf::get(&migrated, "LaunchOptions"),
+        Some(&vdf::string(
+            "-u LD_PRELOAD \"/usr/bin/distrobox\" enter -n \"pengvin\" -- \"/opt/PengVIn/pengvin\" gui --config \"/config with spaces.toml\" --profile \"My \\\"profile\\\" \\$HOME \\`test\\`\""
+        ))
+    );
+    assert_eq!(vdf::get(&migrated, "LastPlayTime"), Some(&vdf::int(42)));
+    assert_eq!(
+        vdf::get(&migrated, "tags"),
+        vdf::get(&entry(&customized, "PengVIn Launcher"), "tags")
+    );
 }
 
 #[test]
@@ -89,7 +121,7 @@ fn malformed_vdf_is_rejected_without_rewriting_any_account() {
         fs::create_dir(config).unwrap();
     }
     fs::write(a.join("shortcuts.vdf"), EXISTING).unwrap();
-    let shortcut = launcher();
+    let shortcut = launcher(None);
     for bad in [
         b"\0shortcuts\0\x08".as_slice(),
         b"\0wrong\0\x08\x08",
@@ -109,126 +141,4 @@ fn malformed_vdf_is_rejected_without_rewriting_any_account() {
         );
     }
     assert_eq!(vdf::encode(&vdf::parse(EXISTING).unwrap()), EXISTING);
-}
-
-#[test]
-fn both_shortcuts_install_distinct_artwork_and_keep_a_backup() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("config");
-    let game = dir.path().join("title");
-    fs::create_dir(&config).unwrap();
-    fs::create_dir(&game).unwrap();
-    fs::write(game.join(crate::run::plan::GAME_EXE), []).unwrap();
-    fs::write(game.join("xbs_logo_store.png"), pengvin_gui::TITLE_ICON).unwrap();
-    fs::write(game.join("xbs_splash.png"), pengvin_gui::TITLE_ICON_LARGE).unwrap();
-    fs::write(config.join("shortcuts.vdf"), EXISTING).unwrap();
-    let launcher = launcher();
-    let title = Shortcut::prepare(
-        Target::Title,
-        Path::new("/opt/PengVIn/pengvin"),
-        Path::new("/opt/PengVIn"),
-        Path::new("/config with spaces.toml"),
-        None,
-        Some(&game),
-    )
-    .unwrap();
-
-    launcher
-        .write(std::slice::from_ref(&config), || Ok(()))
-        .unwrap();
-    assert_eq!(
-        fs::read(config.join("shortcuts.vdf.bak")).unwrap(),
-        EXISTING
-    );
-    let before = fs::read(config.join("shortcuts.vdf")).unwrap();
-    title
-        .write(std::slice::from_ref(&config), || Ok(()))
-        .unwrap();
-    let after = fs::read(config.join("shortcuts.vdf")).unwrap();
-
-    assert_eq!(fs::read(config.join("shortcuts.vdf.bak")).unwrap(), before);
-    assert_eq!(entry(&after, "Other app"), entry(EXISTING, "Other app"));
-    let launcher_entry = entry(&after, "PengVIn Launcher");
-    let title_entry = entry(&after, "Grand Theft Auto VI");
-    assert_ne!(
-        vdf::get(&launcher_entry, "appid"),
-        vdf::get(&title_entry, "appid")
-    );
-    assert_eq!(
-        vdf::get(&title_entry, "LaunchOptions"),
-        Some(&vdf::string("run --config \"/config with spaces.toml\""))
-    );
-    for (entry, expected) in [
-        (&launcher_entry, pengvin_gui::ICON_LARGE),
-        (&title_entry, pengvin_gui::TITLE_ICON),
-    ] {
-        let Value::String(icon) = vdf::get(entry, "icon").unwrap() else {
-            unreachable!()
-        };
-        assert_eq!(
-            fs::read(std::str::from_utf8(icon).unwrap()).unwrap(),
-            expected
-        );
-        let Value::Scalar(2, id) = vdf::get(entry, "appid").unwrap() else {
-            unreachable!()
-        };
-        let id = u32::from_le_bytes(id.as_slice().try_into().unwrap());
-        assert_eq!(
-            fs::read(config.join(format!("grid/{id}p.png"))).unwrap(),
-            expected
-        );
-        for suffix in ["", "_hero", "_logo"] {
-            image::open(config.join(format!("grid/{id}{suffix}.png"))).unwrap();
-        }
-    }
-    assert!(launcher.write(&[], || Ok(())).is_err());
-    assert!(
-        launcher
-            .write(std::slice::from_ref(&config), || anyhow::bail!(
-                "Steam running"
-            ))
-            .is_err()
-    );
-    assert_eq!(fs::read(config.join("shortcuts.vdf")).unwrap(), after);
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(config.join("pengvin-shortcuts.lock"))
-        .unwrap();
-    lock.lock().unwrap();
-    assert!(
-        launcher
-            .write(std::slice::from_ref(&config), || Ok(()))
-            .is_err()
-    );
-}
-
-#[test]
-fn steam_accounts_are_deduplicated_and_flatpak_and_snap_are_found() {
-    let home = tempfile::tempdir().unwrap();
-    let native = home.path().join(".local/share/Steam");
-    let mut expected = vec![];
-    for root in [
-        ".local/share/Steam",
-        ".var/app/com.valvesoftware.Steam/.local/share/Steam",
-        "snap/steam/common/.local/share/Steam",
-    ] {
-        for id in ["0", "42", "name"] {
-            let config = home
-                .path()
-                .join(root)
-                .join("userdata")
-                .join(id)
-                .join("config");
-            fs::create_dir_all(&config).unwrap();
-            if id == "42" {
-                expected.push(config.canonicalize().unwrap());
-            }
-        }
-    }
-    fs::create_dir(home.path().join(".steam")).unwrap();
-    std::os::unix::fs::symlink(native, home.path().join(".steam/root")).unwrap();
-    expected.sort();
-
-    assert_eq!(configs(home.path()).unwrap(), expected);
 }

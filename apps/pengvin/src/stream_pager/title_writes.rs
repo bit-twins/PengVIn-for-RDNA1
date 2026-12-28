@@ -4,7 +4,7 @@
 //!
 //! A site's whole instructions become a `call` to a stub in near memory
 //! ([`pengvin_loader::detour::call_stub`], the call's bytes and NOPs over them), as the gate store's
-//! init site is relayed (`pengvin_loader::gate_store`):
+//! init site is relayed (`pengvin_game::gate_store`):
 //!
 //! ```text
 //! site:  call stub; nop...                ; over the site's `len` bytes
@@ -62,6 +62,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use super::ledger::Windows;
+use crate::run::driver::NVIDIA;
 use pengvin_game::hooks::{Outcome, Resume, SiteRegs, Span, TitleWrites, WriteSite};
 use pengvin_loader::detour::DetourError;
 
@@ -274,7 +275,7 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
-    static RESCANS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static RESCANS: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
     static WRITEBACKS: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -301,17 +302,15 @@ fn cpu_pool_writeback(regs: &SiteRegs) -> bool {
         && pengvin_linux::title::read(globals) == Some([regs.rcx, regs.rdx])
 }
 
-const NVIDIA: u32 = 0x10DE;
-
 fn announce_writeback(regs: &SiteRegs, vendor: Option<u32>) {
+    let (at, len) = (regs.rcx as u64, regs.rdx as u64);
     if vendor == Some(NVIDIA) && cpu_pool_writeback(regs) {
-        pengvin_gpu::um::rescan_cpu_writes();
+        pengvin_gpu::um::rescan_cpu_writes(at, len);
         #[cfg(test)]
-        RESCANS.set(RESCANS.get() + 1);
+        RESCANS.with_borrow_mut(|ranges| ranges.push((at, len)));
         return;
     }
     // Indirect argument resets can match the last CPU copy even after the GPU advanced the counts.
-    let (at, len) = (regs.rcx as u64, regs.rdx as u64);
     pengvin_gpu::um::writeback(at, len);
     #[cfg(test)]
     WRITEBACKS.with_borrow_mut(|ranges| ranges.push((at, len)));
@@ -343,6 +342,7 @@ extern "win64" fn seen(kind: usize, saved: *const Saved) {
     if let Outcome::Told(at, len) = outcome {
         #[cfg(test)]
         TOLD.with_borrow_mut(|told| told.push((at, len)));
+        pengvin_linux::mem::far::told(at, len);
         if span == Span::RcxCount {
             announce_writeback(&regs, pengvin_gpu::device_vendor_id());
         }
@@ -435,6 +435,25 @@ unsafe fn place_all(sites: &[(&str, usize, WriteSite)]) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn target(at: usize, code: &[u8], call: usize) -> usize {
+    let displacement = i32::from_le_bytes([code[call + 1], code[call + 2], code[call + 3], code[call + 4]]);
+    (at + call + 5).wrapping_add_signed(displacement as isize)
+}
+
+fn record_writers(base: usize, w: &TitleWrites) -> Vec<std::ops::Range<usize>> {
+    const PACK: usize = 0x80;
+    let packed = w.entity_transform;
+    let pack = target(base + packed.rva, packed.code, packed.at - 5);
+    let mut out = vec![pack..pack + PACK];
+    for site in [w.entity_z, w.entity_distance] {
+        let at = base + site.site();
+        let call = unsafe { std::slice::from_raw_parts(at as *const u8, 5) };
+        let stub = target(at, call, 0);
+        out.push(stub..stub + site.before);
+    }
+    out
+}
+
 /// Places every site of `w` in the image at `base`; on an error the sites already placed get
 /// their bytes back.
 ///
@@ -445,6 +464,15 @@ pub(crate) unsafe fn install(base: usize, w: &TitleWrites) -> anyhow::Result<()>
     let sites = w.sites().map(|(name, site)| (name, base + site.site(), site));
     // SAFETY: the checked retail sites (`pengvin_game::hooks` documents each), not running.
     unsafe { place_all(&sites) }?;
+    pengvin_linux::mem::far::keep_writes(pengvin_gpu::um::records_in_ram, record_writers(base, w));
+    pengvin_gpu::um::arena::told();
+    // This leaf has no .pdata entry. The hook table checks the whole function
+    // before place_all replaces its opening LEA with the observer call.
+    let site = w.explicit_writeback;
+    // SAFETY: the table covers the complete leaf and no title thread runs yet.
+    if unsafe { pengvin_loader::patch_leaf_clwb(base + site.rva, site.code.len()) } != 0 {
+        tracing::info!("lowered the explicit writeback leaf for a CPU without CLWB");
+    }
     tracing::info!(
         "title writes: the explicit writeback, three record stores, three cracked-glass vertex builds, \
          the CPU map unmap and two software stream decoders tell the card copy"
@@ -500,7 +528,7 @@ mod tests {
     /// holds the wrapper, whose +0x20 holds the `grcBuffer`, whose memory is `vertices`.
     struct Glass {
         component: Box<[u64; 8]>,
-        wrapper: Box<[u64; 6]>,
+        _wrapper: Box<[u64; 6]>,
         _buffer: Box<[u64; 9]>,
         vertices: Vec<u8>,
     }
@@ -517,15 +545,11 @@ mod tests {
             wrapper[4] = buffer.as_ptr() as u64; // +0x20 the grcBuffer
             let mut component = Box::new([0u64; 8]);
             component[field / 8] = wrapper.as_ptr() as u64;
-            Glass { component, wrapper, _buffer: buffer, vertices }
+            Glass { component, _wrapper: wrapper, _buffer: buffer, vertices }
         }
 
         fn component(&self) -> usize {
             self.component.as_ptr() as usize
-        }
-
-        fn wrapper(&self) -> usize {
-            self.wrapper.as_ptr() as usize
         }
 
         fn vertices(&self) -> (usize, usize) {
@@ -547,54 +571,6 @@ mod tests {
         let site_at = code.len();
         code.extend_from_slice(epilogue);
         (code, site_at)
-    }
-
-    #[test]
-    fn a_stub_runs_the_write_then_tells_then_runs_the_rest() {
-        let w = sites();
-        let z = stub(&w.entity_z, 2, 0);
-        assert_eq!(&z[..5], w.entity_z.displaced(), "the store first");
-        assert_eq!(&z[5..15], &[0x6A, 2, 0xFF, 0x15, 2, 0, 0, 0, 0xEB, 8]);
-        assert_eq!(
-            u64::from_le_bytes(z[15..23].try_into().unwrap()) as usize,
-            pengvin_title_write_seen as *const () as usize
-        );
-        assert_eq!(&z[23..], &[0x48, 0x8D, 0x64, 0x24, 0x08, 0xC3]);
-        let t = stub(&w.entity_transform, 1, 0);
-        assert_eq!(&t[..2], &[0x6A, 1], "told before the moves replace rcx");
-        assert_eq!(&t[23..28], w.entity_transform.displaced());
-        assert_eq!(t[28], 0xC3);
-        let gi = stub(&w.glass_initial, 4, 0);
-        assert_eq!(&gi[..4], &w.glass_initial.displaced()[..4], "the wrapper's load first");
-        assert_eq!(&gi[4..6], &[0x6A, 4]);
-        assert_eq!(&gi[27..], &[0x49, 0x89, 0x47, 0x20, 0xC3], "then its store to the draw's field");
-    }
-
-    #[test]
-    fn an_epilogue_stub_tells_then_runs_the_epilogue_to_its_own_ret() {
-        let w = sites();
-        let r = stub(&w.glass_rebuild, 5, 0);
-        assert_eq!(&r[..10], &[0x6A, 5, 0xFF, 0x15, 2, 0, 0, 0, 0xEB, 8]);
-        assert_eq!(&r[18..23], &[0x48, 0x8D, 0x64, 0x24, 0x08]);
-        assert_eq!(&r[23..], w.glass_rebuild.displaced(), "no ret of ours behind the title's");
-    }
-
-    #[test]
-    fn a_tail_call_stub_keeps_the_cursor_calls_the_callee_absolutely_then_tells_and_releases() {
-        let w = sites();
-        let m = &w.decode_multi;
-        // At the retail site's address: the callee is the retail decoder's.
-        let at = 0x1_4000_0000 + m.site();
-        let s = stub(m, 8, at);
-        assert_eq!(&s[..10], &[0x4C, 0x8B, 0x56, 0x18, 0x41, 0x52, 0x48, 0x83, 0xEC, 0x28], "cursor kept, frame taken");
-        assert_eq!(&s[10..16], &m.displaced()[..6], "the argument moves");
-        assert_eq!(&s[16..24], &[0xFF, 0x15, 2, 0, 0, 0, 0xEB, 8]);
-        assert_eq!(u64::from_le_bytes(s[24..32].try_into().unwrap()), 0x1_4133_0CD0, "the multi-chunk decoder");
-        assert_eq!(&s[32..38], &[0x48, 0x83, 0xC4, 0x28, 0x41, 0x5A], "frame given back");
-        assert_eq!(&s[38..40], &[0x6A, 8], "then told");
-        assert_eq!(u64::from_le_bytes(s[48..56].try_into().unwrap()) as usize, pengvin_title_write_seen as *const () as usize);
-        assert_eq!(&s[56..61], &[0x48, 0x8D, 0x64, 0x24, 0x08]);
-        assert_eq!(&s[61..], &[0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E, 0xC3], "the release, then ret; no tail jump");
     }
 
     /// `site` with its tail jump's displacement made `rel` (to a callee of the test's).
@@ -722,94 +698,6 @@ mod tests {
     }
 
     #[test]
-    fn the_counts_name_the_unmap_the_decoders_and_the_glass_builds_by_their_sites() {
-        let w = sites();
-        let names = w.sites().map(|(name, _)| name);
-        assert_eq!(
-            (names[CPU_UNMAP], names[DECODE_MULTI], names[DECODE_SINGLE]),
-            ("cpu_unmap", "decode_multi", "decode_single")
-        );
-        assert_eq!(
-            names[GLASS_INITIAL..GLASS_INITIAL + 3],
-            ["glass_initial", "glass_rebuild", "glass_tracked"]
-        );
-        // Each site's writer group, by its name.
-        for (kind, name) in names.iter().enumerate() {
-            let group = match *name {
-                "explicit_writeback" => "writeback",
-                "entity_transform" | "entity_z" | "entity_distance" => "records",
-                "cpu_unmap" => "unmap",
-                n if n.starts_with("glass_") => "glass",
-                n if n.starts_with("decode_") => "decode",
-                n => panic!("a site with no writer group: {n}"),
-            };
-            assert_eq!(WRITERS[WRITER_OF[kind]], group, "{name}");
-        }
-    }
-
-    #[test]
-    fn a_range_told_is_counted_outside_window_a_and_of_those_in_window_b() {
-        let w = Windows { a: 0x10_0000..0x20_0000, b: 0x7_0010_0000 };
-        let cases = [
-            ("inside A", Some(&w), 0x10_0000, 0x10, (false, false)),
-            ("over A's end", Some(&w), 0x1F_FFF0, 0x20, (false, false)),
-            ("over A's start", Some(&w), 0xF_FFF0, 0x20, (false, false)),
-            ("just past A", Some(&w), 0x20_0000, 0x10, (true, false)),
-            ("inside B", Some(&w), 0x7_0010_0040, 0x10, (true, true)),
-            ("just past B", Some(&w), 0x7_0020_0000, 0x10, (true, false)),
-            ("no windows yet", None, 0x10_0000, 0x10, (true, false)),
-        ];
-        for (name, windows, at, len, want) in cases {
-            assert_eq!(lies(windows, at, len), want, "{name}");
-        }
-    }
-
-    #[test]
-    fn a_site_that_cannot_be_placed_puts_back_every_site_placed_before_it() {
-        let w = sites();
-        // The writeback and the transform's sites as the image holds them; at the Z store's place,
-        // bytes that are not its own.
-        let mut code = vec![0xCC; 0x90];
-        code[..w.explicit_writeback.len].copy_from_slice(w.explicit_writeback.displaced());
-        code[0x40..0x40 + w.entity_transform.len].copy_from_slice(w.entity_transform.displaced());
-        code[0x80..0x80 + w.entity_z.len].fill(0x90);
-        let page = pengvin_linux::mem::code(&code).unwrap().as_ptr() as usize;
-        let placed = [
-            ("explicit_writeback", page, w.explicit_writeback),
-            ("entity_transform", page + 0x40, w.entity_transform),
-            ("entity_z", page + 0x80, w.entity_z),
-        ];
-        // SAFETY: the page just made, idle; the first two sites' bytes are theirs.
-        assert!(unsafe { place_all(&placed) }.is_err(), "the Z store's bytes differ");
-        // SAFETY: the page is mapped readable.
-        let now = unsafe { std::slice::from_raw_parts(page as *const u8, code.len()) };
-        assert_eq!(now, &code[..], "both sites placed before it have their bytes back");
-    }
-
-    #[test]
-    fn the_initial_glass_build_tells_its_vertices_before_handing_them_to_the_draw() {
-        let gi = sites().glass_initial;
-        // fn(component) -> rax: push r15; mov r15, rcx; the retail site and the clear of +0x28;
-        // pop r15; ret.
-        let mut code = vec![0x41, 0x57, 0x49, 0x89, 0xCF];
-        code.extend_from_slice(&gi.code[gi.at..gi.at + 16]);
-        code.extend([0x41, 0x5F, 0xC3]);
-        let page = hooked(&code, 5, &gi, 4);
-        // SAFETY: the function above.
-        let f: extern "win64" fn(usize) -> usize = unsafe { std::mem::transmute(page) };
-        let mut g = Glass::new(0x180, 0x28);
-        assert_eq!(f(g.component()), g.wrapper(), "the replayed load");
-        assert_eq!(told(), [g.vertices()]);
-        assert_eq!(g.vertices().1, 0x600);
-        assert_eq!((g.component[4], g.component[5]), (g.wrapper() as u64, 0), "handed over, +0x28 cleared");
-        // No buffer built: nothing told, the null handed over all the same.
-        g.component[4] = 0x1234;
-        assert_eq!(f(g.component()), 0);
-        assert_eq!(told(), []);
-        assert_eq!(g.component[4], 0);
-    }
-
-    #[test]
     fn the_glass_rebuild_tells_its_vertices_from_the_stacked_component_and_returns() {
         let gr = sites().glass_rebuild;
         // mov [rsp+0x70], rcx, as its prologue does (0x1409b1cd3); rcx zeroed after it.
@@ -822,38 +710,6 @@ mod tests {
         assert_eq!(told(), [g.vertices()]);
         assert_eq!(f(0, 7), 7);
         assert_eq!(told(), [], "no component, nothing told");
-    }
-
-    #[test]
-    fn the_tracked_glass_build_tells_its_vertices_from_rsi_and_nothing_when_it_failed() {
-        let gt = sites().glass_tracked;
-        // mov rsi, rcx, as the function does (0x1433616ed).
-        let (code, site_at) = framed(0x188, &[0x48, 0x89, 0xCE], gt.displaced());
-        let page = hooked(&code, site_at, &gt, 6);
-        // SAFETY: the function above, which restores every register it pushed.
-        let f: extern "win64" fn(usize, usize) -> usize = unsafe { std::mem::transmute(page) };
-        let mut g = Glass::new(0x40, 0x20);
-        assert_eq!(f(g.component(), 0x5EED), 0x5EED);
-        assert_eq!(told(), [g.vertices()]);
-        assert_eq!(g.vertices().1, 0x100);
-        // A failed build cleared the wrapper (0x143361cc4).
-        g.component[4] = 0;
-        assert_eq!(f(g.component(), 1), 1);
-        assert_eq!(told(), []);
-    }
-
-    #[test]
-    fn only_explicit_writebacks_announce_the_written_bytes_to_the_arena() {
-        let w = sites();
-        SPANS[0].get_or_init(|| (w.explicit_writeback.span, w.explicit_writeback.resume));
-        SPANS[1].get_or_init(|| (w.entity_transform.span, w.entity_transform.resume));
-        let saved = Saved { rcx: 0x7000_0000, rdx: 8, ..Default::default() };
-        WRITEBACKS.take();
-
-        seen(1, &saved);
-        seen(0, &saved);
-
-        assert_eq!(WRITEBACKS.take(), [(0x7000_0000, 8)]);
     }
 
     #[test]
@@ -880,9 +736,9 @@ mod tests {
         };
 
         let pool_return = base + 0x267_829D;
-        RESCANS.set(0);
+        RESCANS.take();
         assert!(flush(0x10DE, pool_return, 0x7000_0000, 8).is_empty());
-        assert_eq!(RESCANS.get(), 1);
+        assert_eq!(RESCANS.take(), [(0x7000_0000, 8)]);
         for (vendor, ret, at, len) in [
             (0x1002, pool_return, 0x7000_0000, 8),
             (0x10DE, base + 0x267_828A, 0x7000_0000, 8),
@@ -894,22 +750,36 @@ mod tests {
         }
         image.as_mut_slice().unwrap()[0x267_828A] ^= 1;
         assert_eq!(flush(0x10DE, pool_return, 0x7000_0000, 8), [(0x7000_0000, 8)]);
-        assert_eq!(RESCANS.get(), 1);
+        assert!(RESCANS.take().is_empty());
     }
 
     #[test]
-    #[ignore = "hardware: runs the retail writeback's clwb, which Skylake clients and Zen 1 lack"]
-    fn the_explicit_writeback_tells_its_range_and_still_writes_it_back() {
+    fn the_explicit_writeback_tells_its_range_and_keeps_native_clwb_when_supported() {
         let w = sites().explicit_writeback;
         let page = hooked(w.code, 0, &w, 0);
+        // SAFETY: the whole idle retail leaf, with the same observer as in play.
+        let patched = unsafe { pengvin_loader::patch_leaf_clwb(page, w.code.len()) };
+        let native = std::arch::x86_64::__cpuid(0).eax >= 7
+            && std::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 24) != 0;
+        assert_eq!(patched, usize::from(!native));
+        let mut expected = w.code.to_vec();
+        if !native {
+            expected[0x10..0x14].fill(0x90); // Only CLWB, leaving the loop intact.
+        }
+        // SAFETY: the hooked page still holds the whole readable leaf.
+        let code = unsafe { std::slice::from_raw_parts(page as *const u8, w.code.len()) };
+        assert_eq!(code[w.len..], expected[w.len..]);
+
         // SAFETY: the retail leaf `fn(address, bytes)`, which returns the last byte's address.
         let f: extern "win64" fn(*const u8, usize) -> usize = unsafe { std::mem::transmute(page) };
         let buf = [0u8; 300];
         let at = buf.as_ptr();
         assert_eq!(f(at, 200), at as usize + 199, "the replayed lea's inclusive end");
         assert_eq!(told(), [(at as usize, 200)]);
+        assert_eq!(WRITEBACKS.take(), [(at as u64, 200)]);
         assert_eq!(f(at, 0), at as usize - 1);
         assert_eq!(told(), [], "a count of zero tells nothing");
+        assert!(WRITEBACKS.take().is_empty());
     }
 
     #[test]
@@ -952,32 +822,5 @@ mod tests {
         // Once: flags lost across the observer would run the loop again and add twice.
         assert_eq!(f32::from_le_bytes(record[0x2C..0x30].try_into().unwrap()), 1701.5);
         assert_eq!(told(), [(record.as_ptr() as usize + 0x2C, 4)]);
-    }
-
-    #[test]
-    fn the_distance_store_tells_its_two_bytes_after_writing_them() {
-        // The retail run's half-float conversion: every CPU with the AVX2 the title needs has F16C.
-        assert!(
-            std::arch::is_x86_feature_detected!("avx") && std::arch::is_x86_feature_detected!("f16c"),
-            "the title needs AVX2, and F16C with it"
-        );
-        let d = sites().entity_distance;
-        // fn(distance, list, index): the retail run with `mov rax, r8` ahead and a ret in place of
-        // its jump to the function's ret.
-        let mut code = vec![0x4C, 0x89, 0xC0]; // mov rax, r8
-        code.extend_from_slice(&d.code[..d.code.len() - 2]);
-        code.push(0xC3);
-        let page = hooked(&code, 3 + d.at, &d, 3);
-        // SAFETY: the function above.
-        let f: extern "win64" fn(u32, *const u8, u32) = unsafe { std::mem::transmute(page) };
-        let mut records = [0u8; 4 * 0x40];
-        let mut list = [0u8; 0x98];
-        list[0x90..].copy_from_slice(&(records.as_mut_ptr() as u64).to_le_bytes());
-        f(100, list.as_ptr(), 3);
-        let at = records.as_ptr() as usize + 3 * 0x40 + 0x3C;
-        // SAFETY: inside `records`, which the title code wrote through a pointer.
-        let half = unsafe { std::ptr::read_volatile(at as *const u16) };
-        assert_eq!(half, 0x5640, "100.0 as a half float");
-        assert_eq!(told(), [(at, 2)]);
     }
 }

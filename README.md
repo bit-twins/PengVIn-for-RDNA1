@@ -1,21 +1,37 @@
-<div align="center">
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/splash.svg">
+    <img src="assets/logo-light.svg" alt="PengVIn" width="460">
+  </picture>
+</p>
 
-# PengVIn-RDNA1
+<h1 align="center">PengVIn-RDNA1</h1>
 
-### PengVIn 0.3.0 for AMD RDNA 1 GPUs on Linux (Vulkan / Patched RADV)
+<p align="center">
+  PengVIn 0.3.3 for AMD RDNA 1 GPUs on Linux (Vulkan / Patched RADV)
+</p>
 
 [![Architecture](https://img.shields.io/badge/Arch-RDNA%201%20%28gfx1010%20%7C%20gfx1011%20%7C%20gfx1012%29-ED1C24?style=for-the-badge&logo=amd&logoColor=white)](#hardware-compatibility)
 [![OS](https://img.shields.io/badge/OS-Linux-E95420?style=for-the-badge&logo=linux&logoColor=white)](#system-requirements)
 [![Graphics](https://img.shields.io/badge/Stack-Vulkan%20%7C%20Patched%20RADV-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](#quick-start)
 [![License](https://img.shields.io/badge/License-GPL--3.0--or--later-0A66C2?style=for-the-badge)](#credits--license)
 
-**Playable, crash-free PengVIn 0.3.0 on 8 GB AMD RDNA 1 cards (`Radeon Pro V540`, `V520`, `BC-160`, `RX 5700`, `RX 5700 XT`) — with `mesh_stream`, `pager_vram` VRAM placement, and upstream RDNA 2–4 support kept intact.**
+**Playable, crash-free PengVIn on 8 GB AMD RDNA 1 cards (`Radeon Pro V540`, `V520`, `BC-160`, `RX 5700`, `RX 5700 XT`) — with `mesh_stream`, `pager_vram` VRAM placement, and upstream RDNA 2–4 support kept intact.**
 
 [Benchmarks](#benchmarks) · [Supported GPUs](#hardware-compatibility) · [What Changed](#what-changed) · [Quick Start](#quick-start) · [Community Benchmarks](#community-benchmarks)
 
-</div>
+## Note
 
----
+Windows is not and will not be supported.
+
+NVIDIA is a preview on Nightly, for GTX 16, RTX 20, RTX 30, RTX 40 and RTX 50 cards. It is not ready to play: it can freeze or restart the whole PC.
+
+## Requirements
+
+- Linux with an AVX2-capable CPU.
+- AMD RDNA 1 (`gfx1010` / `gfx1011` / `gfx1012`) with patched RADV, or AMD RDNA 2, 3 or 4 (upstream parity, mostly optimized for RDNA4).
+- Git, [Rustup](https://rustup.rs), a C compiler and glslang.
+- Radicle is **not** needed for the default GitHub update channel; it is optional if you switch the launcher's Update Source to **Radicle**, or run the installer with `--radicle`, to use the signed Radicle channel.
 
 ## Benchmarks
 
@@ -32,14 +48,14 @@ Measured on an **AMD Radeon Pro V540** *(single Navi 12 die — identical silico
 **Built-in 150 s benchmark — v0.3.0-rdna1.3 (`dbfeb980` / `37247c3f`), Built-in TAAU (`display.upscaler=title`), Frame Generation off, die58 locked (`1900 MHz / 1125 mV`, `mclk 1200`, `130 W`):**
 
 | Resolution / quality | Internal → output | Mean FPS | 1% low | p95 / p99 | GPU busy | Peak VRAM |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| :--- | :--- | :---: | :---: | :--- | :---: | :---: |
 | **1080p Quality 67%** *(default)* | 1280×720 → 1920×1080 | **24.60** | 17.76 | 50.35 / 54.55 ms | 38.31 ms | 6,293 MiB |
 | **1440p Performance 50%** | 1280×720 → 2560×1440 | **24.64** *(+0.18%, noise)* | 17.52 | 50.28 / 54.92 ms | 38.14 ms | 5,973 MiB |
 | **1440p Quality 67%** | 1706×960 → 2560×1440 | **19.13** *(−22.22%)* | 14.36 | 63.21 / 66.84 ms | 49.67 ms | 6,304 MiB |
 
 *Same-session comparison; a separate locked 1080p baseline run measured 24.79 FPS mean (24.7975/24.7886, 1% low 17.82, peak 6,312 MiB). All runs: 0 faults, 0 errors, 0 lost frames, 0 frames >100 ms, junction ≤65 °C. 1440p Performance 50% reuses the same 1280×720 render at 1440p output, so its +0.18% is noise. 1440p Quality 67% renders 1706×960 (1.78× pixels) and costs 22.2% FPS; its measured run was clean, but its benchmark warm-up needed 11 attempts near ~19 FPS. Keep 1080p Quality as default; 1440p Performance 50% is the safe optional 1440p mode; 1440p Quality 67% is heavy/optional.*
 
----
+*These are the verified RDNA 1 fork baselines from the 0.3.0-rdna1 series; numbers for the upstream 0.3.3 rebase will be added once re-measured.*
 
 ## Hardware Compatibility
 
@@ -56,22 +72,18 @@ Measured on an **AMD Radeon Pro V540** *(single Navi 12 die — identical silico
 
 > **Navi 12 Note:** The V520, BC-160, and each die of the dual-die V540 use identical 36-CU / 8 GB HBM2 Navi 12 silicon (PCI IDs `1002:7360` and `1002:7362`). Multi-die scaling on the V540 is not supported.
 
----
-
 ## What Changed
 
-Upstream **PengVIn 0.3.0** targets RDNA 2–4 GPUs, though the codebase already includes `Gfx10_1` shader/compute-mesh paths and patched RADV (`VK_PENGVIN`) support. Running stock `0.3.0` on Navi 12 hit a deterministic `[gfxhub]` GPU page fault and reset in `pager_vram`.
+Upstream **PengVIn 0.3.3** targets RDNA 2–4 GPUs, though the codebase already includes `Gfx10_1` shader/compute-mesh paths and patched RADV (`VK_PENGVIN`) support. Running stock upstream on Navi 12 hit a deterministic `[gfxhub]` GPU page fault and reset in `pager_vram`.
 
-This fork fixes the fault without disabling `mesh_stream` or local VRAM placement, and packages a straightforward GitHub setup:
+This fork fixes the fault without disabling `mesh_stream` or local VRAM placement, and now rebases on upstream **0.3.3**:
 
 * **`pager_vram` `HostOnly` placement fix:** `HostOnly` ray-tracing chunks intentionally skip VRAM uploads, but could still land inside VRAM-bound Window B blocks and cause shaders to read stale/zeroed VRAM. Touched blocks now restore their RAM twin at Window B until emptied (`apps/pengvin/src/stream_pager/{ledger,startup,backing,held}.rs`), eliminating the GPU faults while keeping VRAM residency active everywhere else.
-* **Upstream `0.3.0` fast paths & RDNA 2–4 parity intact:** Keeps upstream's `Gfx10_1` shader translator and `mesh_via_compute` paths untouched. RDNA 2, 3, and 4 cards run their standard upstream paths and inherit the `pager_vram` fix.
+* **Upstream `0.3.3` fast paths & RDNA 2–4 parity intact:** Keeps upstream's `Gfx10_1` shader translator and `mesh_via_compute` paths untouched. RDNA 2, 3, and 4 cards run their standard upstream paths and inherit the `pager_vram` fix.
 * **RDNA 1 RADV provoking-vertex fixes:** `patches/mesa.patch` includes three functional gates (`radv_nir_lower_abi.c`, `radv_shader.c`, `radv_shader_info.c`) that restrict `LOAD_PROVOKING_VTX` handling to `gfx_level >= GFX10_3`, so `pengvin setup mesa` builds the matching RDNA 1 RADV driver out of the box.
-* **Direct GitHub installer:** Replaced the Radicle/Distrobox installer with a standard GitHub `install.sh` (`install`, `--check`, `--update`).
-* **GitHub updater fixes (v0.3.0-rdna1.2):** `install.sh --check` now performs a bounded, read-only lookup against the canonical `bit-twins/PengVIn-for-RDNA1` repository and prints only the 40-character commit SHA; updates fetch that canonical repository directly, and retired unstable/restore/clean-build options are disabled gracefully for legacy saved preferences.
+* **GitHub default update channel on upstream's Update Source:** Upstream 0.3.3's installer supports arbitrary Git hosts via `--host` / `--fetch` and the launcher's **Update Source** preferences. This fork defaults them to `bit-twins/PengVIn-for-RDNA1` on GitHub, so `install`, `--check` and `--update` work without Radicle. Switching the host to **Radicle** in the launcher — or passing `--radicle` to `install.sh` — restores upstream's signed release channel; custom hosts and channels are supported as well.
+* **Benchmark RADV identity and Mesa patch pin:** Benchmark exports record the active RADV library identity and expected versus built Mesa patch pins (`radv_pin`, `radv_current`, `radv_library`, `mesa_pin`), classify the pin as `match`, `stale`, `unknown` or `not-bundled`, and warn without ever rebuilding Mesa. Bundled pins are kept off external and system ICDs.
 * **Opt-in custom FSR 4 DLL (`paths.custom_fsr4_dll`):** Optional third-party FidelityFX Vulkan upscalers can be selected without replacing the pinned files in `deps/fsr4`; see [Optional: Third-Party Vulkan Upscalers](#optional-third-party-vulkan-upscalers).
-
----
 
 ## System Requirements
 
@@ -82,8 +94,6 @@ This fork fixes the fault without disabling `mesh_stream` or local VRAM placemen
 * **Storage:** NVMe SSD
 * **Build Toolchain:** Rust `1.100.1` (pinned via `rust-toolchain.toml`), plus standard Mesa build tools (`git`, `python3`, `python3-venv`, `gcc`/`g++`, `pkg-config`, `ninja`, `glslangValidator`, `make`, `flex`, `bison`, and XCB/Wayland dev headers)
 
----
-
 ## Quick Start
 
 ### Option A: Automated Installer
@@ -93,6 +103,16 @@ git clone https://github.com/bit-twins/PengVIn-for-RDNA1.git
 cd PengVIn-for-RDNA1
 ./install.sh
 ```
+
+The installer builds from source, which takes a while, then opens; from then on PengVIn is in your application menu and the launcher's **Check** / **Update** actions use the GitHub channel. To use upstream's signed Radicle releases instead, install [Radicle](https://radicle.dev):
+
+```sh
+curl -sSfL https://radicle.dev/install | sh
+rad auth
+rad node start
+```
+
+then select **Radicle** in the launcher's Update Source preferences — its Check and Update actions then pass `--radicle` to the installer — or run the installer with `--radicle` yourself, or with `--host=` pointing at your chosen Git repository and `--fetch=git` (or `gh`, or a custom fetch command). With no source chosen at all, as with a plain `./install.sh`, the installer uses this fork's GitHub channel.
 
 ### Option B: Manual Build & Run
 
@@ -119,19 +139,30 @@ cargo build --release -p pengvin
 
 ### Updating from v0.3.0-rdna1.1 or earlier
 
-Launchers built before v0.3.0-rdna1.2 (`78d3af0` / `2236850`) embed the old updater call and can fail with exit 12. Update once from a terminal with the new installer:
+Launchers built before v0.3.0-rdna1.2 (`78d3af0` / `2236850`) embed the old updater call and can fail with exit 12. Update once from a terminal with the current installer:
 
 ```bash
-git clone https://github.com/bit-twins/PengVIn-for-RDNA1.git /tmp/pengvin-rdna1.2 && /tmp/pengvin-rdna1.2/install.sh --update
+git clone https://github.com/bit-twins/PengVIn-for-RDNA1.git /tmp/pengvin-rdna1 && /tmp/pengvin-rdna1/install.sh --update
 ```
 
 After that one-time update, future **Check** and **Update** actions in the launcher work normally. Build tools are required for the one-time update, the same as a fresh install.
 
----
+## DLSSNR-AMD
+
+Upstream 0.3.3's PengVIn can run DLSSNR-AMD neural rendering on an AMD RDNA 4 GPU with RADV. It processes each real scene after upscaling and before frame generation, leaving the title's separate UI and PengVIn overlays untouched. Both SDR and HDR10 work. For HDR10, PengVIn applies the model's changes to the original 10-bit scene in linear light. The first activation builds the network in the background.
+
+In **Graphics Components → Neural rendering**, click **Install**. It downloads NVIDIA's `nvngx_dlssnr.dll` 310.9.16 from [RankFTW/rhi-repo](https://github.com/RankFTW/rhi-repo/releases/tag/dlssnr-310.9.16-nvidia) and checks it against a known SHA-256. **Choose file…** uses your own copy instead (310.9.16 or 310.8.0), or a ZIP containing it. Enable and tune DLSSNR-AMD under **Graphics → Neural rendering**. Setup builds the native Vulkan adapter, verifies the release files, and extracts the model weights without loading the DLL. It needs a C++ compiler, Vulkan headers and loader development files, and Python 3.
+
+```sh
+pengvin setup dlssnr
+pengvin run --set display.neural_rendering=true
+```
+
+You can choose `CC_SMALL_FP8`, `CC_SILVER_AARDWOLD`, or the optimized version of either for the next launch. Setup makes the optimized models from the ones in your DLL. **Model quality** sets how much of an optimized model runs in its faster form. PengVIn selects an available model automatically if the chosen one is not installed. See the [DLSSNR-AMD release](https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/releases/v0.1.1-alpha-hotfix) for model and driver details.
 
 ## Optional: Third-Party Vulkan Upscalers
 
-PengVIn can serve a user-supplied FidelityFX Vulkan upscaler DLL instead of the pinned stock AMD upscaler. Nothing third-party is bundled or downloaded by PengVIn, and the stock frame generation DLL and license in `deps/fsr4` remain pinned and verified.
+PengVIn-RDNA1 can serve a user-supplied FidelityFX Vulkan upscaler DLL instead of the pinned stock AMD upscaler. Nothing third-party is bundled or downloaded, and the stock frame generation DLL and license in `deps/fsr4` remain pinned and verified.
 
 1. Put the DLL somewhere you control, for example `~/.local/share/PengVIn/custom/amd_fidelityfx_upscaler_vk.dll`.
 2. Point `config.toml` at it:
@@ -145,13 +176,9 @@ PengVIn can serve a user-supplied FidelityFX Vulkan upscaler DLL instead of the 
 
 Canonical Navi 12 result with a user-supplied HelixSR `HLX FSR 4` 3.4.1 DLL (`1900 MHz`, 1280×720 → 1920×1080 Quality 67%, frame generation off): **32.4 FPS native**, with provider `HLX FSR 4 (4.1.2)` tier 3. With 2× FG, the same configuration measured **61.1 FPS presented** in spins and **45.3 FPS presented** in the paced built-in benchmark. On 8 GB cards this is a strict VRAM floor: roughly **320–400 MiB free VRAM** at worst. Third-party DLLs are user-supplied and not supported by PengVIn's authors; check their source and license yourself.
 
----
-
 ## Community Benchmarks
 
 Community-submitted reports for other RDNA 1 systems are kept in [docs/community-benchmarks.md](docs/community-benchmarks.md). They are unverified and configuration-dependent; see the verified [benchmarks](#benchmarks) above for the canonical results. To contribute, open an [FPS & Hardware Report](../../issues/new?template=fps-report.md).
-
----
 
 ## Troubleshooting
 
@@ -168,8 +195,6 @@ Community-submitted reports for other RDNA 1 systems are kept in [docs/community
 
 </details>
 
----
-
 ## Contributing & Maintenance
 
 RDNA 1 maintenance follows a sustainable cadence: major upstream PengVIn rebases plus focused, tested RDNA 1 fixes. Contributions are welcome from Linux, Rust, and RADV developers, especially RX 5700 / RX 5700 XT owners for testing and triage. See [CONTRIBUTING.md](CONTRIBUTING.md) for hard rules and minimum PR checks.
@@ -180,9 +205,63 @@ RDNA 1 maintenance follows a sustainable cadence: major upstream PengVIn rebases
 
 Tips are optional and do not paywall builds, prioritize fixes, or create any support or SLA promise.
 
----
-
 ## Credits & License
 
 * Built on upstream **PengVIn** (hosted on Radicle). All credit for the core runtime, shader translator, and RADV patches goes to the upstream PengVIn developers.
 * Licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`) — see [LICENSE](LICENSE) for details.
+
+### Upstream Credits
+
+- 2SHY
+- AnitaNothahit
+- Arisechikun
+- Boobaloo
+- Cadyx
+- cbd
+- cerealfordinner
+- Class
+- ClosetPie
+- Communist Austin Ayers
+- d@wgson
+- Dazd
+- deadkid14
+- Dot
+- ę
+- eryk (larp)
+- Exo
+- FLOPPY
+- Florens
+- Freaknd
+- Fufunatorious
+- goldfishdev
+- Hellbound
+- HeroOfOlympus
+- Hufflez
+- igotinfected
+- Keldix
+- Kroete
+- ligmaballs
+- lobomfz
+- LOCKhart
+- luke was here :)
+- Noranumi
+- owlw
+- P@bc
+- post
+- Raptorbk45
+- Rollins
+- sandhu-s
+- Semog
+- SenNerd
+- Smimo
+- tav5c
+- umceko
+- v.v
+- Valak
+- VC12
+- volcie
+- zocram
+
+### Extra credits
+
+my beautiful wife

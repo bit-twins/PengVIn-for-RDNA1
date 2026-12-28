@@ -21,8 +21,8 @@ pub struct Row {
 }
 
 pub struct View {
-    pub rows: [Row; 3],
-    pub selected: usize,
+    pub rows: Vec<Row>,
+    pub selected: Option<usize>,
 }
 
 pub(crate) fn on() -> bool {
@@ -71,8 +71,7 @@ pub fn scroll(notches: i32) -> bool {
 }
 
 fn label(source: u32, fallback: &'static str) -> &'static str {
-    let homes = super::HOME_KEYS.lock().unwrap_or_else(|p| p.into_inner());
-    let Some(&(_, vk)) = homes.iter().find(|&&(button, _)| button == source) else {
+    let Some(vk) = super::home_key(&super::profile().homes, source, true) else {
         return fallback;
     };
     match vk {
@@ -81,11 +80,21 @@ fn label(source: u32, fallback: &'static str) -> &'static str {
         0x7e => "Middle click",
         0x7f => "Mouse 4",
         0x80 => "Mouse 5",
-        _ => crate::prompts::cap_token_for_vk(vk).unwrap_or(fallback),
+        _ => super::key_token(vk).unwrap_or(fallback),
     }
 }
 
 pub fn view() -> Option<View> {
+    if super::eases_triggers(super::capture()) {
+        if super::pad_first() {
+            return None;
+        }
+        let row = |(source, name)| {
+            let level = super::drill::level(source);
+            Row { label: label(source, name), percent: (level * 100.0).round() as u8, held: level > 0.0 }
+        };
+        return Some(View { rows: TRIGGERS.into_iter().rev().map(row).collect(), selected: None });
+    }
     if !on() {
         return None;
     }
@@ -95,11 +104,11 @@ pub fn view() -> Option<View> {
     }
     let [(right, right_name), (left, left_name)] = TRIGGERS;
     Some(View {
-        rows: [
+        rows: vec![
             Row { label: "Move", percent: percent(MOVE), held: held[MOVE] },
             Row { label: label(right, right_name), percent: percent(1), held: held[1] },
             Row { label: label(left, left_name), percent: percent(2), held: held[2] },
         ],
-        selected: SELECTED.load(Ordering::Relaxed),
+        selected: Some(SELECTED.load(Ordering::Relaxed)),
     })
 }

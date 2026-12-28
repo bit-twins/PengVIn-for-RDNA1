@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use serde::Serialize;
 
 use super::failure::{At, Failure};
+use super::vkbasalt::{self, Filter};
 
 const DRIVER_PREFIXES: [&str; 5] = ["RADV_", "ACO_", "MESA_", "AMD_", "__GL_"];
 const DRIVER_VARIABLES: [&str; 12] = [
@@ -30,11 +31,21 @@ pub fn driver_variable(key: &str) -> bool {
     DRIVER_PREFIXES.iter().any(|prefix| key.starts_with(prefix)) || DRIVER_VARIABLES.contains(&key)
 }
 
+pub(crate) fn clear_driver_env(command: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(driver_variable) {
+            command.env_remove(key);
+        }
+    }
+}
+
 pub struct Unit {
     pub name: String,
     pub memory_mib: u64,
+    pub cpu_weight: Option<u32>,
     pub swap: crate::settings::Memory,
     pub stop_within_s: Option<u32>,
+    pub yields: bool,
 }
 
 pub struct Spec<H> {
@@ -50,7 +61,8 @@ pub struct Spec<H> {
 
 pub struct Prepared {
     pub command: Command,
-    pub handoff: OwnedFd,
+    pub files: Vec<OwnedFd>,
+    pub note: Option<&'static str>,
     pub channel: Option<(PipeReader, PipeWriter)>,
 }
 
@@ -71,13 +83,24 @@ impl<H: Serialize> Spec<H> {
         let channel = if self.channel { Some(std::io::pipe().at("a pipe")?) } else { None };
         let mut command = match &self.unit {
             Some(unit) => {
+                // A missing program would look like a child that started and died
+                // because the process we spawn here is the scope manager.
+                if !self.exe.try_exists().at(self.exe.display())? {
+                    return Err(Failure::Tool("Restart PengVIn because its executable is no longer available.".into()));
+                }
                 let mut command = Command::new("systemd-run");
                 command
                     .args(["--user", "--scope", "--collect", "--quiet", "--unit", &unit.name])
                     .args(["-p", &format!("MemoryMax={}M", unit.memory_mib)])
                     .args(["-p", &format!("MemorySwapMax={}M", unit.swap.mib())]);
+                if let Some(weight) = unit.cpu_weight {
+                    command.args(["-p", &format!("CPUWeight={weight}")]);
+                }
                 if let Some(seconds) = unit.stop_within_s {
                     command.args(["-p", &format!("TimeoutStopSec={seconds}")]);
+                }
+                if unit.yields {
+                    command.args(["-p", "CPUWeight=1", "-p", "IOWeight=1"]);
                 }
                 command.arg("--").arg(&self.exe);
                 command
@@ -94,12 +117,24 @@ impl<H: Serialize> Spec<H> {
         if !self.tail.is_empty() {
             command.arg("--").args(&self.tail);
         }
-        for (key, _) in std::env::vars_os() {
-            if key.to_str().is_some_and(driver_variable) {
-                command.env_remove(key);
-            }
-        }
+        clear_driver_env(&mut command);
         command.envs(&self.env).stdin(Stdio::null()).process_group(0);
+        let mut files = vec![handoff];
+        let mut note = None;
+        if self.command == "title" && let Some(filter) = vkbasalt::filtered(&self.env) {
+            match filter {
+                Filter::Disable => {
+                    command.env_remove("ENABLE_VKBASALT");
+                }
+                Filter::Keep(config) => {
+                    let file = memfd(config.as_bytes())?;
+                    inherited.push(file.as_raw_fd());
+                    command.env("VKBASALT_CONFIG_FILE", format!("/proc/self/fd/{}", file.as_raw_fd()));
+                    files.push(file);
+                }
+            }
+            note = Some("Missing vkBasalt effects will be skipped.");
+        }
         unsafe {
             command.pre_exec(move || {
                 for fd in &inherited {
@@ -110,7 +145,7 @@ impl<H: Serialize> Spec<H> {
                 Ok(())
             });
         }
-        Ok(Prepared { command, handoff, channel })
+        Ok(Prepared { command, files, note, channel })
     }
 }
 

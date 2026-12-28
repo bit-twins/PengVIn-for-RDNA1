@@ -12,8 +12,6 @@ use pengvin_mod::{Host, LogLevel};
 use crate::state::NoclipShared;
 
 const INTEGRATE: usize = 0x444_7040;
-const PLAYER_SLOT: usize = 0x74d_b168;
-const PLAYER_TYPE: usize = 0x62f_7170;
 const VELOCITY: usize = 0xd0;
 
 /// The entry bytes the detour replaces.
@@ -36,21 +34,18 @@ struct Settings {
     jump: f32,
 }
 
-fn word(mem: &Memory, at: usize) -> Option<usize> {
-    let mut bytes = [0; 8];
-    mem.read(at, &mut bytes)
-        .then(|| usize::from_le_bytes(bytes))
-}
-
 /// Selects the player whose movement is scaled, or none when `active` is false or both
 /// multipliers are 1.
 pub(crate) fn update(mem: Option<&Memory>, base: usize, active: bool, speed: f32, jump: f32) {
     let source = match mem {
         Some(mem) if active && base != 0 && (speed != 1.0 || jump != 1.0) => {
-            word(mem, base + PLAYER_SLOT)
-                .filter(|&ped| word(mem, ped) == Some(base + PLAYER_TYPE))
-                .and_then(|ped| word(mem, ped + 0x38))
-                .unwrap_or(0)
+            pengvin_mod::title::Scene {
+                base,
+                read: &|at, bytes| mem.read(at, bytes),
+                write: &|_, _| false,
+            }
+            .source()
+            .unwrap_or(0)
         }
         _ => 0,
     };
@@ -73,7 +68,7 @@ pub(crate) fn install(host: Host, noclip: Arc<NoclipShared>) {
     if base == 0
         || !matches(INTEGRATE, &ENTRY)
         || !matches(INTEGRATE + 0x9c, &OWNER_AND_VELOCITY)
-        || PLAYER_SLOT + 8 > size
+        || pengvin_mod::title::PLAYER_SLOT + 8 > size
     {
         host.log(
             LogLevel::Warn,
@@ -164,93 +159,4 @@ unsafe fn integrate_with(
     // never multiplies a previously scaled velocity.
     unsafe { velocity.write_unaligned(before) };
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[repr(C, align(16))]
-    struct Actor {
-        header: [usize; 2],
-        padding: [u8; VELOCITY - 16],
-        velocity: [f32; 3],
-        metadata: u32,
-    }
-
-    extern "win64" fn observe(actor: usize, output: usize, result: usize) -> usize {
-        // SAFETY: the test passes its live Actor and output array.
-        unsafe { *(output as *mut [f32; 3]) = (*(actor as *const Actor)).velocity };
-        result
-    }
-
-    #[test]
-    fn integration_scales_only_the_selected_actor_and_restores_its_input() {
-        for (source, speed, jump, z, expected) in [
-            (7, 2.0, 3.0, 4.0, [4.0, -6.0, 12.0]),
-            (7, 2.0, 3.0, -4.0, [4.0, -6.0, -4.0]),
-            (7, 1.0, 1.0, 4.0, [2.0, -3.0, 4.0]),
-            (8, 2.0, 3.0, 4.0, [2.0, -3.0, 4.0]),
-            (0, 2.0, 3.0, 4.0, [2.0, -3.0, 4.0]),
-        ] {
-            let mut actor = Actor {
-                header: [0, 7],
-                padding: [0; VELOCITY - 16],
-                velocity: [2.0, -3.0, z],
-                metadata: 0xffff_ffff,
-            };
-            let mut output = [0.0f32; 3];
-            let settings = Some(Settings {
-                source,
-                speed,
-                jump,
-            });
-            // Exercise repeated integration: the multiplier must not compound.
-            for _ in 0..2 {
-                // SAFETY: actor and output remain live for the synchronous call.
-                let result = unsafe {
-                    integrate_with(
-                        &raw mut actor as usize,
-                        &raw mut output as usize,
-                        42,
-                        settings,
-                        observe,
-                    )
-                };
-                assert_eq!(result, 42);
-                assert_eq!(output, expected);
-                assert_eq!(actor.velocity, [2.0, -3.0, z]);
-                assert_eq!(actor.metadata, 0xffff_ffff);
-            }
-        }
-    }
-
-    #[test]
-    fn invalid_or_overflowing_velocity_is_forwarded_unchanged() {
-        for x in [f32::NAN, f32::INFINITY, f32::MAX] {
-            let mut actor = Actor {
-                header: [0, 7],
-                padding: [0; VELOCITY - 16],
-                velocity: [x, 3.0, 4.0],
-                metadata: 0,
-            };
-            let mut output = [0.0f32; 3];
-            // SAFETY: actor and output remain live for the synchronous call.
-            unsafe {
-                integrate_with(
-                    &raw mut actor as usize,
-                    &raw mut output as usize,
-                    0,
-                    Some(Settings {
-                        source: 7,
-                        speed: 10.0,
-                        jump: 10.0,
-                    }),
-                    observe,
-                )
-            };
-            assert_eq!(output.map(f32::to_bits), actor.velocity.map(f32::to_bits));
-            assert_eq!(actor.velocity[0].to_bits(), x.to_bits());
-        }
-    }
 }

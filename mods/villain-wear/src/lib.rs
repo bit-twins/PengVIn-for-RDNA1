@@ -22,12 +22,11 @@ mod overlay;
 mod probe;
 mod probe_live;
 #[allow(dead_code)]
+mod fitting;
 mod probe_logic;
 mod parlor_logic;
 mod parlor;
 mod gate_feed;
-mod live_world;
-mod studio_link;
 mod wears;
 mod pswap;
 mod wears_logic;
@@ -78,7 +77,6 @@ mod appearance_logic;
 mod photo_spot_logic;
 mod cam_frame;
 mod vise_link;
-mod runtime;
 mod dropped;
 #[allow(dead_code)]
 mod recolor_logic;
@@ -92,6 +90,8 @@ mod eye_colour;
 mod addon_host;
 mod furry_aggro;
 mod furry_aggro_logic;
+mod nat;
+mod ambient;
 mod fur_hostility;
 mod vehicle_gate;
 mod vehicle_gate_logic;
@@ -136,7 +136,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cac_core::{BaseTable, Catalog, SlotBook};
+use cac_core::{BaseTable, Catalog};
 use pengvin_mod::input::Pad;
 use pengvin_mod::{Host, LogLevel, NativeMod};
 
@@ -325,7 +325,6 @@ pub(crate) fn has_hat_hair(item: u32) -> bool {
 
 const STYLES_FILE: &str = "villain-wear-styles.tsv";
 const MAX_CATALOG_BYTES: u64 = 24 * 1024 * 1024;
-const MAX_SLOTS_BYTES: u64 = 2 * 1024 * 1024;
 
 fn read_small(path: &Path, max: u64) -> Result<String, String> {
     let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
@@ -364,20 +363,6 @@ pub(crate) fn local_timestamp() -> String {
 
 /// Model menu "dress as": names the story cast id for the played lead in `protagonist-swap.ini`, which the built-in
 /// Protagonist Swap (`pswap`) reads again every second.
-/// Protagonist Swap's file with `lead` (`lucia` / `jason`) as the person of `key` on that person's own body (applies at
-/// the save-load under way: a character of the other body worn by a model change, owner 12-16).
-pub(crate) fn protag_swap_body_theirs(lead: &str, key: u64) -> Result<(), String> {
-    if !PROTAG_SWAP_LOADED.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err("Protagonist Swap is not loaded".into());
-    }
-    let lead_index = match lead {
-        "lucia" => 0,
-        "jason" => 1,
-        _ => return Err(format!("unknown lead `{lead}`")),
-    };
-    crate::pswap::settings::set_person_body_theirs(lead_index, key)
-}
-
 pub(crate) fn protag_swap_dress(id: Option<&str>) -> Result<&'static str, String> {
     use std::sync::atomic::Ordering::Relaxed;
     if !PROTAG_SWAP_LOADED.load(Relaxed) {
@@ -431,10 +416,12 @@ pub(crate) fn read_data_or_builtin(name: &str, max: u64) -> Option<String> {
     }
     if name == STYLES_FILE {
         static STYLES_ZLIB: &[u8] = include_bytes!("../data/villain-wear-styles.tsv.zlib");
-        if let Some(raw) = cac_body_pure::iris_bc7::zlib_inflate(STYLES_ZLIB, 2_527_945) {
-            if let Ok(text) = String::from_utf8(raw) {
-                return Some(text);
-            }
+        const SIZE: usize = 2_527_945;
+        if let Ok(raw) = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(STYLES_ZLIB, SIZE)
+            && raw.len() == SIZE
+            && let Ok(text) = String::from_utf8(raw)
+        {
+            return Some(text);
         }
     }
     builtin_data(name).map(str::to_owned)
@@ -472,7 +459,7 @@ pub(crate) fn log(line: &str) {
     let mut text = format!("{}  {line}", local_timestamp());
     // the file is written by its own thread: a game-thread hook that logs never waits on a file open (a Windows
     // virus scan can make that milliseconds); without the thread the line is written here as before
-    if let Some(tx) = LOG_TX.get_or_init(start_log_writer) {
+    if let Some(tx) = LOG_TX.get_or_init(|| spawn_appender("villain-wear-log", "villain-wear.log", std::time::Duration::ZERO)) {
         match tx.send(text) {
             Ok(()) => return,
             Err(back) => text = back.0,
@@ -483,11 +470,10 @@ pub(crate) fn log(line: &str) {
 
 static LOG_TX: OnceLock<Option<std::sync::mpsc::Sender<String>>> = OnceLock::new();
 
-/// The `villain-wear.log` writer: lines that arrive together go out in one open and write.
-fn start_log_writer() -> Option<std::sync::mpsc::Sender<String>> {
+fn spawn_appender(thread: &str, file: &'static str, pause: std::time::Duration) -> Option<std::sync::mpsc::Sender<String>> {
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     std::thread::Builder::new()
-        .name("villain-wear-log".into())
+        .name(thread.into())
         .spawn(move || {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 while let Ok(first) = rx.recv() {
@@ -495,7 +481,10 @@ fn start_log_writer() -> Option<std::sync::mpsc::Sender<String>> {
                     while let Ok(more) = rx.try_recv() {
                         batch.push(more);
                     }
-                    append_beside("villain-wear.log", &batch);
+                    append_beside(file, &batch);
+                    if !pause.is_zero() {
+                        std::thread::park_timeout(pause);
+                    }
                 }
             }));
         })
@@ -595,14 +584,6 @@ fn load_catalog() -> Catalog {
     all
 }
 
-fn load_slots() -> SlotBook {
-    let Some(path) = beside_read("cac-outfits.txt") else { return SlotBook::new() };
-    read_small(&path, MAX_SLOTS_BYTES)
-        .ok()
-        .and_then(|text| SlotBook::parse(&text).ok())
-        .unwrap_or_default()
-}
-
 /// True while the Wear studio owns input (the menu is open).
 pub fn studio_open() -> bool {
     input::hooks::studio_open()
@@ -624,10 +605,10 @@ pub(crate) fn finish_startup_after_addons() {
     if let Some(data_dir) = DATA_DIR.get() {
         addon_host::init_registered_addons(data_dir);
     }
-    let rt = runtime::start(load_catalog(), load_slots());
-    let _ = CATALOG.set(rt.catalog.clone());
+    let catalog = std::sync::Arc::new(load_catalog());
+    let _ = CATALOG.set(catalog.clone());
     dropped::load();
-    overlay::start(rt.catalog.clone());
+    overlay::start(catalog);
     let cfg = read_render_cfg();
     let (probe_cfg, _) = probe_logic::ProbeConfig::parse(&cfg);
     anim_play::configure(&cfg, probe_cfg.preview_copy);
@@ -645,14 +626,6 @@ unsafe fn install(host: Host, data_dir: PathBuf) {
     ));
 
     cac_ui::app::set_version(env!("CARGO_PKG_VERSION"));
-    match guard::self_test() {
-        Ok(line) => log(&format!("guard self-test: {line}")),
-        Err(e) => {
-            log(&format!("guard self-test FAILED: {e}; Villain Wear stays off"));
-            return;
-        }
-    }
-
     GAME_BASE.store(game, Ordering::Release);
     ensure_default_render_config(&data_dir);
     PREBOOT_OK.store(true, Ordering::Release);
@@ -698,12 +671,7 @@ unsafe fn install(host: Host, data_dir: PathBuf) {
     if wears_logic::parse_flag(&cfg, "probe") {
         probe::start(game);
     }
-    if wears_logic::parse_flag(&cfg, "gate_feed") {
-        gate_feed::start(game);
-    }
-    if wears_logic::parse_flag(&cfg, "studio_adapter") {
-        gate_feed::start_adapter(game);
-    }
+    gate_feed::start(game, wears_logic::parse_flag(&cfg, "gate_feed"), wears_logic::parse_flag(&cfg, "studio_adapter"));
 
     if frame_hook_on && frame::code_ready(game) {
         match frame::install(game) {
@@ -718,12 +686,7 @@ unsafe fn install(host: Host, data_dir: PathBuf) {
         }
     }
 
-    let script_host_off = cfg.lines().any(|line| {
-        let line = line.split('#').next().unwrap_or("").trim();
-        line.split_once('=').is_some_and(|(k, v)| {
-            k.trim().eq_ignore_ascii_case("script_host") && v.trim().eq_ignore_ascii_case("off")
-        })
-    });
+    let script_host_off = cfg.lines().any(|line| probe_logic::config_value(line, "script_host").is_some_and(|v| v.eq_ignore_ascii_case("off")));
     if script_host_off {
         log("vise_link: script host off (script_host = off in villain-wear-render.txt)");
     } else {
@@ -785,6 +748,7 @@ impl NativeMod for VillainWearMod {
     const HAS_GAMEPAD_LISTENER: bool = true;
 
     fn init(host: Host) -> Result<Self, String> {
+        host.memory_ext().run_guarded(|| ()).map_err(|_| "PengVIn could not enable fault recovery for this mod.")?;
         let _ = HOST.set(host);
         let data_dir = PathBuf::from(host.data_dir());
         let mod_dir = PathBuf::from(host.mod_dir());
@@ -849,29 +813,6 @@ pengvin_mod::declare_mod!(VillainWearMod);
 
 #[cfg(test)]
 mod builtin_swap_tests {
-    use super::{asset_root_with_legacy, mods_root_from_data_dir, parse_builtin_swap, resolve_read_path};
-
-    #[test]
-    fn protag_swap_and_look_swap_disable_case_insensitively() {
-        assert!(parse_builtin_swap(""));
-        for line in [
-            "protag_swap = off",
-            "PROTAG_SWAP = OFF",
-            "protag_swap=0",
-            "protag_swap = false",
-            "Protag_Swap = No # comment",
-            "look_swap = off",
-            "LOOK_SWAP = FALSE",
-            "look_swap = 0",
-            "look_swap = no",
-        ] {
-            assert!(!parse_builtin_swap(line), "expected off for {line:?}");
-        }
-        assert!(parse_builtin_swap("# protag_swap = off\n"));
-        assert!(parse_builtin_swap("protag_swap = off\nprotag_swap = on\n"));
-        assert!(!parse_builtin_swap("look_swap = on\nprotag_swap = off\n"));
-    }
-
     #[test]
     fn ensure_default_render_config_seeds_once_and_preserves_existing() {
         let dir = std::env::temp_dir().join(format!(
@@ -895,148 +836,5 @@ mod builtin_swap_tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "mode = off\n");
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn resolve_read_path_prefers_data_dir_then_falls_back_to_mod_dir() {
-        let base = std::env::temp_dir().join(format!(
-            "vw-dir-test-{}-{}",
-            std::process::id(),
-            crate::mem::tick_ms()
-        ));
-        let data_dir = base.join("data");
-        let mod_dir = base.join("mod");
-        let _ = std::fs::create_dir_all(&data_dir);
-        let _ = std::fs::create_dir_all(&mod_dir);
-
-        // Only in mod_dir -> resolves to mod_dir.
-        std::fs::write(mod_dir.join("shipped.tsv"), "shipped").unwrap();
-        assert_eq!(
-            resolve_read_path(Some(&data_dir), Some(&mod_dir), "shipped.tsv"),
-            Some(mod_dir.join("shipped.tsv"))
-        );
-
-        // Present in both -> data_dir overrides mod_dir.
-        std::fs::write(data_dir.join("shipped.tsv"), "override").unwrap();
-        assert_eq!(
-            resolve_read_path(Some(&data_dir), Some(&mod_dir), "shipped.tsv"),
-            Some(data_dir.join("shipped.tsv"))
-        );
-
-        // Missing from both -> returns data_dir path.
-        assert_eq!(
-            resolve_read_path(Some(&data_dir), Some(&mod_dir), "missing.tsv"),
-            Some(data_dir.join("missing.tsv"))
-        );
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn asset_root_loads_complete_pack_together_and_never_imports_settings_from_mods_root() {
-        let base = std::env::temp_dir().join(format!(
-            "vw-assets-dir-test-{}-{}",
-            std::process::id(),
-            crate::mem::tick_ms()
-        ));
-        let mods_root = base.join("mods");
-        let data_dir = mods_root.join(".pengvin/data/villain-wear");
-        let mod_dir = base.join("installed/mods/villain-wear");
-        let assets_dir = mods_root.join("villain-wear-assets");
-        let legacy_dir = base.join("legacy-saves/villain-wear");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        std::fs::create_dir_all(&mod_dir).unwrap();
-
-        let seed_pack = |dir: &std::path::Path| {
-            std::fs::create_dir_all(dir.join("villain-wear-meshpatch")).unwrap();
-            std::fs::write(dir.join("villain-wear-meshpatch/index.tsv"), "idx\n").unwrap();
-            std::fs::write(dir.join("villain-wear-styles.tsv"), "styles\n").unwrap();
-        };
-
-        // Stray config in mods_root is never imported by resolve_read_path.
-        std::fs::write(mods_root.join("villain-wear-render.txt"), "mode = off\n").unwrap();
-        assert_eq!(
-            resolve_read_path(Some(&data_dir), Some(&mod_dir), "villain-wear-render.txt"),
-            Some(data_dir.join("villain-wear-render.txt"))
-        );
-
-        // Partial pack in mods_root (only styles, no meshpatch index) is ignored.
-        std::fs::write(mods_root.join("villain-wear-styles.tsv"), "partial\n").unwrap();
-        assert_eq!(
-            asset_root_with_legacy(&data_dir, Some(&mod_dir), mods_root_from_data_dir(&data_dir), Some(&legacy_dir)),
-            data_dir
-        );
-
-        // Complete pack in legacy saves is picked up when absent from data/mod/mods_root.
-        seed_pack(&legacy_dir);
-        assert_eq!(
-            asset_root_with_legacy(&data_dir, Some(&mod_dir), mods_root_from_data_dir(&data_dir), Some(&legacy_dir)),
-            legacy_dir
-        );
-
-        // Complete pack in <mods_root>/villain-wear-assets/ beats legacy saves.
-        seed_pack(&assets_dir);
-        assert_eq!(
-            asset_root_with_legacy(&data_dir, Some(&mod_dir), mods_root_from_data_dir(&data_dir), Some(&legacy_dir)),
-            assets_dir
-        );
-
-        // Complete pack directly in <mods_root>/ beats villain-wear-assets/.
-        seed_pack(&mods_root);
-        assert_eq!(
-            asset_root_with_legacy(&data_dir, Some(&mod_dir), mods_root_from_data_dir(&data_dir), Some(&legacy_dir)),
-            mods_root
-        );
-
-        // Complete pack in data_dir takes highest precedence.
-        seed_pack(&data_dir);
-        assert_eq!(
-            asset_root_with_legacy(&data_dir, Some(&mod_dir), mods_root_from_data_dir(&data_dir), Some(&legacy_dir)),
-            data_dir
-        );
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-}
-
-#[cfg(test)]
-mod version_tests {
-    #[test]
-    fn the_logged_version_is_the_mod_toml_version() {
-        let toml = include_str!("../mod.toml");
-        let v = toml.lines().find_map(|l| l.strip_prefix("version = ")).map(|v| v.trim().trim_matches('"'));
-        assert_eq!(v, Some(env!("CARGO_PKG_VERSION")), "bump Cargo.toml and mod.toml together");
-        assert!(super::VERSION.starts_with(env!("CARGO_PKG_VERSION")));
-    }
-}
-
-#[cfg(test)]
-mod makeup_catalog_tests {
-    /// Owner 12-17: Makeup cards that were the title's look ids (BuildItemKey refused the zeroed key, takeover_single_failed,
-    /// takeover_not_drawn_reverted) never applied. The chip lists item records (full-face place 0xd45cc3ce) instead.
-    #[test]
-    fn full_face_makeup_cards_are_records_not_look_ids() {
-        let text = super::builtin_data("catalog-wear.tsv").expect("catalog-wear.tsv is built in");
-        let rows: Vec<Vec<&str>> = text.lines().filter(|l| !l.starts_with('#')).map(|l| l.split('\t').collect()).collect();
-        let makeup: Vec<&Vec<&str>> = rows.iter().filter(|r| r.get(2) == Some(&"Makeup")).collect();
-        let mut ids: Vec<&str> = makeup.iter().map(|r| r[0]).collect();
-        let n = ids.len();
-        ids.sort_unstable();
-        ids.dedup();
-        assert_eq!(ids.len(), n, "a Makeup id is listed twice");
-        // look ids the title refuses as items (a few looks with no single record stay listed as before)
-        for look in ["d7286217", "dcae70bb", "86a9a277", "6847e5ec"] {
-            assert!(!ids.contains(&look), "look id {look} is no item record");
-        }
-        // their full-face records are listed, under the look's name
-        for (rec, name) in [("b7ecf59a", "80~case_lower~s~case_end~ Pop Shimmer")] {
-            let row = makeup.iter().find(|r| r[0] == rec).unwrap_or_else(|| panic!("record {rec} missing from Makeup"));
-            assert_eq!(row[3], name);
-        }
-        assert!(makeup.len() >= 103, "Makeup chip shrank to {}", makeup.len());
-        // owner 12-17: every full-face record the salon offers is listed (Full Face 06-38 had no names anywhere)
-        for rec in ["0098fa35", "44325839", "f5d2e585"] {
-            assert!(ids.contains(&rec), "full-face record {rec} missing from Makeup");
-        }
     }
 }

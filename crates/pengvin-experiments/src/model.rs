@@ -1,6 +1,7 @@
 use crate::study::{DispatchPlan, Metric, Phase, Precompile, Scalar};
 use anyhow::{Result, ensure};
 use pengvin_core::measurement::Readings;
+use pengvin_core::mesa::Driver;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -9,12 +10,16 @@ pub const DIAGNOSIS: u16 = 4;
 pub const BUILD_DETAILS: u16 = 5;
 pub const SHADER_DETAILS: u16 = 6;
 pub const RUSH_HOUR: u16 = 7;
-pub const PROTOCOL: u16 = RUSH_HOUR;
+pub const FULL_RUSH_HOUR: u16 = 8;
+pub const UDEV_SOURCES: u16 = 9;
+pub const NVK_BUILDS: u16 = 10;
+pub const PROTOCOL: u16 = NVK_BUILDS;
 pub const PROTOCOLS: std::ops::RangeInclusive<u16> = 1..=PROTOCOL;
 pub const DELTA_LIMIT: usize = 1 << 20;
 pub const FAILURE_LIMIT: u32 = 2;
 pub const SESSION_FAILURE_LIMIT: u32 = 3;
 pub const EXPANDED_LIMIT: usize = 16 << 20;
+pub const DAY_US: u64 = 86_400_000_000;
 
 pub fn digest(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
@@ -23,6 +28,12 @@ pub fn hex(s: &str, len: usize) -> bool {
     s.len() == len
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+pub fn printable(s: &str, limit: usize) -> bool {
+    s.len() <= limit && !s.chars().any(char::is_control)
+}
+pub fn wait_ms(shots: &[pengvin_core::measurement::scene::Shot]) -> u64 {
+    shots.iter().map(|shot| u64::from(shot.wait_ms)).sum()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -34,6 +45,16 @@ pub enum Vendor {
     Other,
 }
 
+impl Vendor {
+    /// Whose cards a Mesa driver runs.
+    pub fn of(driver: Driver) -> Self {
+        match driver {
+            Driver::Radv => Self::Amd,
+            Driver::Nvk => Self::Nvidia,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 #[derive(PartialOrd, Ord)]
@@ -41,9 +62,19 @@ pub enum Architecture {
     Rdna2,
     Rdna3,
     Rdna4,
+    Turing,
     Ampere,
     Ada,
     Blackwell,
+}
+
+impl Architecture {
+    pub fn vendor(self) -> Vendor {
+        match self {
+            Self::Rdna2 | Self::Rdna3 | Self::Rdna4 => Vendor::Amd,
+            Self::Turing | Self::Ampere | Self::Ada | Self::Blackwell => Vendor::Nvidia,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -99,6 +130,11 @@ impl Target {
     pub fn allows(&self, peer: &str) -> bool {
         self.machines.is_empty() || self.machines.iter().any(|m| m == peer)
     }
+    /// The vendor this is limited to, by name or by its architectures.
+    pub fn only(&self) -> Option<Vendor> {
+        let mut vendors = self.architectures.iter().map(|architecture| architecture.vendor());
+        self.vendor.or_else(|| vendors.next().filter(|first| vendors.all(|vendor| vendor == *first)))
+    }
     pub fn matches(&self, hw: &Hardware) -> bool {
         self.vendor.is_none_or(|v| v == hw.vendor)
             && (self.architectures.is_empty()
@@ -139,6 +175,12 @@ pub struct Delta {
     pub base: String,
     pub payload: String,
     pub bytes: usize,
+}
+
+impl Delta {
+    pub fn matches(&self, packed: &[u8]) -> bool {
+        packed.len() == self.bytes && digest(packed) == self.payload
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -261,8 +303,11 @@ impl Plan {
     pub fn builds(&self) -> Vec<&Snapshot> {
         self.variants.iter().map(|v| &v.build).collect()
     }
-    pub fn sequence(&self) -> &[usize] {
-        &self.order
+    pub fn frame_limit(&self) -> usize {
+        360_000 / self.order.len()
+    }
+    pub fn pixel_budget(&self) -> usize {
+        pengvin_core::measurement::scene::PIXELS / self.order.len().max(1)
     }
 }
 
@@ -314,6 +359,22 @@ pub enum Scenario {
     Stability,
     Device,
 }
+impl Scenario {
+    pub fn route(self) -> Option<pengvin_core::measurement::Route> {
+        use pengvin_core::measurement::Route;
+        Some(match self {
+            Self::RushHour => Route::RushHour,
+            Self::Downtown | Self::ShaderReplay => Route::Downtown,
+            Self::Stability => Route::Stability,
+            Self::Spin => Route::Spin,
+            Self::Aiming => Route::Aim,
+            Self::Streaming => Route::Flight,
+            Self::Visual => Route::Visual,
+            Self::Tour => Route::Tour,
+            _ => return None,
+        })
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Collector {
@@ -340,8 +401,9 @@ pub enum Policy {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub radv: Option<crate::radv::Plan>,
+    /// The driver built from each setup's Mesa patch. Its name in the files is from when that was always RADV.
+    #[serde(rename = "radv", skip_serializing_if = "Option::is_none")]
+    pub mesa: Option<crate::mesa::Plan>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub configuration: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -366,7 +428,7 @@ impl Default for Settings {
         Self {
             preset: None,
             resolution: None,
-            radv: None,
+            mesa: None,
             configuration: false,
             shots: vec![],
             points: vec![],
@@ -411,6 +473,12 @@ impl Settings {
     pub fn warm(&self) -> bool {
         self.mode() == Mode::Performance && self.cache == Policy::Warm
     }
+    pub fn diagnostic(&self) -> bool {
+        self.collect.contains(&Collector::Allocations)
+    }
+    pub fn traces_per_pass(&self) -> usize {
+        1 + usize::from(self.diagnostic())
+    }
     pub fn timed(&self) -> bool {
         !self.shaders.is_empty() && self.collect.contains(&Collector::Gpu)
     }
@@ -421,18 +489,7 @@ impl Settings {
         self.mode() != Mode::Compilation && !self.probe()
     }
     pub fn native(&self) -> bool {
-        (self.scenario == Scenario::ShaderReplay && self.timed())
-            || matches!(
-                self.scenario,
-                Scenario::RushHour
-                    | Scenario::Downtown
-                    | Scenario::Spin
-                    | Scenario::Streaming
-                    | Scenario::Aiming
-                    | Scenario::Stability
-                    | Scenario::Visual
-                    | Scenario::Tour
-            )
+        self.scenario.route().is_some() && (self.scenario != Scenario::ShaderReplay || self.timed())
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -481,6 +538,10 @@ impl Experiment {
         c
     }
 
+    pub fn configs(&self) -> Vec<Config> {
+        (0..self.plan.variants.len()).map(|i| self.config(i)).collect()
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             PROTOCOLS.contains(&self.min_protocol),
@@ -488,9 +549,7 @@ impl Experiment {
             self.min_protocol
         );
         ensure!(
-            !self.title.trim().is_empty()
-                && self.title.len() <= 160
-                && !self.title.chars().any(char::is_control),
+            !self.title.trim().is_empty() && printable(&self.title, 160),
             "invalid title"
         );
         ensure!(
@@ -512,10 +571,17 @@ impl Experiment {
             self.save.as_deref() == seeded.then_some(crate::save::ID),
             "unsupported benchmark save or protocol"
         );
-        if let Some(plan) = &s.radv {
+        if let Some(plan) = &s.mesa {
             ensure!(
-                self.target.vendor == Some(Vendor::Amd) && plan.valid(self.plan.variants.len()),
-                "invalid RADV study"
+                self.target.vendor == Some(Vendor::of(plan.driver)) && plan.valid(self.plan.variants.len()),
+                "invalid {} study",
+                plan.driver.name()
+            );
+            ensure!(
+                self.min_protocol >= plan.protocol(),
+                "a comparison of {} builds requires protocol {}",
+                plan.driver.name(),
+                plan.protocol()
             );
         }
         ensure!(
@@ -532,8 +598,7 @@ impl Experiment {
                 "a tour takes up to 64 points with a positive wait_ms and no captures"
             );
             ensure!(
-                s.points.iter().map(|p| u64::from(p.wait_ms)).sum::<u64>()
-                    < s.timeout.saturating_mul(1000),
+                wait_ms(&s.points) < s.timeout.saturating_mul(1000),
                 "tour waits exceed the route timeout"
             );
         }
@@ -546,11 +611,7 @@ impl Experiment {
                 "expected up to 16 valid visual captures"
             );
             ensure!(
-                s.shots
-                    .iter()
-                    .map(|shot| u64::from(shot.wait_ms))
-                    .sum::<u64>()
-                    < s.timeout.saturating_mul(1000),
+                wait_ms(&s.shots) < s.timeout.saturating_mul(1000),
                 "scene waits exceed the route timeout"
             );
             let minimum = s
@@ -572,14 +633,13 @@ impl Experiment {
         for (i, v) in self.plan.variants.iter().enumerate() {
             v.config.validate_controls()?;
             ensure!(
-                !matches!(v.config.precompile, Some(Precompile::Off)) || s.launches_title(),
+                !v.config.precompile_off() || s.launches_title(),
                 "precompile=off requires a title run"
             );
             if let Some(name) = &v.name {
                 ensure!(
                     !name.trim().is_empty()
-                        && name.len() <= 48
-                        && !name.chars().any(char::is_control)
+                        && printable(name, 48)
                         && !self.plan.variants[..i]
                             .iter()
                             .any(|other| other.name.as_ref() == Some(name)),
@@ -588,7 +648,7 @@ impl Experiment {
             }
         }
         let t = &self.target;
-        let order = self.plan.sequence();
+        let order = &self.plan.order;
         let builds = self.plan.builds();
         Plan::validate_order(builds.len(), order)?;
         for (i, build) in builds.iter().enumerate() {
@@ -652,7 +712,7 @@ impl Experiment {
                 && t.extensions
                     .iter()
                     .chain([&t.gpu_model, &t.cpu, &t.driver])
-                    .all(|s| s.len() <= 128 && !s.chars().any(char::is_control)),
+                    .all(|s| printable(s, 128)),
             "invalid hardware filter"
         );
         ensure!(
@@ -668,8 +728,9 @@ impl Experiment {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Capabilities {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub radv: Option<String>,
+    /// The recipe of the driver this PC can build, which also says which driver that is.
+    #[serde(rename = "radv", default, skip_serializing_if = "Option::is_none")]
+    pub mesa: Option<String>,
     pub protocol: u16,
     pub hardware: Hardware,
     pub bases: Vec<String>,
@@ -690,6 +751,15 @@ pub struct Estimate {
     pub cold: usize,
     pub builds: usize,
 }
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Listing {
+    pub id: i64,
+    pub experiment: Experiment,
+    pub full_gpus: Vec<String>,
+}
+
 impl Capabilities {
     pub const BASE_LIMIT: usize = 1024;
 
@@ -703,7 +773,7 @@ impl Capabilities {
         );
         ensure!(
             PROTOCOLS.contains(&self.protocol)
-                && self.radv.as_ref().is_none_or(|r| hex(r, 64))
+                && self.mesa.as_ref().is_none_or(|r| hex(r, 64))
                 && self.bases.len() <= Self::BASE_LIMIT
                 && self.bases.iter().chain(&self.cached).all(|b| hex(b, 40))
                 && self.cached.len() <= 32
@@ -719,39 +789,26 @@ impl Capabilities {
             &self.hardware.cpu,
             &self.hardware.driver,
         ] {
-            ensure!(
-                s.len() <= 160 && !s.chars().any(char::is_control),
-                "invalid hardware label"
-            );
+            ensure!(printable(s, 160), "invalid hardware label");
         }
         Ok(())
     }
-}
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Listing {
-    pub id: i64,
-    pub experiment: Experiment,
-    pub full_gpus: Vec<String>,
-}
-
-impl Capabilities {
     pub fn gpu_key(&self) -> String {
         format!("{:?}:{:04x}", self.hardware.vendor, self.hardware.device)
     }
 
-    pub fn supports_driver(&self, exp: &Experiment) -> bool {
-        exp.settings
-            .radv
-            .as_ref()
-            .is_none_or(|r| self.radv.as_ref() == Some(&r.recipe))
+    pub fn supports(&self, exp: &Experiment) -> bool {
+        self.protocol >= exp.min_protocol
+            && exp
+                .settings
+                .mesa
+                .as_ref()
+                .is_none_or(|r| self.mesa.as_ref() == Some(&r.recipe))
+            && exp.target.matches(&self.hardware)
     }
     pub fn matches(&self, listing: &Listing) -> bool {
-        self.protocol >= listing.experiment.min_protocol
-            && self.supports_driver(&listing.experiment)
-            && listing.experiment.target.matches(&self.hardware)
-            && !listing.full_gpus.contains(&self.gpu_key())
+        self.supports(&listing.experiment) && !listing.full_gpus.contains(&self.gpu_key())
     }
 
     pub fn offer(&self, listing: Listing) -> Option<Offer> {
@@ -818,7 +875,7 @@ impl Stage {
             Self::Reserving => "Reserving a spot",
             Self::Downloading => "Downloading changes",
             Self::Building => "Building PengVIn",
-            Self::BuildingDriver => "Building RADV",
+            Self::BuildingDriver => "Building the graphics driver",
             Self::PreparingShaders => "Preparing shaders",
             Self::Benchmarking => "Running benchmark",
             Self::Uploading => "Sending results",
@@ -841,6 +898,21 @@ pub struct Progress {
     pub shaders: Option<ShaderProgress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frames: Option<FrameProgress>,
+}
+
+impl Progress {
+    pub(crate) fn at(mode: Mode, stage: Stage, elapsed: u64) -> Self {
+        Self {
+            mode,
+            stage,
+            pass: 0,
+            total: 0,
+            elapsed,
+            stage_started: None,
+            shaders: None,
+            frames: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -904,8 +976,8 @@ pub struct Effective {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Preparation {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub radv_binary: Option<String>,
+    #[serde(rename = "radv_binary", default, skip_serializing_if = "Option::is_none")]
+    pub driver_binary: Option<String>,
     #[serde(default, skip_serializing_if = "Readings::is_empty")]
     pub readings: Readings,
     #[serde(default)]
@@ -969,7 +1041,8 @@ impl Measurement {
             let peak = (0..self.intervals_ns.len())
                 .max_by_key(|&i| self.intervals_ns[i])
                 .unwrap();
-            self.intervals_ns = crate::evidence::positions(self.intervals_ns.len(), limit, peak)
+            self.intervals_ns = crate::evidence::positions(self.intervals_ns.len(), limit, &[peak])
+                .into_iter()
                 .map(|i| self.intervals_ns[i])
                 .collect();
         }
@@ -1043,7 +1116,7 @@ impl Failure {
         match self {
             Self::Source => "Source unavailable",
             Self::Build => "Build failed",
-            Self::Driver => "RADV build failed",
+            Self::Driver => "Graphics driver build failed",
             Self::Shaders => "Shader preparation failed",
             Self::Benchmark => "Benchmark failed",
             Self::Incomplete => "Route or capture incomplete",
@@ -1159,7 +1232,7 @@ impl Effective {
         ]
         .into_iter()
         .chain(self.preset.as_ref())
-        .all(|s| s.len() <= 160 && !s.chars().any(char::is_control))
+        .all(|s| printable(s, 160))
     }
 }
 pub(crate) fn median(values: impl IntoIterator<Item = f64>) -> Option<f64> {
@@ -1167,6 +1240,9 @@ pub(crate) fn median(values: impl IntoIterator<Item = f64>) -> Option<f64> {
     v.sort_by(f64::total_cmp);
     let n = v.len();
     (n > 0).then(|| (v[(n - 1) / 2] + v[n / 2]) * 0.5)
+}
+fn deviation(values: &[f64], center: f64) -> Option<f64> {
+    median(values.iter().map(|x| (x - center).abs()))
 }
 #[derive(Serialize)]
 pub struct Observation {
@@ -1178,12 +1254,57 @@ pub struct Observation {
     #[serde(skip_serializing_if = "Option::is_none")]
     shader: Option<u32>,
 }
+pub enum Passes {
+    All,
+    Study,
+}
+
 impl Execution {
+    pub fn failed(failure: Failure, stopped: Option<Stopped>) -> Self {
+        Self {
+            stopped,
+            build_log: None,
+            traces: Vec::new(),
+            preparations: Vec::new(),
+            outcome: Outcome::Failed,
+            failure: Some(failure),
+            measurements: Vec::new(),
+        }
+    }
+
+    pub fn pass_traces(
+        &self,
+        settings: &Settings,
+        pass: usize,
+    ) -> impl Iterator<Item = &crate::evidence::Trace> {
+        let per = settings.traces_per_pass();
+        self.traces.iter().skip(pass * per).take(per)
+    }
+
+    pub fn measured_ms(&self) -> u64 {
+        self.measurements.iter().map(|m| m.measured_ms).sum()
+    }
+
+    /// True when the failure was a transient network drop or timeout while downloading
+    /// experiment payloads, rather than a local disk/setup error.
+    pub fn transient_download(&self) -> bool {
+        matches!(self.failure, Some(Failure::Source))
+            && !self.gpu_failed()
+            && self.stopped.as_ref().is_some_and(|s| {
+                s.stage == Stage::Downloading
+                    && s.reason.as_deref().is_some_and(|r| {
+                        r.starts_with("Download interrupted after ")
+                            || r == "The download reached its 90-second limit"
+                            || r == "The connection dropped during download"
+                            || r.starts_with("The host closed the connection during download")
+                    })
+            })
+    }
+
     pub fn pass_mismatch(&self, exp: &Experiment, pass: usize) -> Option<([u32; 2], [u32; 2])> {
         let m = self.measurements.get(pass)?;
         let requested = exp.config(m.variant).resolution?;
-        let per = 1 + usize::from(exp.settings.collect.contains(&Collector::Allocations));
-        let recorded = self.traces.iter().skip(pass * per).take(per).flat_map(|t| {
+        let recorded = self.pass_traces(&exp.settings, pass).flat_map(|t| {
             t.observed
                 .iter()
                 .map(|o| o.output)
@@ -1336,21 +1457,15 @@ impl Execution {
         }
         rows
     }
-}
 
-impl Execution {
     pub fn validate(&self, exp: &Experiment) -> Result<()> {
-        let order = exp.plan.sequence();
+        let order = &exp.plan.order;
         let builds = exp.plan.builds();
         let s = &exp.settings;
         let probe = s.probe();
         let warm = s.warm() && !probe;
         let count = if warm { builds.len() } else { order.len() };
-        let measurements = if probe || s.mode() == Mode::Compilation {
-            0
-        } else {
-            order.len()
-        };
+        let measurements = if s.launches_title() { order.len() } else { 0 };
         if let Some(log) = &self.build_log {
             ensure!(
                 self.stopped
@@ -1378,11 +1493,7 @@ impl Execution {
                 "invalid interruption details"
             );
         }
-        let per = if s.collect.contains(&Collector::Allocations) {
-            2
-        } else {
-            1
-        };
+        let per = s.traces_per_pass();
         ensure!(
             self.preparations.len() <= count
                 && self.measurements.len() <= measurements
@@ -1393,7 +1504,7 @@ impl Execution {
             let variant = if warm { i } else { order[i] };
             ensure!(
                 p.variant == variant
-                    && match (&s.radv, &p.radv_binary) {
+                    && match (&s.mesa, &p.driver_binary) {
                         (Some(_), Some(h)) => hex(h, 64),
                         (None, None) => true,
                         _ => false,
@@ -1427,7 +1538,7 @@ impl Execution {
                 t.variant == order[i / per]
                     && t.diagnostic == (i % per != 0)
                     && t.validate(s)
-                    && t.pictures_valid(s, order.len(), self.outcome == Outcome::Completed)
+                    && t.pictures_valid(s, exp.plan.pixel_budget(), self.outcome == Outcome::Completed)
                     && s.readings_valid(
                         exp,
                         if t.diagnostic {
@@ -1446,9 +1557,9 @@ impl Execution {
                     && m.snapshot == builds[m.variant].content
                     && m.startup_ms <= 86400000
                     && m.measured_ms <= 86400000
-                    && m.intervals_ns.len() <= 360_000 / order.len()
+                    && m.intervals_ns.len() <= exp.plan.frame_limit()
                     && m.full.as_ref().is_none_or(|(summary, graph)| {
-                        m.intervals_ns.len() == 360_000 / order.len()
+                        m.intervals_ns.len() == exp.plan.frame_limit()
                             && summary.interval_count > m.intervals_ns.len() as u64
                             && summary.interval_count <= crate::evidence::MAX_FRAMES as u64
                             && graph.bands.len() <= 120
@@ -1459,7 +1570,7 @@ impl Execution {
                     })
                     && m.intervals_ns
                         .iter()
-                        .all(|n| (1..=86400000000000).contains(n))
+                        .all(crate::evidence::frame_interval)
                     && m.settings.labels_ok(),
                 "invalid measurement"
             );
@@ -1484,14 +1595,11 @@ impl Execution {
         }
         Ok(())
     }
-    pub fn summary(&self, experiment: &Experiment) -> Vec<Metrics> {
-        self.summarize(experiment, 0)
-    }
-    pub fn study_metrics(&self, experiment: &Experiment) -> Vec<Metrics> {
-        let skip_seed = usize::from(experiment.settings.cache == Policy::Incremental);
-        self.summarize(experiment, skip_seed)
-    }
-    fn summarize(&self, experiment: &Experiment, skip_seed: usize) -> Vec<Metrics> {
+    pub fn metrics(&self, experiment: &Experiment, passes: Passes) -> Vec<Metrics> {
+        let skip_seed = match passes {
+            Passes::Study if experiment.settings.cache == Policy::Incremental => 1,
+            _ => 0,
+        };
         let mode = experiment.settings.mode();
         let mut out = Vec::new();
         for v in 0..experiment.plan.variants.len() {
@@ -1538,24 +1646,18 @@ impl Execution {
                     .filter(|p| p.index.is_none())
                     .filter_map(|p| p.micros.map(|n| n as f64 / 1000.)),
             );
+            let runs = || self.traces.iter().filter(move |t| t.variant == v && !t.diagnostic);
             let mut programs = vec![];
             if let Some(first) = self.traces.iter().find(|t| t.variant == v) {
                 for &index in &first.selected {
-                    let mut ns = self
-                        .traces
-                        .iter()
-                        .filter(|t| t.variant == v && !t.diagnostic)
+                    let mut ns = runs()
                         .flat_map(|t| &t.dispatches)
                         .filter(|r| r[0] == u64::from(index))
                         .map(|r| r[2])
                         .collect::<Vec<_>>();
                     ns.sort_unstable();
                     let mut paths = BTreeMap::new();
-                    for t in self
-                        .traces
-                        .iter()
-                        .filter(|t| t.variant == v && !t.diagnostic)
-                    {
+                    for t in runs() {
                         for (row, path) in t.dispatches.iter().zip(&t.dispatch_paths) {
                             if row[0] != u64::from(index) {
                                 continue;
@@ -1583,9 +1685,7 @@ impl Execution {
             out.push(Metrics {
                 extra: self.additional(&experiment.settings, v, skip_seed),
                 dispatch_us: median(
-                    self.traces
-                        .iter()
-                        .filter(|t| t.variant == v && !t.diagnostic)
+                    runs()
                         .flat_map(|t| &t.dispatches)
                         .map(|r| r[2] as f64 / 1000.),
                 ),
@@ -1597,12 +1697,12 @@ impl Execution {
                     rows.len()
                 },
                 samples: rows.iter().map(|r| r.samples()).sum(),
-                fps_mad: fps.and_then(|f| median(fps_values.iter().map(|x| (x - f).abs()))),
+                fps_mad: fps.and_then(|f| deviation(&fps_values, f)),
                 fps_values,
                 fps,
                 device_ms,
-                preparation_mad: median(preparation_values.iter().map(|t| (t - preparation).abs())),
-                startup_mad: median(startup_values.iter().map(|t| (t - startup).abs())),
+                preparation_mad: deviation(&preparation_values, preparation),
+                startup_mad: deviation(&startup_values, startup),
                 preparation_values,
                 startup_values,
                 preparation,
@@ -1620,11 +1720,7 @@ impl Execution {
                 max_ms: stats.iter().map(|s| s.max_frame_ms).reduce(f64::max),
                 ram: rows.iter().map(|m| m.peak_ram).max().unwrap_or_default(),
                 vram: rows.iter().map(|m| m.peak_vram).max().unwrap_or_default(),
-                urgent: self
-                    .traces
-                    .iter()
-                    .filter(|t| !t.diagnostic && t.variant == v)
-                    .fold(0u64, |n, t| n.saturating_add(t.urgent)),
+                urgent: runs().fold(0u64, |n, t| n.saturating_add(t.urgent)),
             });
         }
         out
@@ -1639,14 +1735,11 @@ pub struct Record {
 }
 
 impl Record {
-    pub fn view(&self) -> serde_json::Value {
-        self.describe(self.execution.summary(&self.lease.offer.experiment))
-    }
-    pub fn study_view(&self) -> serde_json::Value {
-        self.describe(self.execution.study_metrics(&self.lease.offer.experiment))
+    pub fn view(&self, passes: Passes) -> serde_json::Value {
+        self.describe(self.execution.metrics(&self.lease.offer.experiment, passes))
     }
     pub fn study_detail(&self) -> Result<serde_json::Value> {
-        let mut row = self.study_view();
+        let mut row = self.view(Passes::Study);
         if let Some(log) = &self.execution.build_log {
             row["build_log"] = serde_json::to_value(log)?;
         }
@@ -1680,26 +1773,27 @@ impl Record {
     fn describe(&self, metrics: Vec<Metrics>) -> serde_json::Value {
         let mode = self.lease.offer.experiment.settings.mode();
         let exp = &self.lease.offer.experiment;
-        let issue = (self.execution.outcome == Outcome::Completed).then(|| self.execution.issue(exp)).flatten();
+        let issue = self.execution.quality_issue(exp);
         let reference = self
             .execution
             .traces
             .iter()
             .find(|t| t.variant == 0 && !t.diagnostic)
             .and_then(|t| t.pixels());
-        let draw_metric = exp.settings.names(Phase::Run).enumerate().find(|(_, m)| m.name == "gpu.draw_ms");
+        let draw_metric = exp.settings.draw_metric();
         let traces = self.execution.traces.iter().map(|t| {
             let changed = reference.as_ref().zip(t.pixels()).map(|(a, b)| {
                 a.as_chunks::<3>().0.iter().zip(b.as_chunks::<3>().0).filter(|(x, y)| x != y).count()
             });
             let draw = draw_metric.filter(|_| !t.diagnostic);
-            let draw_p95_ms = draw.and_then(|(index, _)| {
+            let draw_p95_ms = draw.and_then(|(index, metric)| {
                 if t.readings.dropped != 0 {
                     return None;
                 }
-                let window = t.start_us?..=t.end_us?;
+                let bounds = metric.bounds(t.measured())?;
                 let mut times = t.readings.rows.iter()
-                    .filter(|r| r.metric as usize == index && window.contains(&r.at_us))
+                    .filter(|r| r.metric as usize == index
+                        && bounds.contains(&r.at_us))
                     .map(|r| r.value)
                     .collect::<Vec<_>>();
                 if times.is_empty() || t.readings.full.get(index).is_some_and(|all| all.samples != times.len()) {
@@ -1715,9 +1809,7 @@ impl Record {
                 "variant": t.variant, "dispatch_deciles": t.coverage(), "stalls": t.stalls(&exp.settings),
                 "camera_checks": t.views.len(), "configuration": t.readings.configuration,
                 "draw_p95_ms": draw_p95_ms,
-                "draw_ms": draw.and_then(|(index, metric)| {
-                    metric.reduce_rows(&t.readings, index, Some((t.start_us?, t.end_us?)))
-                }),
+                "draw_ms": draw.and_then(|(index, metric)| metric.value(&t.readings, index, t.measured())),
                 "dropped": t.readings.dropped, "metric_retained": t.readings.rows.len(),
                 "metric_samples": t.readings.full.iter().map(|f| f.samples).sum::<usize>(),
                 "end": t.end, "diagnostic": t.diagnostic, "code": t.exit_code, "completed": t.route_completed,
@@ -1729,9 +1821,9 @@ impl Record {
         serde_json::json!({
             "id":self.lease.offer.id, "title":self.lease.offer.experiment.title, "lease":self.lease.id, "revision":exp.revision(),
             "hardware":self.hardware,"outcome":self.execution.outcome,"stopped":self.execution.stopped,"failure":self.execution.failure_message(),
-            "configs": (0..exp.plan.variants.len()).map(|i| exp.config(i)).collect::<Vec<_>>(),
+            "configs": exp.configs(),
             "builds": exp.plan.build_indices(), "names": exp.plan.names(),
-            "settings":exp.settings,"traces":traces,"order":exp.plan.sequence(),"mode":mode,"preparations":self.execution.preparations,"metrics":metrics,"at":self.at,
+            "settings":exp.settings,"traces":traces,"order":exp.plan.order,"mode":mode,"preparations":self.execution.preparations,"metrics":metrics,"at":self.at,
             "output_mismatch":self.execution.output_mismatch(exp),
             "quality_issue":issue,
             "passes":self.execution.measurements.iter().enumerate().map(|(i,m)| {

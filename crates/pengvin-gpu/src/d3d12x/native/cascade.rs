@@ -14,13 +14,12 @@ const _: () = {
     assert!(mesh_row(6).start == 57 && MESH_ROW_PREFIX.start == 23 && MESH_ROW_PREFIX.end == 25);
 };
 
-pub(super) fn matches(code: &[u8], opts: &ShaderOptions) -> bool {
+fn matches_abi(code: &[u8], opts: &ShaderOptions) -> bool {
     let target = &opts.target;
-    let supported = if opts.mesh_rows {
-        target.native_lanes() && !target.uniform_mesh_outputs && target.declares_f32_flush()
-    } else {
-        target.nvidia_shapes
-    };
+    let supported = opts.mesh_rows
+        && target.native_lanes()
+        && !target.uniform_mesh_outputs
+        && target.declares_f32_flush();
     code.len() == 3096
         && supported
         && opts.wave64
@@ -45,5 +44,8 @@ pub(super) fn matches(code: &[u8], opts: &ShaderOptions) -> bool {
         && opts.pixel_reads.0.unwrap_or_default() == [0; 4]
         && opts.table_cbvs.0.is_empty()
         && !opts.vertex_buffer_extents.0
-        && Sha256::digest(code)[..] == SKINNED_CASCADE
+}
+
+pub(super) fn matches(code: &[u8], opts: &ShaderOptions) -> bool {
+    matches_abi(code, opts) && Sha256::digest(code)[..] == SKINNED_CASCADE
 }

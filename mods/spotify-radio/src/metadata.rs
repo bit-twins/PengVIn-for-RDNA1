@@ -432,7 +432,6 @@ unsafe extern "win64" fn layout(regs: *mut Regs) {
         }
     });
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

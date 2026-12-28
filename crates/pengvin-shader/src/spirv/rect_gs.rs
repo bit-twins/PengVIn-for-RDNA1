@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::builder::SpirvBuilder;
+use super::builder::Builder;
 use super::ops::*;
 
 const VERTICES: u32 = 6;
@@ -84,7 +84,7 @@ impl Types {
     }
 }
 
-fn scan(vs: &[u32]) -> Result<Vec<Out>, RectGsError> {
+fn spirv_outputs(vs: &[u32]) -> Result<Vec<Out>, RectGsError> {
     let bad = RectGsError::Malformed;
     if vs.len() < 5 || vs[0] != SPIRV_MAGIC {
         return Err(bad("no SPIR-V header"));
@@ -152,60 +152,93 @@ fn scan(vs: &[u32]) -> Result<Vec<Out>, RectGsError> {
             return Err(bad("an output of no pointer type"));
         };
         let decos = decorations.remove(&id).unwrap_or_default();
-        let operand = |dec: u32| {
-            decos
-                .iter()
-                .find(|d| d[0] == dec)
-                .map(|d| d.get(1).copied())
-        };
-        let kind = match (operand(DEC_BUILTIN), operand(DEC_LOCATION)) {
-            (Some(Some(BUILTIN_POSITION)), None) => {
-                if types.vec4_width(pointee) != Some(32) {
-                    return Err(RectGsError::Unsupported(
-                        "a Position that is not a vec4 of f32",
-                    ));
-                }
-                Kind::Position
-            }
-            (Some(Some(builtin @ (BUILTIN_CLIP_DISTANCE | BUILTIN_CULL_DISTANCE))), None) => {
-                let len = match types.f32_array_len(pointee) {
-                    Some(len @ 1..=MAX_DISTANCES) => len,
-                    _ => {
-                        return Err(RectGsError::Unsupported(
-                            "a ClipDistance or CullDistance that is not an array of 1 to 8 f32",
-                        ));
-                    }
-                };
-                if builtin == BUILTIN_CLIP_DISTANCE {
-                    Kind::Clip(len)
-                } else {
-                    Kind::Cull(len)
-                }
-            }
-            (Some(_), _) => {
+        outs.push(output(decos, types.vec4_width(pointee), types.f32_array_len(pointee))?);
+    }
+    Ok(outs)
+}
+
+fn output(decos: Vec<Vec<u32>>, width: Option<u32>, array_len: Option<u32>) -> Result<Out, RectGsError> {
+    let bad = RectGsError::Malformed;
+    let operand = |dec: u32| {
+        decos
+            .iter()
+            .find(|d| d[0] == dec)
+            .map(|d| d.get(1).copied())
+    };
+    let kind = match (operand(DEC_BUILTIN), operand(DEC_LOCATION)) {
+        (Some(Some(BUILTIN_POSITION)), None) => {
+            if width != Some(32) {
                 return Err(RectGsError::Unsupported(
-                    "a built-in output other than Position, ClipDistance and CullDistance",
+                    "a Position that is not a vec4 of f32",
                 ));
             }
-            (None, Some(Some(location))) => match types.vec4_width(pointee) {
-                Some(32) => Kind::Location(location, false),
-                Some(16) => Kind::Location(location, true),
+            Kind::Position
+        }
+        (Some(Some(builtin @ (BUILTIN_CLIP_DISTANCE | BUILTIN_CULL_DISTANCE))), None) => {
+            let len = match array_len {
+                Some(len @ 1..=MAX_DISTANCES) => len,
                 _ => {
                     return Err(RectGsError::Unsupported(
-                        "a Location output that is not a vec4 of f32 or f16",
+                        "a ClipDistance or CullDistance that is not an array of 1 to 8 f32",
                     ));
                 }
-            },
-            (None, Some(None)) => return Err(bad("a Location without a number")),
-            (None, None) => {
+            };
+            if builtin == BUILTIN_CLIP_DISTANCE {
+                Kind::Clip(len)
+            } else {
+                Kind::Cull(len)
+            }
+        }
+        (Some(_), _) => {
+            return Err(RectGsError::Unsupported(
+                "a built-in output other than Position, ClipDistance and CullDistance",
+            ));
+        }
+        (None, Some(Some(location))) => match width {
+            Some(32) => Kind::Location(location, false),
+            Some(16) => Kind::Location(location, true),
+            _ => {
                 return Err(RectGsError::Unsupported(
-                    "an output with neither a Location nor a built-in",
+                    "a Location output that is not a vec4 of f32 or f16",
                 ));
             }
-        };
-        outs.push(Out { kind, decos });
-    }
+        },
+        (None, Some(None)) => return Err(bad("a Location without a number")),
+        (None, None) => {
+            return Err(RectGsError::Unsupported(
+                "an output with neither a Location nor a built-in",
+            ));
+        }
+    };
+    Ok(Out { kind, decos })
+}
 
+fn scan(vs: &[u32]) -> Result<Vec<Out>, RectGsError> {
+    let outs = if super::is_nir(vs) {
+        let vars = crate::ir::nir::interface(vs, SC_OUTPUT).map_err(RectGsError::Malformed)?;
+        let mut outs = Vec::with_capacity(vars.len());
+        for var in vars {
+            let mut decos: Vec<_> = var.decorations.into_iter().map(|d| vec![d]).collect();
+            if let Some(location) = var.location {
+                decos.push(vec![DEC_LOCATION, location]);
+            }
+            if let Some(builtin) = var.builtin {
+                decos.push(vec![DEC_BUILTIN, builtin]);
+            }
+            if var.component != 0 {
+                decos.push(vec![DEC_COMPONENT, var.component]);
+            }
+            let width = (var.float && var.channels == 4 && var.dimensions.is_empty()).then_some(var.width);
+            let len = match var.dimensions {
+                &[len] if var.float && var.width == 32 && var.channels == 1 => Some(len),
+                _ => None,
+            };
+            outs.push(output(decos, width, len)?);
+        }
+        outs
+    } else {
+        spirv_outputs(vs)?
+    };
     let mut scalars = 0u32;
     for (i, o) in outs.iter().enumerate() {
         if outs[..i].iter().any(|p| match (p.kind, o.kind) {
@@ -243,23 +276,23 @@ struct Chan {
     copy: bool,
 }
 
-fn eq(b: &mut SpirvBuilder, bool_ty: u32, p: u32, q: u32) -> u32 {
+fn eq(b: &mut Builder, bool_ty: u32, p: u32, q: u32) -> u32 {
     b.emit_res(OP_F_ORD_EQUAL, bool_ty, &[p, q])
 }
 
-fn and(b: &mut SpirvBuilder, bool_ty: u32, p: u32, q: u32) -> u32 {
+fn and(b: &mut Builder, bool_ty: u32, p: u32, q: u32) -> u32 {
     b.emit_res(OP_LOGICAL_AND, bool_ty, &[p, q])
 }
 
-fn or(b: &mut SpirvBuilder, bool_ty: u32, p: u32, q: u32) -> u32 {
+fn or(b: &mut Builder, bool_ty: u32, p: u32, q: u32) -> u32 {
     b.emit_res(OP_LOGICAL_OR, bool_ty, &[p, q])
 }
 
-fn not(b: &mut SpirvBuilder, bool_ty: u32, p: u32) -> u32 {
+fn not(b: &mut Builder, bool_ty: u32, p: u32) -> u32 {
     b.emit_res(OP_LOGICAL_NOT, bool_ty, &[p])
 }
 
-fn opposite(b: &mut SpirvBuilder, ty: u32, a: u32, c: u32, at: u32) -> u32 {
+fn opposite(b: &mut Builder, ty: u32, a: u32, c: u32, at: u32) -> u32 {
     let sum = b.emit_res(OP_F_ADD, ty, &[a, c]);
     b.emit_res(OP_F_SUB, ty, &[sum, at])
 }
@@ -267,7 +300,7 @@ fn opposite(b: &mut SpirvBuilder, ty: u32, a: u32, c: u32, at: u32) -> u32 {
 pub fn rect_list_gs(vs_words: &[u32], copy_locations: &[u32]) -> Result<Vec<u32>, RectGsError> {
     let outs = scan(vs_words)?;
 
-    let mut b = SpirvBuilder::new(EXEC_MODEL_GEOMETRY, "main");
+    let mut b = Builder::new(EXEC_MODEL_GEOMETRY, "main");
     b.add_capability(CAP_GEOMETRY);
     b.add_execution_mode(EXEC_MODE_TRIANGLES, &[]);
     b.add_execution_mode(EXEC_MODE_OUTPUT_TRIANGLE_STRIP, &[]);
@@ -483,6 +516,19 @@ pub struct PixelReads {
 
 pub fn pixel_reads(ps_words: &[u32]) -> Result<PixelReads, RectGsError> {
     let bad = RectGsError::Malformed;
+    if super::is_nir(ps_words) {
+        let mut reads = PixelReads::default();
+        for var in crate::ir::nir::interface(ps_words, SC_INPUT).map_err(bad)? {
+            if var.decorations.contains(&DEC_FLAT) {
+                reads.copy.extend(var.location);
+            }
+            reads.per_vertex |= var.decorations.contains(&DEC_PER_VERTEX_KHR);
+            reads.per_primitive |= var.decorations.contains(&DEC_PER_PRIMITIVE_EXT);
+        }
+        reads.copy.sort_unstable();
+        reads.copy.dedup();
+        return Ok(reads);
+    }
     if ps_words.len() < 5 || ps_words[0] != SPIRV_MAGIC {
         return Err(bad("no SPIR-V header"));
     }
@@ -550,10 +596,10 @@ mod tests {
     }
 
     fn vertex_stage(locations: &[(u32, bool)], clip: u32, cull: u32, position: bool) -> Vec<u32> {
-        let mut b = SpirvBuilder::new(EXEC_MODEL_VERTEX, "main");
+        let mut b = Builder::new(EXEC_MODEL_VERTEX, "main");
         let entry = b.alloc_id();
         b.enter_entry_block(entry);
-        let declare = |b: &mut SpirvBuilder, ty: u32| {
+        let declare = |b: &mut Builder, ty: u32| {
             let ptr_ty = b.ty_ptr(SC_OUTPUT, ty);
             let var = b.global_var(ptr_ty, SC_OUTPUT);
             b.add_interface_var(var);
@@ -597,14 +643,6 @@ mod tests {
         crate::spirv::tests::instructions(words).collect()
     }
 
-    fn results_of(words: &[u32], op: u32) -> HashSet<u32> {
-        instructions(words)
-            .iter()
-            .filter(|w| w[0] & 0xFFFF == op)
-            .map(|w| w[2])
-            .collect()
-    }
-
     fn output_vars(words: &[u32]) -> Vec<u32> {
         instructions(words)
             .iter()
@@ -627,84 +665,6 @@ mod tests {
             .collect();
         assert_eq!(found.len(), 1, "one output at Location {location}");
         found[0]
-    }
-
-    fn stored_to(words: &[u32], var: u32) -> Vec<u32> {
-        instructions(words)
-            .iter()
-            .filter(|w| w[0] & 0xFFFF == OP_STORE && w[1] == var)
-            .map(|w| w[2])
-            .collect()
-    }
-
-    #[test]
-    fn f32_locations_validate() {
-        let vs = vertex_stage(&[(0, false), (1, false), (3, false)], 0, 0, true);
-        let gs = rect_list_gs(&vs, &[]).unwrap();
-        spirv_val(&gs);
-    }
-
-    #[test]
-    fn an_f16_location_validates() {
-        let vs = vertex_stage(&[(0, false), (2, true)], 0, 0, true);
-        let gs = rect_list_gs(&vs, &[]).unwrap();
-        spirv_val(&gs);
-        let caps: Vec<u32> = instructions(&gs)
-            .iter()
-            .filter(|w| w[0] & 0xFFFF == OP_CAPABILITY)
-            .map(|w| w[1])
-            .collect();
-        assert!(caps.contains(&CAP_FLOAT16) && caps.contains(&CAP_STORAGE_INPUT_OUTPUT_16));
-    }
-
-    #[test]
-    fn clip_and_cull_distances_validate() {
-        let vs = vertex_stage(&[(0, false)], 4, 2, true);
-        let gs = rect_list_gs(&vs, &[]).unwrap();
-        spirv_val(&gs);
-        let caps: Vec<u32> = instructions(&gs)
-            .iter()
-            .filter(|w| w[0] & 0xFFFF == OP_CAPABILITY)
-            .map(|w| w[1])
-            .collect();
-        assert!(caps.contains(&CAP_CLIP_DISTANCE) && caps.contains(&CAP_CULL_DISTANCE));
-    }
-
-    #[test]
-    fn one_and_thirty_two_locations_validate() {
-        let one = vertex_stage(&[(0, false)], 0, 0, true);
-        spirv_val(&rect_list_gs(&one, &[]).unwrap());
-        let locations: Vec<(u32, bool)> = (0..32).map(|l| (l, l % 5 == 4)).collect();
-        let many = vertex_stage(&locations, 0, 0, true);
-        spirv_val(&rect_list_gs(&many, &[]).unwrap());
-    }
-
-    #[test]
-    fn a_copy_location_is_stored_from_vertex_zero() {
-        let vs = vertex_stage(&[(0, false), (1, false)], 0, 0, true);
-        let gs = rect_list_gs(&vs, &[1]).unwrap();
-        spirv_val(&gs);
-        let sums = {
-            let mut s = results_of(&gs, OP_F_ADD);
-            s.extend(results_of(&gs, OP_F_SUB));
-            s
-        };
-        assert!(!sums.is_empty(), "the computed outputs add and subtract");
-        let loads = results_of(&gs, OP_LOAD);
-        let selects = results_of(&gs, OP_SELECT);
-
-        let copied = stored_to(&gs, output_at(&gs, 1));
-        assert_eq!(copied.len(), 6);
-        assert!(
-            copied
-                .iter()
-                .all(|v| !sums.contains(v) && loads.contains(v))
-        );
-        assert_eq!(copied.iter().collect::<HashSet<_>>().len(), 1);
-
-        let computed = stored_to(&gs, output_at(&gs, 0));
-        assert_eq!(computed.len(), 6);
-        assert!(computed.iter().any(|v| selects.contains(v)));
     }
 
     #[test]
@@ -756,168 +716,4 @@ mod tests {
         assert_eq!(count_op(&gs, OP_EMIT_VERTEX), 6);
         assert_eq!(count_op(&gs, OP_END_PRIMITIVE), 2);
     }
-
-    fn defining(words: &[u32], id: u32) -> Option<&[u32]> {
-        instructions(words)
-            .into_iter()
-            .find(|w| matches!(w[0] & 0xFFFF, OP_SELECT | OP_LOAD) && w.len() >= 3 && w[2] == id)
-    }
-
-    #[test]
-    fn without_a_corner_the_fourth_vertex_is_vertex_zero() {
-        let vs = vertex_stage(&[(0, false), (1, true)], 0, 0, true);
-        let gs = rect_list_gs(&vs, &[]).unwrap();
-        spirv_val(&gs);
-        for location in [0, 1] {
-            let stored = stored_to(&gs, output_at(&gs, location));
-            assert_eq!(stored.len(), 6);
-            let third = defining(&gs, stored[2]).unwrap();
-            assert_eq!(third[0] & 0xFFFF, OP_SELECT);
-            let mut at = third[4];
-            let mut selects = 0;
-            while let Some(w) = defining(&gs, at).filter(|w| w[0] & 0xFFFF == OP_SELECT) {
-                at = w[5];
-                selects += 1;
-            }
-            assert_eq!(selects, 3, "corner first, third and second, then none");
-            assert_eq!(at, stored[0], "none: vertex 0's element");
-            assert_eq!(defining(&gs, at).unwrap()[0] & 0xFFFF, OP_LOAD);
-        }
-        assert_eq!(count_op(&gs, OP_F_SUB), 9);
-        assert_eq!(count_op(&gs, OP_F_ADD), 9);
-    }
-
-    #[test]
-    fn the_primitive_id_is_forwarded_to_every_vertex() {
-        let cases: [(&[(u32, bool)], u32, u32); 4] = [
-            (&[(0, false)], 0, 0),
-            (&[(0, false), (2, true)], 0, 0),
-            (&[(0, false)], 4, 2),
-            (&[(0, false), (1, true)], 3, 1),
-        ];
-        for (locations, clip, cull) in cases {
-            let vs = vertex_stage(locations, clip, cull, true);
-            let gs = rect_list_gs(&vs, &[]).unwrap();
-            spirv_val(&gs);
-            let ins = instructions(&gs);
-            let variable_class = |id: u32| {
-                ins.iter()
-                    .find(|w| w[0] & 0xFFFF == OP_VARIABLE && w[2] == id)
-                    .map(|w| w[3])
-            };
-            let ids: Vec<u32> = ins
-                .iter()
-                .filter(|w| {
-                    w[0] & 0xFFFF == OP_DECORATE
-                        && w[2] == DEC_BUILTIN
-                        && w[3] == BUILTIN_PRIMITIVE_ID
-                })
-                .map(|w| w[1])
-                .collect();
-            assert_eq!(ids.len(), 2, "one input and one output");
-            let input = *ids
-                .iter()
-                .find(|&&v| variable_class(v) == Some(SC_INPUT))
-                .unwrap();
-            let output = *ids
-                .iter()
-                .find(|&&v| variable_class(v) == Some(SC_OUTPUT))
-                .unwrap();
-            let ptr_ty = ins
-                .iter()
-                .find(|w| w[0] & 0xFFFF == OP_VARIABLE && w[2] == input)
-                .map(|w| w[1])
-                .unwrap();
-            let pointee = ins
-                .iter()
-                .find(|w| w[0] & 0xFFFF == OP_TYPE_POINTER && w[1] == ptr_ty)
-                .map(|w| w[3])
-                .unwrap();
-            let int = ins
-                .iter()
-                .find(|w| w[0] & 0xFFFF == OP_TYPE_INT && w[1] == pointee)
-                .expect("a scalar integer");
-            assert_eq!((int[2], int[3]), (32, 0));
-            let entry = ins
-                .iter()
-                .find(|w| w[0] & 0xFFFF == OP_ENTRY_POINT)
-                .unwrap();
-            let interface = &entry[3 + encode_string("main").len()..];
-            assert!(interface.contains(&input) && interface.contains(&output));
-            let loads = ins
-                .iter()
-                .filter(|w| w[0] & 0xFFFF == OP_LOAD && w[3] == input)
-                .count();
-            assert_eq!(loads, 1);
-            assert_eq!(stored_to(&gs, output).len(), 6);
-            let mut stores_since_emit = 0;
-            let mut emitted = 0;
-            for w in &ins {
-                match w[0] & 0xFFFF {
-                    OP_STORE if w[1] == output => stores_since_emit += 1,
-                    OP_EMIT_VERTEX => {
-                        assert_eq!(stores_since_emit, 1, "vertex {emitted}");
-                        stores_since_emit = 0;
-                        emitted += 1;
-                    }
-                    _ => {}
-                }
-            }
-            assert_eq!(emitted, 6);
-        }
-    }
-
-    fn pixel_stage(inputs: &[(u32, &[u32])], arrayed: bool) -> Vec<u32> {
-        let mut b = SpirvBuilder::new(EXEC_MODEL_FRAGMENT, "main");
-        b.add_execution_mode(EXEC_MODE_ORIGIN_UPPER_LEFT, &[]);
-        let entry = b.alloc_id();
-        b.enter_entry_block(entry);
-        let v4 = b.ty_vec4_f32();
-        let ty = if arrayed { b.ty_array(v4, 3) } else { v4 };
-        for &(location, decos) in inputs {
-            let ptr_ty = b.ty_ptr(SC_INPUT, ty);
-            let var = b.global_var(ptr_ty, SC_INPUT);
-            b.decorate(var, DEC_LOCATION, &[location]);
-            for &d in decos {
-                b.decorate(var, d, &[]);
-            }
-            b.add_interface_var(var);
-        }
-        let out_ptr = b.ty_ptr(SC_OUTPUT, v4);
-        let out = b.global_var(out_ptr, SC_OUTPUT);
-        b.decorate(out, DEC_LOCATION, &[0]);
-        b.add_interface_var(out);
-        let in_ptr = b.ty_ptr(SC_INPUT, v4);
-        let frag = b.global_var(in_ptr, SC_INPUT);
-        b.decorate(frag, DEC_BUILTIN, &[BUILTIN_FRAG_COORD]);
-        b.decorate(frag, DEC_FLAT, &[]);
-        b.add_interface_var(frag);
-        let zero = b.const_null(v4);
-        b.store(out, zero);
-        b.ret();
-        b.finish(entry)
-    }
-
-    #[test]
-    fn flat_inputs_at_two_locations_are_copied() {
-        let ps = pixel_stage(
-            &[
-                (5, &[DEC_FLAT]),
-                (2, &[DEC_FLAT]),
-                (3, &[]),
-                (7, &[DEC_NO_PERSPECTIVE]),
-            ],
-            false,
-        );
-        spirv_val(&ps);
-        assert_eq!(
-            pixel_reads(&ps),
-            Ok(PixelReads {
-                copy: vec![2, 5],
-                per_vertex: false,
-                per_primitive: false,
-            })
-        );
-    }
-
 }

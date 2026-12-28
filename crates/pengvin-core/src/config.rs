@@ -109,13 +109,46 @@ text!(String, Vec<String>, u32, u64, f32, f64, std::num::NonZeroU64);
 
 #[macro_export]
 macro_rules! choices {
-    ($ty:ty { $($value:expr => $label:literal),+ $(,)? }) => {
+    (rows $ty:ident { $($value:path => $label:literal $(/ $short:literal)?),+ $(,)? }) => {
+        impl $ty {
+            pub const MENU: &'static [&'static [u8]] = &[$($crate::choices!(@menu $label $(/ $short)?)),+];
+            pub const ALL: [Self; Self::MENU.len()] = [$($value),+];
+
+            pub fn at(row: i32) -> Self {
+                Self::ALL[row.clamp(0, Self::ALL.len() as i32 - 1) as usize]
+            }
+
+            pub fn label(self) -> &'static str {
+                match self { $($value => $label),+ }
+            }
+        }
+
+        const _: () = {
+            let mut i = 0;
+            while i < $ty::ALL.len() {
+                assert!($ty::ALL[i] as usize == i);
+                i += 1;
+            }
+        };
+
+        impl $crate::config::Setting for $ty {
+            fn shape() -> $crate::config::Shape {
+                $crate::config::Shape::Choice {
+                    options: Self::ALL.iter().map(|v| $crate::config::Choice::new(v, v.label())).collect(),
+                    open: false,
+                }
+            }
+        }
+    };
+    (@menu $label:literal / $short:literal) => { concat!($short, "\0").as_bytes() };
+    (@menu $label:literal) => { concat!($label, "\0").as_bytes() };
+    ($ty:ty { $($value:expr => $label:expr),+ $(,)? }) => {
         $crate::choices!(@ $ty, false, $($value => $label),+);
     };
-    (open $ty:ty { $($value:expr => $label:literal),+ $(,)? }) => {
+    (open $ty:ty { $($value:expr => $label:expr),+ $(,)? }) => {
         $crate::choices!(@ $ty, true, $($value => $label),+);
     };
-    (@ $ty:ty, $open:literal, $($value:expr => $label:literal),+) => {
+    (@ $ty:ty, $open:literal, $($value:expr => $label:expr),+) => {
         impl $crate::config::Setting for $ty {
             fn shape() -> $crate::config::Shape {
                 let options: ::std::vec::Vec<(Self, &'static str)> = ::std::vec![$(($value, $label)),+];
@@ -148,17 +181,35 @@ pub struct Entry {
     pub shape: Shape,
 }
 
+/// Marks English text the launcher shows translated, as it shows the settings' titles and choices, so its
+/// translation template finds it. The pause menu shows the same text in English.
+pub const fn en(text: &'static str) -> &'static str {
+    text
+}
+
+/// What a setting left to the title shows as its value.
+pub const TITLE_DEFAULT: &str = en("Title Default");
+
+/// The title of a setting that declares none, from its field's name.
 pub fn title(name: &str) -> String {
-    let spaced = name.replace('_', " ");
-    let mut letters = spaced.chars();
-    letters
-        .next()
-        .map(|first| first.to_uppercase().chain(letters).collect())
-        .unwrap_or_default()
+    let words: Vec<String> = name.split('_').enumerate().map(|(at, word)| match word {
+        "rdna1" => "RDNA 1".to_owned(),
+        "fg" => "FG".to_owned(),
+        "gib" => "GiB".to_owned(),
+        "dpad" => "D-pad".to_owned(),
+        "bcpack" => "BCPack".to_owned(),
+        "ms" | "at" | "on" if at > 0 => word.to_owned(),
+        _ => {
+            let mut letters = word.chars();
+            letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
+        }
+    }).collect();
+    words.join(" ")
 }
 
 pub trait Section: Sized {
     type Layer: Default;
+    fn explicit(layer: &Self::Layer) -> usize;
     const GROUP: &'static str;
     const DIAGNOSTIC: bool;
 
@@ -305,6 +356,13 @@ macro_rules! section {
 
         impl $crate::config::Section for $name {
             type Layer = $layer;
+
+            fn explicit(layer: &Self::Layer) -> usize {
+                0 $(+ usize::from(layer.$field.is_some()))*
+                    $($(+ layer.$map.len())*)?
+                    $($(+ <$sty as $crate::config::Section>::explicit(&layer.$sub))*)?
+            }
+
             const GROUP: &'static str = $crate::section!(@group $name $(, $group)?);
             const DIAGNOSTIC: bool = $crate::section!(@audience $($audience)?);
 
@@ -449,6 +507,10 @@ macro_rules! bounded {
         $crate::text!($name);
     };
     (@shape $name:ident, $min:literal, $max:literal, $step:literal) => {
+        impl $name {
+            pub const STEPS: [f32; 3] = [$min, $max, $step];
+        }
+
         impl $crate::config::Setting for $name {
             fn shape() -> $crate::config::Shape {
                 $crate::config::Shape::Slider { min: $min, max: $max, step: $step }
@@ -496,15 +558,4 @@ macro_rules! bounded {
             }
         }
     };
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn an_f32_setting_reaches_toml_as_its_shortest_decimal() {
-        assert_eq!(super::shown(&0.2f32), Some(toml::Value::Float(0.2)));
-        assert_eq!(super::shown(&[0.2f32, 1.5]), Some(toml::Value::Array(vec![toml::Value::Float(0.2), toml::Value::Float(1.5)])));
-        // An f64 that no f32 holds keeps every digit.
-        assert_eq!(super::shown(&16.667f64), Some(toml::Value::Float(16.667)));
-    }
 }

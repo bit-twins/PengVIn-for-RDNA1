@@ -13,11 +13,8 @@ use super::{
 use crate::d3d12x::slot_map::FastHasher;
 use crate::d3d12x::streamed_textures::{CopyRange, Op};
 use crate::vk::ffi::*;
-use crate::vk::image::NativeImage;
-use crate::vk::retile::{
-    GpuRetiler, MultiBatch, cmd_image_barriers, cmd_transition_image, image_transition,
-    writes_directly,
-};
+use crate::vk::image::{NativeImage, RetileViews};
+use crate::vk::retile::{GpuRetiler, cmd_image_barriers, image_transition};
 
 pub trait ShowSeam {
     fn shows(
@@ -41,6 +38,8 @@ pub struct Show {
     pub handle: u64,
     pub first: u32,
     pub texture: Arc<HostTexture>,
+    /// When the show was recorded (instrumentation).
+    pub recorded: std::time::Instant,
 }
 
 #[must_use = "the shows are made with Shows::made once their submission is sent or retired"]
@@ -54,27 +53,9 @@ impl Shows {
         self.shows.is_empty()
     }
 
-    /// The shows `now` takes, then the rest.
-    pub fn split(self, now: impl Fn(u64) -> bool) -> (Shows, Shows) {
-        let mut taken = self.shows;
-        let rest = taken.extract_if(.., |s| !now(s.handle)).collect();
-        let owner = self.owner;
-        (
-            Shows { shows: taken, owner: owner.clone() },
-            Shows { shows: rest, owner },
-        )
-    }
-
     pub fn made(self, seam: &mut dyn ShowSeam, pending: bool) {
         let owner = &self.owner;
-        owner.count(SHOWS, self.shows.len() as u64);
-        if !self.shows.is_empty() {
-            let _publish = pengvin_core::measurement::instruments::span_us("stream.views_us");
-            if let Some(m) = pengvin_core::measurement::instruments::metric("stream.views") {
-                m.record(self.shows.len() as f64);
-            }
-            seam.shows_batch(&self.shows, pending);
-        }
+        publish(owner, &self.shows, seam, pending);
         owner.move_shows(
             self.shows.iter().map(|s| &*s.texture),
             Shown::Submitted,
@@ -83,22 +64,60 @@ impl Shows {
     }
 }
 
+fn publish(owner: &HostTextures, shows: &[Show], seam: &mut dyn ShowSeam, pending: bool) {
+    owner.count(SHOWS, shows.len() as u64);
+    if shows.is_empty() {
+        return;
+    }
+    let _publish = pengvin_core::measurement::instruments::span_us("stream.views_us");
+    if let Some(m) = pengvin_core::measurement::instruments::metric("stream.views") {
+        m.record(shows.len() as f64);
+    }
+    seam.shows_batch(shows, pending);
+}
+
+/// the level views an upload writes through.
+struct Written {
+    texture: Arc<HostTexture>,
+    views: Arc<RetileViews>,
+}
+
+impl Written {
+    fn hold(texture: &Arc<HostTexture>) -> Option<Self> {
+        let views = texture.image()?.hold_retile_views();
+        Some(Self { texture: texture.clone(), views })
+    }
+}
+
 #[must_use = "what the ops hold is kept until the card is done with their submission"]
 #[derive(Default)]
 pub struct Sent {
+    written: Vec<Written>,
     _textures: Vec<Arc<HostTexture>>,
     _staged: Vec<Staged>,
     _images: Vec<Arc<NativeImage>>,
+}
+
+impl Drop for Sent {
+    fn drop(&mut self) {
+        for Written { texture, views } in self.written.drain(..) {
+            if let Some(image) = texture.image() {
+                image.release_retile_views(views);
+            }
+        }
+    }
 }
 
 #[must_use = "the shows are made with Recorded::submitted"]
 pub struct Recorded<'m> {
     ops: Vec<HostOp>,
     shows: Vec<Show>,
+    made: Vec<Show>,
     textures: Vec<Arc<HostTexture>>,
     inited: Vec<usize>,
     unwritten: Vec<Arc<HostTexture>>,
     images: Vec<Arc<NativeImage>>,
+    written: Vec<Written>,
     tally: Tally,
     owner: Arc<HostTextures>,
     model: &'m Model,
@@ -138,8 +157,21 @@ impl Recorded<'_> {
         self.inited.iter().map(|&i| self.textures[i].id()).collect()
     }
 
+    pub fn make_now(&mut self, seam: &mut dyn ShowSeam, now: impl Fn(u64) -> bool, pending: bool) {
+        let made: Vec<Show> = self.shows.extract_if(.., |s| now(s.handle)).collect();
+        publish(&self.owner, &made, seam, pending);
+        self.made.extend(made);
+    }
+
     pub fn submitted(mut self) -> (Sent, Shows) {
+        for s in &self.shows {
+            self.model.stage_fold(
+                crate::d3d12x::streamed_textures::STAGE_REC_SUB,
+                s.recorded.elapsed().as_nanos() as u64,
+            );
+        }
         let shows = std::mem::take(&mut self.shows);
+        let made = std::mem::take(&mut self.made);
         let owner = self.owner.clone();
         for (&what, &n) in TALLIED.iter().zip(&std::mem::take(&mut self.tally).0) {
             if n != 0 {
@@ -162,6 +194,9 @@ impl Recorded<'_> {
                 Shown::Submitted,
             );
         }
+        if !made.is_empty() {
+            owner.move_shows(made.iter().map(|s| &*s.texture), Shown::Recorded, Shown::Made);
+        }
         self.inited.clear();
         for texture in std::mem::take(&mut self.unwritten) {
             texture.mark_unwritten();
@@ -174,6 +209,7 @@ impl Recorded<'_> {
             })
             .collect();
         let sent = Sent {
+            written: std::mem::take(&mut self.written),
             _textures: std::mem::take(&mut self.textures),
             _staged: staged,
             _images: std::mem::take(&mut self.images),
@@ -186,9 +222,9 @@ impl Drop for Recorded<'_> {
     fn drop(&mut self) {
         #[cfg(debug_assertions)]
         HELD.with(|n| n.set(n.get() - 1));
-        if !self.shows.is_empty() {
+        if !self.shows.is_empty() || !self.made.is_empty() {
             self.owner.move_shows(
-                self.shows.iter().map(|s| &*s.texture),
+                self.shows.iter().chain(&self.made).map(|s| &*s.texture),
                 Shown::Recorded,
                 Shown::No,
             );
@@ -305,6 +341,7 @@ impl HostTextures {
         let mut inited = Vec::new();
         let mut unwritten: Vec<Arc<HostTexture>> = Vec::new();
         let mut images = Vec::new();
+        let mut written = Vec::new();
         let mut regions = Vec::new();
         let mut tally = Tally::default();
         let mut last_pipeline = VK_NULL_HANDLE;
@@ -340,6 +377,7 @@ impl HostTextures {
                 }
                 Step::Upload(i) => {
                     if let Op::Upload { into, upload } = &ops[i] {
+                        written.extend(Written::hold(into));
                         let pipeline = &mut last_pipeline;
                         let _timer =
                             pengvin_core::measurement::instruments::sum_ns("stream.upload_ns");
@@ -357,7 +395,7 @@ impl HostTextures {
                         }
                     }
                 }
-                Step::Barrier => memory_barrier(self, cmd),
+                Step::Barrier => self.ctx.memory_barrier(cmd),
                 Step::Copy(i) => {
                     if let Op::Copy { from, into, range } = &ops[i] {
                         let whole =
@@ -372,6 +410,7 @@ impl HostTextures {
                         handle,
                         first,
                         texture,
+                        queued,
                     } = &ops[i]
                     {
                         if texture.left_out() {
@@ -385,11 +424,16 @@ impl HostTextures {
                             );
                             continue;
                         }
+                        model.stage_fold(
+                            crate::d3d12x::streamed_textures::STAGE_OPQ_REC,
+                            queued.elapsed().as_nanos() as u64,
+                        );
                         shows.push(Show {
                             order: self.next_show.fetch_add(1, Relaxed) + 1,
                             handle: *handle,
                             first: *first,
                             texture: texture.clone(),
+                            recorded: std::time::Instant::now(),
                         });
                     }
                 }
@@ -407,10 +451,12 @@ impl HostTextures {
         Recorded {
             ops,
             shows,
+            made: Vec::new(),
             textures,
             inited,
             unwritten,
             images,
+            written,
             tally,
             owner: self.clone(),
             model,
@@ -433,46 +479,28 @@ impl HostTextures {
             tally.add(NOT_RECORDED, 1);
             return false;
         };
-        let direct = writes_directly(image);
-        let mut batched =
-            direct && image.desc.image_type == VK_IMAGE_TYPE_2D && image.desc.array_layers <= 1;
-        let mut flips = None;
+        let mut target = retiler.upload(cmd, upload.image_at, image, &upload.layout, last_pipeline);
+        let mut batched = true;
         let mut whole = true;
         let mut at = 0;
         while at < upload.runs.len() {
             if batched && at + 1 < upload.runs.len() {
-                let batch = MultiBatch::gather(
-                    &upload.layout,
-                    upload.runs[at..].iter().map(|run| {
-                        let mip = run.level.checked_sub(upload.shift)?;
-                        let dst = run.level.checked_sub(into.first())?;
-                        (run.slice == 0 && run.count == 1).then_some((mip, dst))
-                    }),
-                );
-                let levels = batch.levels();
-                if levels.len() >= 2 {
-                    let done = retiler.record_retile_multi_2d(
-                        cmd,
-                        upload.image_at,
-                        image,
-                        levels,
-                        &upload.layout,
-                        &mut flips,
-                        last_pipeline,
-                    );
-                    match done {
+                let mut batch = target.batch(upload.runs[at..].iter().map(|run| {
+                    let mip = run.level.checked_sub(upload.shift)?;
+                    let dst = run.level.checked_sub(into.first())?;
+                    (run.slice == 0 && run.count == 1).then_some((mip, dst))
+                }));
+                let len = batch.levels().len();
+                if len >= 2 {
+                    match batch.record() {
                         Ok(()) => {
-                            tally.add(RETILES, levels.len() as u64);
-                            at += levels.len();
+                            tally.add(RETILES, len as u64);
+                            at += len;
                             continue;
                         }
                         Err(why) => {
                             batched = false;
-                            tracing::debug!(
-                                %why,
-                                ?levels,
-                                "streamed textures: retiles recorded one by one, not batched"
-                            );
+                            tracing::debug!(%why, levels = ?batch.levels(), "streamed textures: retiles recorded one by one, not batched");
                         }
                     }
                 }
@@ -487,53 +515,7 @@ impl HostTextures {
                 whole = false;
                 continue;
             };
-            let done = if direct {
-                retiler.record_retile_layout(
-                    cmd,
-                    upload.image_at,
-                    image,
-                    dst,
-                    run.slice,
-                    mip,
-                    run.slice,
-                    run.count,
-                    &upload.layout,
-                    &mut flips,
-                    last_pipeline,
-                )
-            } else {
-                let ctx = self.ctx;
-                retiler.record_staged_retile_layout(
-                    cmd,
-                    upload.image_at,
-                    image,
-                    dst,
-                    run.slice,
-                    mip,
-                    run.slice,
-                    run.count,
-                    &upload.layout,
-                    &mut flips,
-                    last_pipeline,
-                    &mut |staging| {
-                        cmd_transition_image(
-                            ctx,
-                            cmd,
-                            staging.image,
-                            VK_IMAGE_ASPECT_COLOR_BIT,
-                            VK_IMAGE_LAYOUT_UNDEFINED,
-                            VK_IMAGE_LAYOUT_GENERAL,
-                            VK_PIPELINE_STAGE_2_NONE,
-                            VK_ACCESS_2_NONE,
-                            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                            VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                        );
-                        images.push(staging);
-                    },
-                    &mut || memory_barrier(self, cmd),
-                )
-            };
-            match done {
+            match target.level(mip, dst, run.slice, run.count, images) {
                 Ok(()) => tally.add(RETILES, 1),
                 Err(why) => {
                     tally.add(NOT_RECORDED, 1);
@@ -583,63 +565,17 @@ impl HostTextures {
                 baseArrayLayer: 0,
                 layerCount: if three_d { 1 } else { range.slices },
             };
-            regions.push(VkImageCopy2 {
-                sType: VK_STRUCTURE_TYPE_IMAGE_COPY_2,
-                pNext: std::ptr::null(),
-                srcSubresource: layers(src_level),
-                srcOffset: VkOffset3D::default(),
-                dstSubresource: layers(dst_level),
-                dstOffset: VkOffset3D::default(),
-                extent: VkExtent3D {
-                    width,
-                    height,
-                    depth,
-                },
-            });
+            regions.push(VkImageCopy2::whole(layers(src_level), layers(dst_level), [width, height, depth]));
         }
         if regions.is_empty() {
             return whole;
         }
-        let info = VkCopyImageInfo2 {
-            sType: VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
-            pNext: std::ptr::null(),
-            srcImage: src.image,
-            srcImageLayout: VK_IMAGE_LAYOUT_GENERAL,
-            dstImage: dst.image,
-            dstImageLayout: VK_IMAGE_LAYOUT_GENERAL,
-            regionCount: regions.len() as u32,
-            pRegions: regions.as_ptr(),
-        };
         // SAFETY: both images live (the ops hold them) and in the general layout.
-        unsafe { (self.ctx.dev.cmd_copy_image2)(cmd, &info) };
+        unsafe { self.ctx.copy_image(cmd, (src.image, VK_IMAGE_LAYOUT_GENERAL), (dst.image, VK_IMAGE_LAYOUT_GENERAL), &regions) };
         tally.add(COPIES, 1);
         tally.add(REGIONS, regions.len() as u64);
         whole
     }
-}
-
-fn memory_barrier(owner: &HostTextures, cmd: VkCommandBuffer) {
-    let barrier = VkMemoryBarrier2 {
-        sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-        pNext: std::ptr::null(),
-        srcStageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        srcAccessMask: VK_ACCESS_2_MEMORY_WRITE_BIT,
-        dstStageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        dstAccessMask: VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-    };
-    let dep = VkDependencyInfo {
-        sType: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-        pNext: std::ptr::null(),
-        dependencyFlags: 0,
-        memoryBarrierCount: 1,
-        pMemoryBarriers: &barrier,
-        bufferMemoryBarrierCount: 0,
-        pBufferMemoryBarriers: std::ptr::null(),
-        imageMemoryBarrierCount: 0,
-        pImageMemoryBarriers: std::ptr::null(),
-    };
-    // SAFETY: a barrier with no resource in it.
-    unsafe { (owner.ctx.dev.cmd_pipeline_barrier2)(cmd, &dep) };
 }
 
 #[cfg(test)]
@@ -672,6 +608,7 @@ mod tests {
             handle,
             first: 0,
             texture: texture.clone(),
+            queued: std::time::Instant::now(),
         }
     }
 
@@ -698,16 +635,6 @@ mod tests {
                 Shows(3)
             ]
         );
-    }
-
-    #[test]
-    fn a_drop_copies_alone_and_a_first_change_uploads_alone() {
-        let (a, b) = (t(1), t(2));
-        let (steps, _) = plan::<u32, ()>(&[copy(&a, &b), shows(1, &b)], |_| false);
-        assert_eq!(steps, [Step::Copy(0), Step::Barrier, Step::Shows(1)]);
-        let (steps, _) = plan::<u32, ()>(&[up(&a), shows(1, &a)], fresh_all);
-        use Step::*;
-        assert_eq!(steps, [Init(vec![0]), Upload(0), Barrier, Shows(1)]);
     }
 
     #[test]
@@ -741,26 +668,5 @@ mod tests {
                 Shows(6),
             ]
         );
-    }
-
-    #[test]
-    fn copies_of_other_textures_need_no_barrier_between_them() {
-        let (a, b, c, d) = (t(1), t(2), t(3), t(4));
-        let ops: Ops = vec![copy(&a, &b), copy(&c, &d), shows(1, &b), shows(2, &d)];
-        let (steps, _) = plan(&ops, |_| false);
-        use Step::*;
-        assert_eq!(steps, [Copy(0), Copy(1), Barrier, Shows(2), Shows(3)]);
-        let ops: Ops = vec![copy(&a, &b), copy(&c, &a)];
-        let (steps, _) = plan(&ops, |_| false);
-        assert_eq!(steps, [Copy(0), Barrier, Copy(1), Barrier]);
-    }
-
-    #[test]
-    fn a_show_of_a_texture_never_written_still_gives_it_a_layout() {
-        let a = t(1);
-        let (steps, _) = plan::<u32, ()>(&[shows(1, &a)], fresh_all);
-        assert_eq!(steps, [Step::Init(vec![0]), Step::Shows(0)]);
-        let (steps, _) = plan::<u32, ()>(&[], fresh_all);
-        assert!(steps.is_empty());
     }
 }

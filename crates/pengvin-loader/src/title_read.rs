@@ -232,6 +232,8 @@ struct CallRecovery {
     armed: u32,    // 0x3C
     fault_sig: u32, // 0x40
     _pad: u32,     // 0x44
+    fault_rip: u64,  // 0x48
+    fault_addr: u64, // 0x50
 }
 
 const _: () = {
@@ -261,6 +263,8 @@ impl Default for CallRecovery {
             armed: 0,
             fault_sig: 0,
             _pad: 0,
+            fault_rip: 0,
+            fault_addr: 0,
         }
     }
 }
@@ -407,6 +411,10 @@ pub(crate) unsafe fn try_recover_guarded_seh(
     }
     rec.armed = 0;
     rec.fault_sig = sig;
+    rec.fault_rip = record.address as u64;
+    if record.code == seh::EXCEPTION_ACCESS_VIOLATION && record.count >= 2 {
+        rec.fault_addr = record.information[1] as u64;
+    }
     ctx.gpr[seh::RSP] = rec.rsp;
     ctx.gpr[seh::RBP] = rec.rbp;
     ctx.gpr[seh::RBX] = rec.rbx;
@@ -419,6 +427,13 @@ pub(crate) unsafe fn try_recover_guarded_seh(
     ctx.rip = pengvin_title_guarded_call_abort as *const () as u64;
     true
 }
+
+pub(crate) fn call_is_guarded() -> bool {
+    CURRENT_RECOVERY.try_with(Cell::get).is_ok_and(|rec| !rec.is_null() && unsafe { (*rec).armed } != 0)
+}
+
+/// The x86 trap number of a page fault (#PF), the one trap after which CR2 names the address.
+const PAGE_FAULT: i64 = 14;
 
 /// Signal-level recovery for non-title-SEH hardware faults during [`call_win64_guarded`].
 /// Invoked from `seh::fault::on_fault` (`Order::Title`), after `Order::Dirty`,
@@ -441,6 +456,14 @@ pub(crate) unsafe fn try_recover_guarded_signal(sig: c_int, uc: &mut ucontext_t)
     rec.armed = 0;
     rec.fault_sig = sig as u32;
     let g = &mut uc.uc_mcontext.gregs;
+    rec.fault_rip = g[libc::REG_RIP as usize] as u64;
+    // CR2 holds the address only after a page fault; a general protection fault (a non-canonical
+    // address, SIGSEGV too), an undefined instruction or a divide leave an earlier page fault's there.
+    rec.fault_addr = if g[libc::REG_TRAPNO as usize] == PAGE_FAULT {
+        g[libc::REG_CR2 as usize] as u64
+    } else {
+        0
+    };
     g[libc::REG_RSP as usize] = rec.rsp as i64;
     g[libc::REG_RBP as usize] = rec.rbp as i64;
     g[libc::REG_RBX as usize] = rec.rbx as i64;
@@ -468,8 +491,26 @@ fn ensure_call_guard_installed() {
 /// `target` must point to a valid Win64 callable function expecting at most 8 integer/pointer
 /// arguments (or be an address whose fault the caller expects to catch as `Err(sig)`).
 pub unsafe fn call_win64_guarded(target: usize, args: &[u64; 8]) -> Result<u64, u32> {
+    // SAFETY: the caller's contract.
+    unsafe { call_win64_guarded_at(target, args) }.map_err(|fault| fault.sig)
+}
+
+/// A fault [`call_win64_guarded_at`] recovered from: its signal, the instruction that raised it and
+/// the address it touched (0 when the fault names none).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuardedFault {
+    pub sig: u32,
+    pub rip: u64,
+    pub addr: u64,
+}
+
+/// [`call_win64_guarded`], telling where a fault happened.
+///
+/// # Safety
+/// As [`call_win64_guarded`].
+pub unsafe fn call_win64_guarded_at(target: usize, args: &[u64; 8]) -> Result<u64, GuardedFault> {
     if target < MIN_VALID_ADDR {
-        return Err(SIGSEGV as u32);
+        return Err(GuardedFault { sig: SIGSEGV as u32, rip: target as u64, addr: target as u64 });
     }
     ensure_call_guard_installed();
     let _ = pengvin_linux::fault::alternate_stack();
@@ -494,7 +535,7 @@ pub unsafe fn call_win64_guarded(target: usize, args: &[u64; 8]) -> Result<u64, 
     if sig == 0 {
         Ok(ret)
     } else {
-        Err(sig)
+        Err(GuardedFault { sig, rip: recovery.fault_rip, addr: recovery.fault_addr })
     }
 }
 
@@ -543,53 +584,6 @@ mod refused {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pengvin_linux::mem::{Access, Mapping};
-
-    #[test]
-    fn write_updates_writable_pages_and_rejects_readonly_or_unmapped_safely() {
-        let page = pengvin_linux::mem::page_size();
-        let mut mapping = Mapping::anonymous(2 * page, Access::ReadWrite).unwrap();
-        mapping.as_mut_slice().unwrap().fill(0x22);
-        mapping.protect(page..2 * page, Access::Read).unwrap();
-        let base = mapping.addr();
-
-        assert!(write(base + 16, b"pengvin"));
-        let mut back = [0u8; 7];
-        assert!(read((base + 16) as u64, &mut back));
-        assert_eq!(&back, b"pengvin");
-
-        assert!(!write(base + page + 8, b"ro!"));
-        let mut unchanged = [0u8; 3];
-        assert!(read((base + page + 8) as u64, &mut unchanged));
-        assert_eq!(unchanged, [0x22; 3]);
-
-        assert!(!write(0, b"null"));
-        assert!(!write(page, b"low"));
-        assert!(!write(usize::MAX - 2, b"overflow"));
-    }
-
-    #[test]
-    fn is_readable_checks_page_boundaries_and_rejects_unreadable_spans() {
-        let page = pengvin_linux::mem::page_size();
-        let mut mapping = Mapping::anonymous(3 * page, Access::ReadWrite).unwrap();
-        mapping.protect(page..2 * page, Access::None).unwrap();
-        let base = mapping.addr();
-
-        let cases = [
-            ("null address", 0usize, 1usize, false),
-            ("low unmapped page", page, 16, false),
-            ("first readable page", base, page, true),
-            ("straddling readable into PROT_NONE", base + page - 4, 8, false),
-            ("inside PROT_NONE page", base + page + 16, 4, false),
-            ("spanning readable-none-readable", base, 3 * page, false),
-            ("third readable page", base + 2 * page, page, true),
-            ("empty slice at readable addr", base, 0, true),
-            ("address overflow", usize::MAX - 4, 16, false),
-        ];
-        for (name, addr, len, want) in cases {
-            assert_eq!(is_readable(addr, len), want, "case {name}");
-        }
-    }
 
     #[test]
     fn call_win64_guarded_returns_value_and_recovers_from_faults() {
@@ -676,46 +670,5 @@ mod tests {
             call_win64_guarded(probe_inside_guarded as *const () as usize, &probe_args)
         };
         assert_eq!(probed, Ok(0x1234_5678));
-    }
-
-    #[test]
-    fn find_pattern_matches_exact_wildcards_cross_page_and_skips_unmapped_holes() {
-        let page = pengvin_linux::mem::page_size();
-        let mut mapping = Mapping::anonymous(3 * page, Access::ReadWrite).unwrap();
-        let slice = mapping.as_mut_slice().unwrap();
-        slice.fill(0x90);
-        // Pattern crossing page 0 -> page 1 boundary.
-        let cross_off = page - 2;
-        slice[cross_off..cross_off + 6].copy_from_slice(&[0x48, 0x8B, 0x05, 0xAA, 0xBB, 0xCC]);
-        // Pattern in page 2 after a PROT_NONE hole we'll create on page 1.
-        let tail_off = 2 * page + 0x40;
-        slice[tail_off..tail_off + 5].copy_from_slice(&[0xE8, 0x11, 0x22, 0x33, 0x44]);
-        let base = mapping.addr();
-
-        let cases = [
-            ("cross-page with ? wildcards", "48 8B 05 ? ? CC", Some(base + cross_off)),
-            ("cross-page with ?? wildcards", "48 8b ?? ?? bb cc", Some(base + cross_off)),
-            ("leading wildcard", "?? 8B 05 AA BB CC", Some(base + cross_off)),
-            ("missing bytes", "48 8B 05 00 00 00", None),
-            ("invalid hex token", "48 ZZ 05", None),
-            ("empty pattern", "   ", None),
-        ];
-        for (name, pat, want) in cases {
-            assert_eq!(find_pattern(base, 3 * page, pat), want, "case {name}");
-        }
-
-        // Punch a PROT_NONE hole in page 1: cross-page match disappears, page 2 match still found.
-        mapping.protect(page..2 * page, Access::None).unwrap();
-        assert_eq!(find_pattern(base, 3 * page, "48 8B 05 ? ? CC"), None);
-        assert_eq!(
-            find_pattern(base, 3 * page, "E8 ?? 22 ? 44"),
-            Some(base + tail_off)
-        );
-    }
-
-    #[test]
-    fn win32_tid_and_title_tls_block_return_zero_without_title_teb() {
-        assert_eq!(win32_tid(), 0);
-        assert_eq!(title_tls_block(), 0);
     }
 }

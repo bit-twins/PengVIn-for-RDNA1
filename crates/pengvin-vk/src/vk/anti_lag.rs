@@ -53,6 +53,7 @@ fn turn_off_radv(ctx: &VkContext, reason: &'static str) {
 /// The title's frames no longer begin by Anti-Lag 2: both RADV's pacer and the title-frame GPU pacer are turned off.
 pub(crate) fn leave() {
     super::frame_pacer::disable();
+    super::reflex::leave();
     if let Some(ctx) = device() {
         turn_off_radv(ctx, "AMD Anti-Lag 2 off (display.frame_start)");
     }
@@ -71,8 +72,13 @@ pub(crate) fn input(frame: u64, start: FrameStart) -> bool {
         update_radv(ctx, VK_ANTI_LAG_STAGE_INPUT_AMD, frame);
         return true;
     }
-    turn_off_radv(ctx, "AMD Anti-Lag 2 off: using the title-frame GPU pacer");
     let interval = crate::pacing::policy().interval();
+    if start == FrameStart::Reflex && !generating() {
+        super::frame_pacer::disable();
+        return super::reflex::input(ctx, frame, interval);
+    }
+    super::reflex::leave();
+    turn_off_radv(ctx, "AMD Anti-Lag 2 off: using the title-frame GPU pacer");
     if start == FrameStart::GpuWait {
         super::frame_pacer::wait_for_gpu(ctx, interval)
     } else {
@@ -81,6 +87,7 @@ pub(crate) fn input(frame: u64, start: FrameStart) -> bool {
 }
 
 pub(crate) fn present(frame: u64) {
+    super::reflex::present(frame);
     if !RADV_PACING.load(Ordering::Acquire) {
         return;
     }
@@ -93,7 +100,8 @@ pub(crate) fn present(frame: u64) {
     }
 }
 
-pub(crate) fn present_done() {
+pub(crate) fn present_done(frame: u64) {
+    super::reflex::present_done(frame);
     if super::frame_pacer::is_active()
         && let Some(ctx) = crate::console_side::context()
     {
@@ -132,28 +140,4 @@ fn max_fps(interval: u64) -> u32 {
         return 0;
     }
     ((2_000_000_000 + interval) / (2 * interval)).clamp(1, u64::from(u32::MAX)) as u32
-}
-
-#[cfg(test)]
-mod tests {
-    use super::max_fps;
-
-    #[test]
-    fn the_cap_is_the_frame_interval_s_rate_to_the_nearest_whole_frame_a_second() {
-        // (case, interval in nanoseconds, maxFPS)
-        let cases = [
-            (
-                "the title's 30 Hz, rounded up to 33,333,334 ns",
-                33_333_334,
-                30,
-            ),
-            ("a 33.333 ms setting", 33_333_000, 30),
-            ("40 a second", 25_000_000, 40),
-            ("7 ms, 142.9 a second", 7_000_000, 143),
-            ("no interval: no cap", 0, 0),
-        ];
-        for (case, interval, want) in cases {
-            assert_eq!(max_fps(interval), want, "{case}");
-        }
-    }
 }

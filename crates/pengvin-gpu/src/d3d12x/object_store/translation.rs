@@ -1,31 +1,21 @@
 use super::catalog::{Catalog, Key};
+use super::receipts::checksum;
 use pengvin_shader::{LiteralSamplerSlot, dependencies};
 use rusqlite::params;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-const MAX_MODULE: usize = 128 << 20;
-
-pub(in crate::d3d12x) struct Module {
-    pub words: Vec<u32>,
-    pub literal_samplers: Vec<LiteralSamplerSlot>,
+thread_local! {
+    static PREVIOUS: std::cell::Cell<Option<Box<pengvin_shader::spirv::Decoded>>> = const { std::cell::Cell::new(None) };
 }
 
-fn signature(paths: u64) -> Key {
-    let mut h = blake3::Hasher::new();
-    h.update(b"pengvin-unpatched-v1");
-    h.update(&paths.to_le_bytes());
-    for word in dependencies::COMMON {
-        h.update(&word.to_le_bytes());
-    }
-    for (index, pair) in dependencies::PATHS.iter().enumerate() {
-        if paths & (1 << index) != 0 {
-            for word in pair {
-                h.update(&word.to_le_bytes());
-            }
-        }
-    }
-    *h.finalize().as_bytes()
+const MAX_MODULE: usize = 128 << 20;
+
+#[derive(Clone)]
+pub(in crate::d3d12x) struct Module {
+    pub words: Vec<u32>,
+    pub proof: Option<Key>,
+    pub literal_samplers: Vec<LiteralSamplerSlot>,
 }
 
 impl Module {
@@ -45,7 +35,7 @@ impl Module {
         bytes
     }
 
-    fn decode(bytes: &[u8]) -> Option<Self> {
+    fn decode(bytes: &[u8], proof: Key) -> Option<Self> {
         let (len, bytes) = bytes.split_first_chunk::<4>()?;
         let (words, slots) = bytes.split_at_checked(u32::from_le_bytes(*len) as usize * 4)?;
         let words: Vec<_> = words
@@ -56,7 +46,7 @@ impl Module {
             .map(u32::from_le_bytes)
             .collect();
         let (slots, tail) = slots.as_chunks::<21>();
-        if words.len() < 5 || words[0] != 0x07230203 || !tail.is_empty() || slots.len() > words.len() {
+        if !pengvin_shader::spirv::is_module(&words) || !tail.is_empty() || slots.len() > words.len() {
             return None;
         }
         let mut literal_samplers = Vec::with_capacity(slots.len());
@@ -73,6 +63,7 @@ impl Module {
             });
         }
         Some(Self {
+            proof: Some(proof),
             words,
             literal_samplers,
         })
@@ -81,24 +72,38 @@ impl Module {
     pub(in crate::d3d12x) fn translate(
         catalog: Option<&Catalog>,
         recipe: &Key,
-        run: impl FnOnce() -> Result<pengvin_shader::CompiledShader, String>,
+        shader: &super::super::backend::Recipe<'_>,
     ) -> Result<Self, String> {
-        let _claim = catalog.and_then(|c| c.claim("translation", recipe));
+        let deferred = catalog.and_then(Catalog::deferred);
+        let _claim = catalog.filter(|_| deferred.is_none()).and_then(|c| c.claim("translation", recipe));
         if let Some(hit) = catalog.and_then(|c| c.read_translation(recipe)) {
             return Ok(hit);
         }
         let start = Instant::now();
-        let (result, paths) = dependencies::trace(run);
+        let mut previous = PREVIOUS.take();
+        let (result, trace) = pengvin_linux::region::scope(|| dependencies::trace(|| shader.compile(&mut previous)));
+        PREVIOUS.set(previous);
         let compiled = result?;
         let module = Self {
-            words: compiled.words,
-            literal_samplers: compiled.literal_samplers,
+            proof: catalog.and_then(|c| c.retain(&trace)),
+            words: compiled.words.to_vec(),
+            literal_samplers: compiled.literal_samplers.to_vec(),
         };
         if let Some(c) = catalog {
             c.translated.fetch_add(1, Ordering::Relaxed);
             let cost = start.elapsed().as_micros() as u64;
-            if let Err(why) = c.write_translation(recipe, paths, &module, cost) {
-                tracing::debug!(%why,"translation not retained");
+            if let Some(c) = deferred {
+                if module.proof.is_some()
+                    && let Some(waiting) = super::super::objects::warm::Backlog::add(size_of_val(module.words.as_slice()))
+                {
+                    let (recipe, module) = (*recipe, module.clone());
+                    super::super::objects::warm::keep_binary(move || {
+                        c.keep_translation(&recipe, &module, cost);
+                        drop(waiting);
+                    });
+                }
+            } else {
+                c.keep_translation(recipe, &module, cost);
             }
         }
         Ok(module)
@@ -106,16 +111,17 @@ impl Module {
 }
 
 impl Catalog {
-    fn read_translation(&self, recipe: &Key) -> Option<Module> {
-        let (digest, cost, sig): (Key, u64, Key) = self.access(|db| {
+    fn lookup_translation(&self, recipe: &Key) -> Option<(Module, u64, Key)> {
+        let (digest, cost, sig): (Key, u64, Key) = self.look(|db| {
             let mut query = db.prepare_cached(
                 "SELECT paths,signature,digest,cost FROM translations WHERE recipe=? ORDER BY used DESC",
             )?;
             let mut rows = query.query([recipe])?;
             while let Some(row) = rows.next()? {
-                let sig = signature(row.get::<_, i64>(0)? as u64);
-                if row.get::<_, Key>(1)? == sig {
-                    return Ok(Some((row.get(2)?, row.get::<_, i64>(3)? as u64, sig)));
+                let sig = row.get(1)?;
+                let digest = row.get(2)?;
+                if self.accepts(&sig) && row.get::<_, i64>(0)? == checksum(recipe, &sig, &digest) {
+                    return Ok(Some((digest, row.get::<_, i64>(3)? as u64, sig)));
                 }
             }
             Ok(None)
@@ -133,17 +139,63 @@ impl Catalog {
         if blake3::hash(&bytes).as_bytes() != &digest {
             return None;
         }
-        let module = Module::decode(&bytes)?;
-        self.restored.fetch_add(1, Ordering::Relaxed);
-        self.saved_us.fetch_add(cost, Ordering::Relaxed);
+        Some((Module::decode(&bytes, sig)?, cost, sig))
+    }
+
+    pub(in crate::d3d12x) fn replay(&self, input: &super::super::objects::StageInput) -> Option<(Key, Vec<u32>)> {
+        let previous = self.previous_spirv(&input.key())?;
+        let (mut module, _, proof) = self.lookup_translation(&input.translation)?;
+        if !super::layout::set_zero_only(&module.words) {
+            return None;
+        }
+        let mut bound = 0;
+        super::super::backend::bind_literals(&mut module.words, &module.literal_samplers, |_, _| bound += 1);
+        if bound != module.literal_samplers.len() {
+            return None;
+        }
+        let key = input.spirv_key(&module.words);
+        if key != previous {
+            return None;
+        }
+        self.associate(&input.key(), &[proof], &key);
+        Some((key, module.words))
+    }
+
+    pub(in crate::d3d12x) fn translation_shape(&self, recipe: &Key) -> Option<pengvin_shader::SpirvShape> {
+        let (mut module, _, _) = self.lookup_translation(recipe)?;
+        super::super::backend::bind_literals(&mut module.words, &module.literal_samplers, |_, _| {});
+        Some(pengvin_shader::spirv_shape(&module.words))
+    }
+
+    fn touch_translation(&self, recipe: &Key, sig: &Key) {
         self.access(|db| {
             db.prepare_cached("UPDATE translations SET uses=uses+1,used=unixepoch() WHERE recipe=? AND signature=?")?
                 .execute(params![recipe, sig])
         });
+    }
+
+    fn read_translation(&self, recipe: &Key) -> Option<Module> {
+        let (module, cost, sig) = self.lookup_translation(recipe)?;
+        self.restored.fetch_add(1, Ordering::Relaxed);
+        self.saved_us.fetch_add(cost, Ordering::Relaxed);
+        if let Some(catalog) = self.deferred() {
+            let recipe = *recipe;
+            super::super::objects::warm::keep_binary(move || catalog.touch_translation(&recipe, &sig));
+        } else {
+            self.touch_translation(recipe, &sig);
+        }
         Some(module)
     }
 
-    fn write_translation(&self, recipe: &Key, paths: u64, module: &Module, cost: u64) -> std::io::Result<()> {
+    fn keep_translation(&self, recipe: &Key, module: &Module, cost: u64) {
+        if let Some(signature) = module.proof
+            && let Err(why) = self.write_translation(recipe, &signature, module, cost)
+        {
+            tracing::debug!(%why, "translation not retained");
+        }
+    }
+
+    fn write_translation(&self, recipe: &Key, signature: &Key, module: &Module, cost: u64) -> std::io::Result<()> {
         use std::io::Write;
         let bytes = module.encode();
         if bytes.len() > MAX_MODULE {
@@ -161,7 +213,13 @@ impl Catalog {
                 "INSERT OR REPLACE INTO translations(recipe,paths,signature,digest,cost,used)
                  VALUES (?,?,?,?,?,unixepoch())",
             )?
-            .execute(params![recipe, paths as i64, signature(paths), digest, cost as i64])
+            .execute(params![
+                recipe,
+                checksum(recipe, signature, &digest),
+                signature,
+                digest,
+                cost as i64
+            ])
         });
         Ok(())
     }

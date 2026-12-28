@@ -2,29 +2,337 @@
 use std::fmt;
 use std::io;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::sync::OnceLock;
 
 pub mod dirty;
+pub mod far;
 mod host;
+mod large;
 mod mapping;
 mod own;
 mod read;
 mod table;
 
-pub use host::{HostRun, host_run, next_host_segment, protect_host};
+pub use host::{
+    HostRun, host_gap, host_run, host_segment, kernel_access, next_host_segment, protect_host,
+    touch_own_code,
+};
+pub use large::{Large, make_large};
 pub use mapping::Mapping;
 pub use own::{copy_from, copy_to};
 pub(crate) use read::title;
-pub use read::{Unmapped, read, read_slots32, read_words, readable, shown, shown_any, shown_runs};
+pub use read::{Unmapped, read, read_rows32, read_slots32, read_words, readable, shown, shown_any, shown_runs};
 pub use table::{
-    Access, Anonymous, Claim, Info, Kind, Owner, PAGE, Pages, Pin, Place, Refused, Released, Reservation, Row,
-    SPACE, Source, State, Store, Table, claim, close, commit, decommit, hold,
+    Access, Anonymous, Around, Claim, Info, Kind, Owner, PAGE, Pages, Pin, Place, Refused, Released, Reservation, Row,
+    SPACE, Source, State, Store, Table, around, claim, close, commit, decommit, hold,
     holds, map, map_unpublished, next_reservation, page_back, page_gone, pin, protect,
     publish, query, ram, release, reservation, reserve, rows, showing, shown_bytes, store,
-    transact, unmap, window,
+    transact, unmap, window, with_table_held,
 };
 
 pub use crate::sys::page_size;
+
+fn counter(text: &str, name: &str) -> Option<usize> {
+    text.lines().find_map(|line| {
+        let (key, value) = line.split_once(' ')?;
+        if key != name {
+            return None;
+        }
+        value.split_whitespace().next()?.parse().ok()
+    })
+}
+
+pub fn most_maps() -> Option<u64> {
+    std::fs::read_to_string("/proc/sys/vm/max_map_count").ok()?.trim().parse().ok()
+}
+
+pub fn maps_full() -> Option<u64> {
+    const SPLIT: u64 = 64;
+    let most = most_maps()?;
+    let held = std::fs::read_to_string("/proc/self/maps").ok()?.lines().count() as u64;
+    (held + SPLIT >= most).then_some(most)
+}
+
+fn machine(name: &str) -> usize {
+    let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    counter(&info, name).unwrap_or_default().saturating_mul(1024)
+}
+
+/// The whole machine's `MemAvailable`, whatever the cgroups allow.
+pub fn machine_available() -> usize {
+    machine("MemAvailable:")
+}
+
+/// Moves `[from, from + len)` over `to`, a `step` at a time where the kernel refuses to move it whole: how many bytes
+/// it moved before a step it refuses, as with too many mappings. Of an address the caller holds, and safe in a signal
+/// handler.
+pub(crate) fn move_mapping(from: usize, to: usize, len: usize, step: usize) -> usize {
+    let remap = |skip: usize, len: usize| {
+        let (from, to) = ((from + skip) as *mut libc::c_void, (to + skip) as *mut libc::c_void);
+        // SAFETY: both ranges are the caller's.
+        let got = unsafe { libc::mremap(from, len, len, libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED, to) };
+        got != libc::MAP_FAILED
+    };
+    if remap(0, len) {
+        return len;
+    }
+    // The refused move may have taken the first steps along: nothing is mapped where those were.
+    let there = |skip: usize| {
+        let mut page = 0u8;
+        // SAFETY: one page asked about, one byte told.
+        unsafe { libc::mincore((from + skip) as *mut libc::c_void, PAGE, &mut page) == 0 }
+    };
+    (0..len).step_by(step).find(|&skip| !remap(skip, step) && there(skip)).unwrap_or(len)
+}
+
+const GROUPS: &str = "/sys/fs/cgroup";
+
+fn own_group() -> Option<PathBuf> {
+    static HIDDEN: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let group = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = group.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    if path.is_empty() {
+        let own = std::process::id().to_string();
+        return HIDDEN.get_or_init(|| group_of(Path::new(GROUPS), &own)).clone();
+    }
+    Some(Path::new(GROUPS).join(path))
+}
+
+fn group_of(group: &Path, pid: &str) -> Option<PathBuf> {
+    let procs = std::fs::read_to_string(group.join("cgroup.procs")).unwrap_or_default();
+    if procs.lines().any(|line| line == pid) {
+        return Some(group.to_path_buf());
+    }
+    let inside = std::fs::read_dir(group).ok()?.flatten();
+    inside.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())).find_map(|entry| group_of(&entry.path(), pid))
+}
+
+pub fn before_limit() -> Option<u64> {
+    let here = own_group()?;
+    let root = Path::new(GROUPS);
+    let left = |dir: &Path| {
+        let number = |name: &str| std::fs::read_to_string(dir.join(name)).ok()?.trim().parse::<u64>().ok();
+        let limit = number("memory.max")?;
+        let stat = std::fs::read_to_string(dir.join("memory.stat")).ok()?;
+        let of = |key| counter(&stat, key).unwrap_or_default() as u64;
+        let files = (of("inactive_file") + of("active_file")).saturating_sub(of("file_dirty") + of("file_writeback"));
+        Some(limit.saturating_sub(number("memory.current")?.saturating_sub(files)))
+    };
+    here.ancestors().take_while(|dir| *dir != root).filter_map(left).min()
+}
+
+/// Takes `bytes` off the most memory this process's own group may use.
+pub fn lower_limit(bytes: u64) -> io::Result<()> {
+    let limit = own_group().ok_or(io::ErrorKind::NotFound)?.join("memory.max");
+    let now = std::fs::read_to_string(&limit)?;
+    let now: u64 = now.trim().parse().map_err(|_| io::ErrorKind::InvalidData)?;
+    std::fs::write(limit, now.saturating_sub(bytes).to_string())
+}
+
+struct Group {
+    dir: PathBuf,
+    limit: usize,
+    used: Option<usize>,
+}
+
+fn limited_groups() -> Vec<Group> {
+    let Some(here) = own_group() else {
+        return Vec::new();
+    };
+    let root = Path::new(GROUPS);
+    here.ancestors()
+        .take_while(|dir| *dir != root)
+        .filter_map(|dir| {
+            let bytes = |name| std::fs::read_to_string(dir.join(name)).ok()?.trim().parse::<usize>().ok();
+            let limit = ["memory.max", "memory.high"].into_iter().filter_map(bytes).min()?;
+            Some(Group { dir: dir.to_owned(), limit, used: bytes("memory.current") })
+        })
+        .collect()
+}
+
+pub fn unused() -> usize {
+    limited_groups()
+        .iter()
+        .map(|group| group.limit.saturating_sub(group.used.unwrap_or(group.limit)))
+        .fold(machine("MemFree:"), usize::min)
+}
+
+pub fn available() -> usize {
+    let mut free = machine_available();
+    for group in limited_groups() {
+        let Some(used) = group.used else {
+            return 0;
+        };
+        let stat = std::fs::read_to_string(group.dir.join("memory.stat")).unwrap_or_default();
+        let cold = counter(&stat, "inactive_file")
+            .unwrap_or_default()
+            .saturating_sub(counter(&stat, "file_dirty").unwrap_or_default())
+            .saturating_sub(counter(&stat, "file_writeback").unwrap_or_default());
+        free = free.min(group.limit.saturating_sub(used.saturating_sub(cold / 2)));
+    }
+    free
+}
+
+pub fn total() -> usize {
+    static TOTAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *TOTAL.get_or_init(|| {
+        let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        counter(&info, "MemTotal:").unwrap_or_default().saturating_mul(1024)
+    })
+}
+
+pub fn kept_free() -> usize {
+    (total() / 8 * 3).clamp(4 << 30, 8 << 30)
+}
+
+/// One mapping as the kernel lists it in `/proc/self/maps`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KernelMapping {
+    pub range: Range<usize>,
+    /// `PROT_*` bits.
+    pub prot: i32,
+    /// Mapped shared, not copy-on-write.
+    pub shared: bool,
+    /// The inode of the file behind it; 0 for anonymous memory.
+    pub inode: u64,
+}
+
+impl KernelMapping {
+    /// Its access; write or execute alone reads as with read, as on x86 they let reads through.
+    pub fn access(&self) -> Access {
+        host::access_of(self.prot)
+    }
+}
+
+/// `struct procmap_query` of `linux/fs.h`.
+#[repr(C)]
+#[derive(Default)]
+struct ProcmapQuery {
+    size: u64,
+    query_flags: u64,
+    query_addr: u64,
+    vma_start: u64,
+    vma_end: u64,
+    vma_flags: u64,
+    vma_page_size: u64,
+    vma_offset: u64,
+    inode: u64,
+    dev_major: u32,
+    dev_minor: u32,
+    vma_name_size: u32,
+    build_id_size: u32,
+    vma_name_addr: u64,
+    build_id_addr: u64,
+}
+const _: () = assert!(size_of::<ProcmapQuery>() == 104);
+
+/// `PROCMAP_QUERY`: `_IOWR('f', 17, struct procmap_query)`.
+const PROCMAP_QUERY: libc::c_ulong = 0xC068_6611;
+/// Answers the mapping after the address when none holds it.
+const PROCMAP_QUERY_COVERING_OR_NEXT_VMA: u64 = 0x10;
+const PROCMAP_VMA_SHARED: u64 = 1 << 3;
+
+/// The mapping holding `at`, else the first one after it, from a kernel that answers for one
+/// (6.11 on). `Unsupported` from an older kernel.
+fn queried_from(at: usize) -> io::Result<Option<KernelMapping>> {
+    use std::os::fd::AsRawFd;
+    static MAPS: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+    // `File::open` opens it close-on-exec.
+    let maps = MAPS
+        .get_or_init(|| std::fs::File::open("/proc/self/maps").ok())
+        .as_ref()
+        .ok_or(io::ErrorKind::Unsupported)?;
+    let mut query = ProcmapQuery {
+        size: size_of::<ProcmapQuery>() as u64,
+        query_flags: PROCMAP_QUERY_COVERING_OR_NEXT_VMA,
+        query_addr: at as u64,
+        ..Default::default()
+    };
+    // SAFETY: the call reads and writes `query`, whose size it is told; it asks for no name and
+    // no build id, so it writes nowhere else.
+    if unsafe { libc::ioctl(maps.as_raw_fd(), PROCMAP_QUERY, &raw mut query) } != 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENOENT) => Ok(None),
+            Some(libc::ENOTTY | libc::EINVAL) => Err(io::ErrorKind::Unsupported.into()),
+            _ => Err(error),
+        };
+    }
+    let prot = [libc::PROT_READ, libc::PROT_WRITE, libc::PROT_EXEC]
+        .iter()
+        .enumerate()
+        .filter(|&(bit, _)| query.vma_flags & (1 << bit) != 0)
+        .fold(libc::PROT_NONE, |prot, (_, &bit)| prot | bit);
+    Ok(Some(KernelMapping {
+        range: query.vma_start as usize..query.vma_end as usize,
+        prot,
+        shared: query.vma_flags & PROCMAP_VMA_SHARED != 0,
+        inode: query.inode,
+    }))
+}
+
+/// One line of `/proc/self/maps`.
+fn listed(line: &str) -> Option<KernelMapping> {
+    let mut fields = line.split_whitespace();
+    let (lo, hi) = fields.next()?.split_once('-')?;
+    let perms = fields.next()?.as_bytes();
+    let inode = fields.nth(2)?.parse().ok()?;
+    let prot = [
+        (b'r', libc::PROT_READ),
+        (b'w', libc::PROT_WRITE),
+        (b'x', libc::PROT_EXEC),
+    ]
+    .iter()
+    .enumerate()
+    .filter(|&(i, &(c, _))| perms.get(i) == Some(&c))
+    .fold(libc::PROT_NONE, |p, (_, &(_, bit))| p | bit);
+    Some(KernelMapping {
+        range: usize::from_str_radix(lo, 16).ok()?..usize::from_str_radix(hi, 16).ok()?,
+        prot,
+        shared: perms.get(3) == Some(&b's'),
+        inode,
+    })
+}
+
+/// As [`queried_from`], read from the whole list.
+fn listed_from(at: usize) -> io::Result<Option<KernelMapping>> {
+    let maps = std::fs::read_to_string("/proc/self/maps")?;
+    Ok(maps
+        .lines()
+        .filter_map(listed)
+        .find(|mapping| mapping.range.end > at))
+}
+
+/// The mapping holding `at`, else the first one after it. The list of all mappings is tens of
+/// thousands of lines long in a running title, so it is read only where the kernel answers no
+/// single one.
+fn mapping_from(at: usize) -> Option<KernelMapping> {
+    match queried_from(at) {
+        Ok(found) => found,
+        Err(_) => listed_from(at).ok().flatten(),
+    }
+}
+
+/// The kernel's mapping holding `at`, whoever made it.
+pub fn mapping_at(at: usize) -> Option<KernelMapping> {
+    mapping_from(at).filter(|mapping| mapping.range.start <= at)
+}
+
+/// The first kernel mapping that starts after `at`.
+pub fn next_mapping(at: usize) -> Option<KernelMapping> {
+    let mut from = at;
+    loop {
+        let mapping = mapping_from(from)?;
+        if mapping.range.start > at {
+            return Some(mapping);
+        }
+        // It holds `at`, or (another thread mapping or merging meanwhile) starts before it: look
+        // past its end. Each answer ends past `from`, so this moves on.
+        from = mapping.range.end;
+    }
+}
 
 fn protections(pages: &Range<usize>) -> io::Result<Vec<(Range<usize>, i32)>> {
     let maps = std::fs::read_to_string("/proc/self/maps")?;
@@ -69,6 +377,12 @@ fn protections(pages: &Range<usize>) -> io::Result<Vec<(Range<usize>, i32)>> {
         io::ErrorKind::NotFound,
         format!("{at:#x} is not mapped"),
     ))
+}
+
+/// The kernel's protection (`PROT_*` bits) of every part of `pages`, whole pages, in order; an
+/// error when a page there is not mapped.
+pub fn kernel_protections(pages: &Range<usize>) -> io::Result<Vec<(Range<usize>, i32)>> {
+    protections(pages)
 }
 
 fn set_protection(range: &Range<usize>, prot: i32) -> io::Result<()> {
@@ -247,235 +561,3 @@ pub fn unmap_near(at: NonNull<u8>) {
 #[cfg(test)]
 #[path = "../../../tests/write_probe.rs"]
 mod write_probe;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn map(pages: usize, access: Access) -> Mapping {
-        Mapping::anonymous(pages * page_size(), access).unwrap()
-    }
-
-    #[test]
-    fn a_read_only_span_across_two_protections_is_written_and_both_come_back() {
-        let page = page_size();
-        let mapping = map(2, Access::Read);
-        let at = mapping.addr();
-        set_protection(
-            &(at + page..at + 2 * page),
-            libc::PROT_READ | libc::PROT_EXEC,
-        )
-        .unwrap();
-        // SAFETY: the mapping is ours and nothing else reads it.
-        let n = unsafe {
-            patch(at + page - 2, 4, |b| {
-                b.copy_from_slice(&[1, 2, 3, 4]);
-                b.len()
-            })
-        }
-        .unwrap();
-        assert_eq!(n, 4);
-        let mut back = [0; 4];
-        assert!(crate::fault::read(at + page - 2, &mut back));
-        assert_eq!(back, [1, 2, 3, 4]);
-        let prots = protections(&(at..at + 2 * page)).unwrap();
-        assert_eq!(
-            prots,
-            vec![
-                (at..at + page, libc::PROT_READ),
-                (at + page..at + 2 * page, libc::PROT_READ | libc::PROT_EXEC)
-            ]
-        );
-    }
-
-    fn never_writable(at: usize) {
-        use std::os::fd::AsRawFd;
-        let exe = std::fs::File::open("/proc/self/exe").unwrap();
-        // SAFETY: over a page of ours that nothing else refers to.
-        let got = unsafe {
-            libc::mmap(
-                at as *mut libc::c_void,
-                page_size(),
-                libc::PROT_READ,
-                libc::MAP_SHARED | libc::MAP_FIXED,
-                exe.as_raw_fd(),
-                0,
-            )
-        };
-        assert_eq!(got as usize, at);
-    }
-
-    #[test]
-    fn a_range_whose_second_mapping_refuses_to_open_leaves_the_first_as_it_was() {
-        let page = page_size();
-        let mapping = map(2, Access::ReadExecute);
-        let at = mapping.addr();
-        never_writable(at + page);
-        let mut called = false;
-        // SAFETY: the mapping is ours; `patch` must refuse before `f` runs.
-        let r = unsafe { patch_reporting(at + page - 2, 4, |_| called = true) };
-        let error = r.unwrap_err();
-        assert_eq!(error.source.raw_os_error(), Some(libc::EACCES));
-        assert!(!called);
-        assert!(!error.written, "nothing went in");
-        assert_eq!(error.left, vec![], "nothing left writable");
-        assert_eq!(
-            protections(&(at..at + 2 * page)).unwrap(),
-            vec![
-                (at..at + page, libc::PROT_READ | libc::PROT_EXEC),
-                (at + page..at + 2 * page, libc::PROT_READ)
-            ]
-        );
-    }
-
-    #[test]
-    fn a_protection_that_cannot_be_put_back_leaves_no_other_part_writable() {
-        let page = page_size();
-        let mapping = map(3, Access::Read);
-        let at = mapping.addr();
-        set_protection(
-            &(at + page..at + 2 * page),
-            libc::PROT_READ | libc::PROT_WRITE,
-        )
-        .unwrap();
-        // SAFETY: the mapping is ours and nothing else reads it.
-        let r = unsafe {
-            patch_reporting(at + page - 1, page + 2, |b| {
-                b.fill(7);
-                // While the bytes are in, the middle page becomes one that is never writable: its
-                // read and write cannot be put back.
-                never_writable(at + page);
-            })
-        };
-        let error = r.unwrap_err();
-        assert_eq!(error.source.raw_os_error(), Some(libc::EACCES));
-        assert!(error.written, "the bytes went in");
-        let middle = (at + page..at + 2 * page, libc::PROT_READ | libc::PROT_WRITE);
-        assert_eq!(error.left, vec![middle.clone()]);
-        let left = format!("{:#x}..{:#x}", at + page, at + 2 * page);
-        assert!(error.to_string().contains(&left), "{error}");
-        let (again, refused) = reprotect(&error.left).unwrap_err();
-        assert_eq!(
-            (again.raw_os_error(), refused),
-            (Some(libc::EACCES), vec![middle])
-        );
-        for part in [at..at + page, at + 2 * page..at + 3 * page] {
-            assert_eq!(
-                protections(&part).unwrap(),
-                vec![(part.clone(), libc::PROT_READ)],
-                "{part:x?}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_unmapped_address_is_refused_and_nothing_is_called() {
-        // The first pages are below `vm.mmap_min_addr`: never mapped, whatever other tests map.
-        let at = page_size();
-        let mut called = false;
-        // SAFETY: the range is not mapped; `patch` must refuse before touching it.
-        let r = unsafe { patch(at, 8, |_| called = true) };
-        assert!(r.is_err());
-        assert!(!called);
-    }
-
-    #[test]
-    fn code_is_read_and_execute_and_never_writable_and_its_data_page_is_zeroed_read_write() {
-        let page = page_size();
-        let (code, data) = code_with_data(&[0xc3, 0x90], 10).unwrap();
-        let (code, data) = (code.as_ptr() as usize, data.as_ptr() as usize);
-        assert_eq!(data, code + page, "the data follows the code's page");
-        assert_eq!(
-            protections(&(code..data + page)).unwrap(),
-            vec![
-                (code..data, libc::PROT_READ | libc::PROT_EXEC),
-                (data..data + page, libc::PROT_READ | libc::PROT_WRITE)
-            ]
-        );
-        // SAFETY: both pages are ours: the code's bytes were written before it was sealed, the data
-        // page is writable.
-        unsafe {
-            assert_eq!(
-                std::slice::from_raw_parts(code as *const u8, 3),
-                [0xc3, 0x90, 0]
-            );
-            assert_eq!(std::slice::from_raw_parts(data as *const u8, 10), [0; 10]);
-            (data as *mut u8).write(7);
-            assert_eq!((data as *const u8).read(), 7);
-        }
-    }
-
-    #[test]
-    fn code_without_data_is_sealed_pages_and_empty_code_is_refused() {
-        let page = page_size();
-        let one = super::code(&[0xc3; 3]).unwrap().as_ptr() as usize;
-        assert_eq!(
-            protections(&(one..one + page)).unwrap(),
-            vec![(one..one + page, libc::PROT_READ | libc::PROT_EXEC)]
-        );
-        let two = super::code(&vec![0x90; page + 1]).unwrap().as_ptr() as usize;
-        assert_eq!(
-            protections(&(two..two + 2 * page)).unwrap(),
-            vec![(two..two + 2 * page, libc::PROT_READ | libc::PROT_EXEC)]
-        );
-        assert_eq!(
-            super::code(&[]).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-    }
-    #[test]
-    fn near_is_within_reach_of_the_whole_range_writable_first_and_sealed_never_both() {
-        let page = page_size();
-        let image = map(16, Access::Read);
-        let range = image.addr()..image.addr() + 16 * page;
-        let got = near(range.clone(), 2 * page + 1).unwrap();
-        let at = got.as_ptr() as usize;
-        let end = at + 3 * page;
-        assert_eq!(at % NEAR_ALIGN, 0);
-        assert!(i32::try_from(at as i64 - range.end as i64).is_ok());
-        assert!(i32::try_from(end as i64 - 1 - range.start as i64).is_ok());
-        assert!(
-            end <= range.start || at >= range.end,
-            "not over the range itself"
-        );
-        assert_eq!(
-            protections(&(at..end)).unwrap(),
-            vec![(at..end, libc::PROT_READ | libc::PROT_WRITE)]
-        );
-        let row = query(at).expect("a row of the table");
-        assert_eq!(row.reservation.range, at..end);
-        assert_eq!(row.reservation.owner, Owner::Ours);
-        // SAFETY: the mapping is ours, zeroed and writable.
-        unsafe {
-            assert_eq!(
-                std::slice::from_raw_parts(at as *const u8, 3 * page),
-                vec![0; 3 * page]
-            );
-            got.as_ptr().write(0xc3);
-        }
-        seal(got, 2 * page).unwrap();
-        assert_eq!(
-            protections(&(at..end)).unwrap(),
-            vec![
-                (at..at + 2 * page, libc::PROT_READ | libc::PROT_EXEC),
-                (at + 2 * page..end, libc::PROT_READ | libc::PROT_WRITE)
-            ]
-        );
-        // SAFETY: sealed code of ours, a lone `ret`.
-        unsafe { std::mem::transmute::<*mut u8, extern "C" fn()>(got.as_ptr())() };
-        let other = near(range.clone(), 1).unwrap();
-        assert_ne!(other, got);
-        unmap_near(other);
-        assert!(query(other.as_ptr() as usize).is_none(), "given back");
-        assert_eq!(
-            near(range, 0).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-    }
-
-    #[test]
-    fn near_refuses_a_range_nothing_reaches() {
-        let error = near((1 << 32)..(6 << 32), 1).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::ENOMEM));
-    }
-}

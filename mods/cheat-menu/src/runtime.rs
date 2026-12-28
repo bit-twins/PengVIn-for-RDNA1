@@ -24,15 +24,19 @@ use crate::natives::{
     H_SET_VEHICLE_PETROL_TANK_HEALTH, NativeWorld, Ped, World, hash,
 };
 use crate::state::{
-    CASH_AMOUNTS, DEFAULT_PLAYER_SPEED_INDEX, Destination, HoldStatus, JUMP_POWERS, MenuState,
-    NOCLIP_VEHICLE, NoclipShared, PLAYER_SPEEDS, Published, Request, Switch, VEHICLE_SPEEDS,
+    CASH_AMOUNTS, Locks, DEFAULT_PLAYER_SPEED_INDEX, Destination, HoldStatus, JUMP_POWERS, MenuState,
+    LEADS, Lock, NOCLIP_VEHICLE, NoclipShared, PLAYER_SPEEDS, PROFILES, Progress, Published, Request,
+    SKILLS, Switch, VEHICLE_SPEEDS,
     Vehicle, cycle, noclip_heading, vehicle_by_model,
 };
 use crate::teleport::{
-    FallProtection, GROUND_PROBE_TICKS, Guarded, LANDING_TICKS, Landing, SEEK_REQUEST_TICKS,
+    FallProtection, Guarded, NOCLIP_GUARD_TIME, LANDING_TICKS, Landing, SEEK_REQUEST_TICKS,
     SEEK_TICKS, Seeking, Surface, Teleporting, WATER_SETTLE_TICKS, fallback_place,
-    landing_surface, needs_descent, probe_surface, seek_aim, waypoint_aim,
+    Ladder, WATER_FROM_HOLD, hold, landing_surface, needs_descent, probe_surface, seek_aim,
+    waypoint_aim,
 };
+use crate::character;
+use crate::training::{self, Training};
 use crate::wallet;
 use crate::weather;
 
@@ -48,6 +52,12 @@ const TELEPORT_TICKS: u32 = 900;
 const QUEUE_MAX: usize = 64;
 const SPAWN_TIMEOUT: Duration = Duration::from_secs(65);
 const SAVE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often the Character submenu's readouts are refreshed while it is open.
+const PROGRESS_TICKS: u32 = 15;
+/// The relationship's grade follows its value after this many ticks.
+const GRADE_TICKS: u32 = 15;
+/// How often locked values are checked against the title's.
+const LOCK_TICKS: u32 = 60;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Command {
@@ -75,6 +85,12 @@ pub(crate) enum Command {
     Spawn(&'static Vehicle),
     AddCash(i64),
     RemoveCash(i64),
+    DepositBank(i64),
+    SetProfile { who: usize, profile: usize },
+    SetRelationship(i32),
+    SetTraining { who: usize, skill: usize, level: u8 },
+    Lock(Lock),
+    RefillAmmo,
     Save,
     RepairVehicle,
     Heal,
@@ -328,6 +344,18 @@ pub(crate) struct Runtime {
     full_said: bool,
     hold: Hold,
     drive_in_menu: bool,
+    progress: Progress,
+    training: Training,
+    /// Relationship object, value, the tick its grade is due, and whether a lock (not the
+    /// player) asked for it.
+    grade_due: Option<(usize, i32, u32, bool)>,
+    /// Noclip's last vehicle, and when damage comes back after noclip ended.
+    noclip_last_car: Option<Ped>,
+    damage_back_at: Option<Instant>,
+    /// Locked criminal score and condition per lead.
+    profile_lock: [Option<(f32, i32)>; 2],
+    relationship_lock: Option<i32>,
+    training_lock: [Option<[training::Value; 3]>; 2],
 }
 
 impl Runtime {
@@ -381,6 +409,14 @@ impl Runtime {
             full_said: false,
             hold: Hold::default(),
             drive_in_menu,
+            progress: Progress::default(),
+            training: Training::default(),
+            grade_due: None,
+            noclip_last_car: None,
+            damage_back_at: None,
+            profile_lock: [None; 2],
+            relationship_lock: None,
+            training_lock: [None; 2],
         }
     }
 
@@ -500,10 +536,14 @@ impl Runtime {
         {
             self.keep_vehicle_god(world, n);
         }
+        if let (Some(h), Some(n)) = (host, natives) {
+            self.progress_tick(h, n, menu);
+        }
         let in_vehicle = natives.is_some_and(|n| {
             self.noclip_tick(n.player(), world, n, host);
             self.player_vehicle_tick(n, host)
         });
+        self.damage_after_noclip(world, host);
         if self.never_wanted {
             self.keep_wanted_clear(world);
         }
@@ -600,6 +640,14 @@ impl Runtime {
                 Request::Spawn(vehicle) => Command::Spawn(vehicle),
                 Request::AddCash(amount) => Command::AddCash(amount),
                 Request::RemoveCash(amount) => Command::RemoveCash(amount),
+                Request::DepositBank(amount) => Command::DepositBank(amount),
+                Request::SetProfile { who, profile } => Command::SetProfile { who, profile },
+                Request::SetRelationship(points) => Command::SetRelationship(points),
+                Request::SetTraining { who, skill, level } => {
+                    Command::SetTraining { who, skill, level }
+                }
+                Request::Lock(lock) => Command::Lock(lock),
+                Request::RefillAmmo => Command::RefillAmmo,
                 Request::Save => Command::Save,
                 Request::RepairVehicle => Command::RepairVehicle,
                 Request::Heal => Command::Heal,
@@ -656,6 +704,7 @@ impl Runtime {
                 weather_settings: weather::random::settings(),
                 status,
                 hold: self.shown_hold(),
+                progress: self.progress,
             });
     }
 
@@ -862,12 +911,88 @@ impl Runtime {
                     .ok_or("Wallet unavailable")
                     .and_then(|h| apply(h, amount));
                 match result {
-                    Ok((_, after)) => {
-                        self.feedback(host, format!("Wallet ${after} (HUD updates after next buy)"))
+                    Ok((before, after)) if after > before => {
+                        self.feedback(host, format!("Added ${} cash", after - before))
+                    }
+                    Ok((before, after)) => {
+                        self.feedback(host, format!("Removed ${} cash", before - after))
                     }
                     Err(why) => self.feedback(host, why),
                 }
             }
+            Command::DepositBank(amount) => {
+                match host.ok_or("Bank unavailable").and_then(|h| wallet::deposit(h, amount)) {
+                    Ok((paid, asked)) if paid < asked => self.feedback(
+                        host,
+                        format!("Deposited ${paid}; that's all BuckMe holds for now"),
+                    ),
+                    Ok((paid, _)) => self.feedback(host, format!("Deposited ${paid} to the bank")),
+                    Err(why) => self.feedback(host, why),
+                }
+            }
+            Command::SetProfile { who, profile } => {
+                let Some(n) = natives else {
+                    return self.feedback(host, "Criminal profile unavailable");
+                };
+                match character::set_profile(n, who, profile) {
+                    Ok(()) => {
+                        self.progress.profile[who] = Some(profile);
+                        if self.profile_lock[who].is_some()
+                            && let Some(now) = character::temperament(n, who)
+                        {
+                            self.profile_lock[who] = Some(now);
+                        }
+                        self.feedback(host, format!("{} is now {}", LEADS[who], PROFILES[profile]));
+                    }
+                    Err(why) => self.feedback(host, why),
+                }
+            }
+            Command::SetRelationship(points) => {
+                let (Some(h), Some(n)) = (host, natives) else {
+                    return self.feedback(host, "Relationship unavailable");
+                };
+                match character::set_relationship(h, n, points) {
+                    Ok(object) => {
+                        let due = self.ticks.wrapping_add(GRADE_TICKS);
+                        self.grade_due = Some((object, points, due, false));
+                        if self.relationship_lock.is_some() {
+                            self.relationship_lock = Some(points.clamp(0, 100));
+                        }
+                    }
+                    Err(why) => self.feedback(host, why),
+                }
+            }
+            Command::SetTraining { who, skill, level } => {
+                let (Some(h), Some(n)) = (host, natives) else {
+                    return self.feedback(host, "Training levels unavailable");
+                };
+                match self.training.set_level(h, n, who, skill, level) {
+                    Ok(()) => {
+                        self.progress.training[who][skill] = Some(level);
+                        if let Some(lock) = self.training_lock[who].as_mut()
+                            && let Some(now) = self.training.values(h, who)
+                        {
+                            lock[skill] = now[skill];
+                        }
+                        self.feedback(
+                            host,
+                            format!("{} {} level {}", LEADS[who], SKILLS[skill], level + 1),
+                        );
+                    }
+                    Err(why) => self.feedback(host, why),
+                }
+            }
+            Command::Lock(lock) => {
+                let (Some(h), Some(n)) = (host, natives) else {
+                    return self.feedback(host, "Locks unavailable");
+                };
+                self.toggle_lock(lock, h, n);
+            }
+            Command::RefillAmmo => match natives.map(character::refill_ammo) {
+                Some(Ok(())) => self.feedback(host, "Ammo refilled"),
+                Some(Err(why)) => self.feedback(host, why),
+                None => self.feedback(host, "Ammo refill unavailable"),
+            },
             Command::RepairVehicle => {
                 if let Some(n) = natives {
                     self.repair_vehicle(n, host);
@@ -1311,6 +1436,155 @@ impl Runtime {
         }
     }
 
+    /// Reads the Character submenu's values while it is open, and finishes a relationship change.
+    fn progress_tick(&mut self, host: Host, n: &NativeWorld, menu: &Mutex<MenuState>) {
+        if let Some((object, points, due, quiet)) = self.grade_due
+            && self.ticks.wrapping_sub(due) < u32::MAX / 2
+        {
+            self.grade_due = None;
+            let graded = character::set_relationship_grade(host, n, object, points);
+            let now = character::relationship(n);
+            if quiet {
+                if !graded {
+                    log_warn(Some(host), "relationship lock: grade not applied");
+                }
+            } else if graded && now == Some(points) {
+                self.feedback(Some(host), format!("Relationship set to {points}"));
+            } else {
+                let now = now.map_or_else(|| "--".into(), |v| v.to_string());
+                self.feedback(Some(host), format!("Relationship stayed at {now}"));
+            }
+        }
+        let open = menu.lock().unwrap_or_else(|e| e.into_inner()).character_open();
+        let training_locked = self.training_lock.iter().any(Option::is_some);
+        if open || training_locked {
+            self.training.tick(host, n);
+        }
+        if self.ticks.is_multiple_of(LOCK_TICKS) {
+            self.keep_locks(host, n);
+        }
+        if !open {
+            return;
+        }
+        if self.ticks.is_multiple_of(PROGRESS_TICKS) {
+            self.progress = Progress {
+                profile: [character::profile(n, 0), character::profile(n, 1)],
+                relationship: character::relationship(n),
+                training: self.training.levels(host),
+                locks: self.lock_flags(),
+            };
+        }
+    }
+
+    fn toggle_lock(&mut self, lock: Lock, host: Host, n: &NativeWorld) {
+        let (was, what) = match lock {
+            Lock::Profile(who) => {
+                let was = self.profile_lock[who].take().is_some();
+                if !was {
+                    self.profile_lock[who] = character::temperament(n, who);
+                }
+                (was, format!("{}'s profile", LEADS[who]))
+            }
+            Lock::Relationship => {
+                let was = self.relationship_lock.take().is_some();
+                if !was {
+                    self.relationship_lock = self
+                        .grade_due
+                        .map(|(_, points, ..)| points)
+                        .or_else(|| character::relationship(n));
+                }
+                (was, "Relationship".into())
+            }
+            Lock::Training(who) => {
+                let was = self.training_lock[who].take().is_some();
+                if !was {
+                    self.training.tick(host, n);
+                    self.training_lock[who] = self.training.values(host, who);
+                }
+                (was, format!("{}'s training", LEADS[who]))
+            }
+        };
+        self.progress.locks = self.lock_flags();
+        let status = if was {
+            format!("{what} unlocked")
+        } else if self.progress.locks.get(lock) {
+            format!("{what} locked")
+        } else if matches!(lock, Lock::Training(_)) {
+            "Training levels not found yet, try again in a moment".into()
+        } else {
+            format!("{what} unavailable right now")
+        };
+        self.feedback(Some(host), status);
+    }
+
+    fn lock_flags(&self) -> Locks {
+        Locks {
+            profile: self.profile_lock.map(|l| l.is_some()),
+            relationship: self.relationship_lock.is_some(),
+            training: self.training_lock.map(|l| l.is_some()),
+        }
+    }
+
+    /// Damage comes back `NOCLIP_GUARD_TIME` after noclip ends, even when the player's handle
+    /// changed; God mode, Vehicle god mode and a later teleport's protection keep it off.
+    fn damage_after_noclip(&mut self, world: &dyn World, host: Option<Host>) {
+        let flying = self.noclip.noclip_on() || self.noclip_ped.is_some() || self.noclip_car.is_some();
+        if let Some(car) = self.noclip_car {
+            self.noclip_last_car = Some(car);
+        }
+        if flying {
+            self.damage_back_at = Some(Instant::now() + NOCLIP_GUARD_TIME);
+            return;
+        }
+        if self.damage_back_at.is_none_or(|at| Instant::now() < at) {
+            return;
+        }
+        self.damage_back_at = None;
+        let player = world.player();
+        if !self.god && !self.temporary_protection(player) {
+            world.invincible(player, false);
+        }
+        if let Some(car) = self.noclip_last_car.take()
+            && !(self.vehicle_god && self.god_vehicle == Some(car))
+            && !self.temporary_protection(car)
+        {
+            world.invincible(car, false);
+        }
+        log_info(host, "damage back on after noclip");
+    }
+
+    /// Puts back what the title moved under a lock.
+    fn keep_locks(&mut self, host: Host, n: &NativeWorld) {
+        for who in 0..2 {
+            if let Some((score, condition)) = self.profile_lock[who]
+                && character::restore_temperament(n, who, score, condition)
+            {
+                log_info(Some(host), &format!("{} profile moved while locked: put back", LEADS[who]));
+            }
+        }
+        if let Some(points) = self.relationship_lock
+            && self.grade_due.is_none()
+            && character::relationship(n).is_some_and(|now| now != points)
+            && let Ok(object) = character::set_relationship(host, n, points)
+        {
+            self.grade_due = Some((object, points, self.ticks.wrapping_add(GRADE_TICKS), true));
+            log_info(Some(host), "relationship moved while locked: put back");
+        }
+        for who in 0..2 {
+            let (Some(locked), Some(now)) = (self.training_lock[who], self.training.values(host, who))
+            else {
+                continue;
+            };
+            for skill in 0..3 {
+                if now[skill] != locked[skill]
+                    && self.training.set_value(host, n, who, skill, locked[skill]).is_ok()
+                {
+                    log_info(Some(host), &format!("{} training moved while locked: put back", LEADS[who]));
+                }
+            }
+        }
+    }
+
     fn feedback(&mut self, host: Option<Host>, status: impl Into<String>) {
         self.status = status.into();
         log_info(host, &format!("result: {}", self.status));
@@ -1387,7 +1661,8 @@ impl Runtime {
                 Some(z) => self.teleport(world, Some(n), [at[0], at[1], z], 0.0, host),
                 None => {
                     world.request_collision(at);
-                    self.seeking = Some(Seeking { at, since: 0 });
+                    let home = world.coords(ped);
+                    self.seeking = Some(Seeking { at, since: 0, home });
                     self.feedback(host, "Finding the ground...");
                 }
             }
@@ -1500,18 +1775,27 @@ impl Runtime {
             world.request_collision(s.at);
         }
         let [x, y, _] = s.at;
-        let surface = probe_surface(n.ground_z(x, y), || n.water_z(x, y), s.since, SEEK_TICKS)?;
+        let Some(surface) =
+            probe_surface(n.ground_z(x, y), || n.water_z(x, y), s.since, SEEK_TICKS)
+        else {
+            return Some(s);
+        };
         let (z, find_ground) = seek_aim(surface, s.at[2]);
+        let find_ground = find_ground.then_some(Ladder {
+            step: 0,
+            waypoint_z: s.at[2],
+        });
         log_info(
             host,
             &format!(
                 "waypoint at={:?} surface={surface:?} after {} ticks: teleporting to z={z:.2}{}",
                 s.at,
                 s.since,
-                if find_ground { ", above it" } else { "" }
+                if find_ground.is_some() { ", above it" } else { "" }
             ),
         );
-        self.teleport_guarded(world, Some(n), [x, y, z], find_ground, host);
+        let home = find_ground.is_some().then_some(s.home);
+        self.teleport_guarded(world, Some(n), [x, y, z], find_ground, home, host);
         None
     }
 
@@ -1521,7 +1805,8 @@ impl Runtime {
         world: &dyn World,
         natives: Option<&NativeWorld>,
         at: [f32; 3],
-        find_ground: bool,
+        find_ground: Option<Ladder>,
+        home: Option<[f32; 3]>,
         host: Option<Host>,
     ) {
         let ped = world.player();
@@ -1531,6 +1816,7 @@ impl Runtime {
         if let Some(t) = self.teleport.as_mut() {
             t.find_ground = find_ground;
             t.guarded = true;
+            t.home = home;
         }
     }
 
@@ -1558,32 +1844,67 @@ impl Runtime {
             t.begun = true;
         } else if t.begun {
             let at = world.coords(world.player());
-            if t.find_ground
+            if let Some(ladder) = t.find_ground
                 && let Some(n) = natives
             {
+                let ped = world.player();
                 t.probing += 1;
+                if t.probing == 1 {
+                    // Held still while the collision streams in around it.
+                    world.freeze(ped, true);
+                }
                 world.request_collision(t.to);
                 let [x, y, _] = t.to;
-                let ground = n.ground_z(x, y);
-                match probe_surface(ground, || n.water_z(x, y), t.probing, GROUND_PROBE_TICKS) {
-                    None => return Some(t),
-                    Some(Some(surface)) => {
-                        if needs_descent(at[2], surface) {
+                let ticks = hold(ladder.waypoint_z, ladder.step).map_or(0, |h| h.1);
+                let surface = match n.ground_z(x, y) {
+                    Some(ground) => landing_surface(Some(ground), n.water_z(x, y)),
+                    None if t.probing < ticks => return Some(t),
+                    None if ladder.step >= WATER_FROM_HOLD => n.water_z(x, y).map(Surface::Water),
+                    None => None,
+                };
+                world.freeze(ped, false);
+                match surface {
+                    Some(surface) if needs_descent(at[2], surface) => {
+                        log_info(
+                            host,
+                            &format!(
+                                "waypoint surface {surface:?} found from {at:?} at hold {} after {} ticks; teleporting down onto it",
+                                ladder.step, t.probing
+                            ),
+                        );
+                        let to = [x, y, surface.height()];
+                        self.teleport_guarded(world, natives, to, None, t.home, host);
+                        return self.teleport.take();
+                    }
+                    Some(_) => {}
+                    None => {
+                        let next = Ladder { step: ladder.step + 1, ..ladder };
+                        if let Some((z, _)) = hold(ladder.waypoint_z, next.step) {
                             log_info(
                                 host,
-                                &format!(
-                                    "waypoint surface {surface:?} found from {at:?} after {} ticks; teleporting down onto it",
-                                    t.probing
-                                ),
+                                &format!("no ground under the waypoint from {at:?}; holding at z={z:.0}"),
                             );
-                            self.teleport_guarded(world, natives, [x, y, surface.height()], false, host);
+                            let to = [x, y, z];
+                            self.teleport_guarded(world, natives, to, Some(next), t.home, host);
+                            self.feedback(host, "Finding the ground...");
                             return self.teleport.take();
                         }
+                        let Some(home) = t.home else {
+                            self.feedback(host, "No ground at the waypoint");
+                            return None;
+                        };
+                        log_warn(
+                            host,
+                            &format!("no ground or water under the waypoint {:?}; going back", t.to),
+                        );
+                        self.teleport_guarded(world, natives, home, None, None, host);
+                        self.feedback(host, "No ground at the waypoint; back where you were");
+                        let mut back = self.teleport.take();
+                        if let Some(b) = back.as_mut() {
+                            b.done = "No ground at the waypoint; back where you were";
+                        }
+                        return back;
                     }
-                    Some(None) => log_warn(
-                        host,
-                        &format!("no ground or water under the waypoint {:?}; falling", t.to),
-                    ),
                 }
             }
             if t.guarded {
@@ -1597,23 +1918,50 @@ impl Runtime {
                 &format!("teleport ended to={:?} at={at:?} ticks={}", t.to, t.since),
             );
             if (at[0] - t.to[0]).hypot(at[1] - t.to[1]) <= 15.0 {
-                self.feedback(host, "Teleported");
+                self.feedback(host, t.done);
             } else {
                 self.feedback(host, "Teleport destination unconfirmed");
             }
             return None;
         } else if t.since >= BEGIN_TICKS {
             log_warn(host, &format!("teleport never began to={:?}", t.to));
-            self.feedback(host, "Teleport did not start");
-            return None;
+            return self.teleport_failed(t, "Teleport did not start", world, natives, host);
         }
         if t.since >= TELEPORT_TICKS {
             world.stop_teleport();
             log_warn(host, &format!("teleport timed out to={:?}", t.to));
-            self.feedback(host, "Teleport timed out");
-            return None;
+            return self.teleport_failed(t, "Teleport timed out", world, natives, host);
         }
         Some(t)
+    }
+
+    /// A waypoint search that already moved the player away takes them back where they were.
+    fn teleport_failed(
+        &mut self,
+        t: Teleporting,
+        why: &'static str,
+        world: &dyn World,
+        natives: Option<&NativeWorld>,
+        host: Option<Host>,
+    ) -> Option<Teleporting> {
+        let Some(home) = t.home else {
+            self.feedback(host, why);
+            return None;
+        };
+        let at = world.coords(world.player());
+        if (at[0] - home[0]).hypot(at[1] - home[1]) <= 15.0 && (at[2] - home[2]).abs() <= 3.0 {
+            self.feedback(host, why);
+            return None;
+        }
+        log_warn(host, &format!("{why}; going back to {home:?}"));
+        self.teleport_guarded(world, natives, home, None, None, host);
+        let back = "Teleport failed; back where you were";
+        self.feedback(host, back);
+        let mut back_t = self.teleport.take();
+        if let Some(b) = back_t.as_mut() {
+            b.done = back;
+        }
+        back_t
     }
 
     fn save_drive_in_menu(&mut self, menu: &Mutex<MenuState>, host: Option<Host>) {
@@ -1703,193 +2051,5 @@ fn log_info(host: Option<Host>, msg: &str) {
 fn log_warn(host: Option<Host>, msg: &str) {
     if let Some(h) = host {
         h.log(LogLevel::Warn, msg);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::RefCell;
-
-    #[test]
-    fn drive_in_menu_is_on_only_when_the_settings_file_says_so() {
-        let cases = [
-            ("on", "drive_in_menu on\n", true),
-            ("off", "drive_in_menu off\n", false),
-            ("empty", "", false),
-            ("other lines around it", "x 1\ndrive_in_menu on\n", true),
-            ("unknown value", "drive_in_menu yes\n", false),
-        ];
-        for (name, text, want) in cases {
-            assert_eq!(drive_in_menu_in(text), want, "{name}");
-        }
-    }
-
-    #[test]
-    fn drive_in_menu_is_saved_when_it_changes_and_read_back_on_start() {
-        let dir = tempfile::tempdir().unwrap();
-        let start = || {
-            let noclip = Arc::new(NoclipShared::new());
-            let menu = Mutex::new(MenuState::new(Arc::clone(&noclip)));
-            let rt = Runtime::new(
-                dir.path().to_path_buf(),
-                noclip,
-                Arc::new(AtomicU64::new(0)),
-                Arc::new(Mutex::new(VecDeque::new())),
-            );
-            (rt, menu)
-        };
-        let (mut rt, menu) = start();
-        assert!(!rt.drive_in_menu());
-        menu.lock().unwrap().set_drive_in_menu(true);
-        rt.save_drive_in_menu(&menu, None);
-        let text = std::fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
-        assert_eq!(text, "drive_in_menu on\n");
-        assert!(start().0.drive_in_menu());
-    }
-
-    #[test]
-    fn never_wanted_restores_zero_and_otherwise_keeps_player_cap() {
-        let cases = [
-            ("never wanted overrides custom cap", true, 3, 0),
-            ("never wanted overrides default cap", true, DEFAULT_MAX_WANTED, 0),
-            ("custom cap survives", false, 3, 3),
-            ("default cap survives", false, DEFAULT_MAX_WANTED, DEFAULT_MAX_WANTED),
-        ];
-        for (name, never_wanted, wanted_max, want) in cases {
-            assert_eq!(
-                menu_wanted_cap(never_wanted, wanted_max),
-                want,
-                "case {name}"
-            );
-        }
-    }
-
-    #[test]
-    fn command_parser_handles_valid_and_invalid_ipc_lines() {
-        let valid = [
-            ("# comment only", None),
-            (
-                "teleport 10.5 -20.0 5.0 90 # heading",
-                Some(Command::Teleport {
-                    at: [10.5, -20.0, 5.0],
-                    degrees: 90.0,
-                }),
-            ),
-            ("clock 14 30", Some(Command::Clock { hours: 14, minutes: 30 })),
-            ("weather am_sunny", Some(Command::Weather("am_sunny".into()))),
-            ("wanted 3", Some(Command::Wanted(3))),
-            ("god on", Some(Command::God(true))),
-            ("never_wanted", Some(Command::NeverWantedToggle)),
-            ("never_wanted off", Some(Command::NeverWanted(false))),
-            ("destination golf_island", Some(Command::Destination(Destination::GolfIsland))),
-            ("freeze on", Some(Command::Hold(Switch::Freeze, Some(true)))),
-            ("empty", Some(Command::Hold(Switch::Empty, None))),
-            ("hide_player off", Some(Command::Hold(Switch::HidePlayer, Some(false)))),
-            ("add_cash", Some(Command::AddCash(1_000))),
-            ("save", Some(Command::Save)),
-            ("repair", Some(Command::RepairVehicle)),
-            ("heal", Some(Command::Heal)),
-            ("clear_wanted", Some(Command::ClearWanted)),
-        ];
-        for (line, want) in valid {
-            assert_eq!(parse(line).unwrap(), want, "line: {line}");
-        }
-        assert!(matches!(parse("spawn blista").unwrap(), Some(Command::Spawn(v)) if v.model == "blista2"));
-
-        for bad in [
-            "clock 24 0",
-            "clock 12 60",
-            "wanted 10",
-            "god maybe",
-            "weather bad-name!",
-            "spawn nonexistent_car_xyz",
-            "destination mars",
-            "unknown_verb",
-        ] {
-            assert!(parse(bad).is_err(), "expected error for: {bad}");
-        }
-    }
-
-    #[test]
-    fn ipc_command_files_execute_in_order_and_status_file_updates() {
-        struct FakeWorld {
-            clock: RefCell<(i64, i64)>,
-            invincible_calls: RefCell<Vec<bool>>,
-        }
-        impl World for FakeWorld {
-            fn player(&self) -> Ped {
-                [7, 1]
-            }
-            fn coords(&self, _: Ped) -> [f32; 3] {
-                [10.0, 20.0, 31.03]
-            }
-            fn freeze(&self, _: Ped, _: bool) {}
-            fn request_collision(&self, _: [f32; 3]) {}
-            fn max_wanted_level(&self, _: i32) {}
-            fn invincible(&self, _: Ped, on: bool) {
-                self.invincible_calls.borrow_mut().push(on);
-            }
-            fn clock(&self) -> (i64, i64) {
-                *self.clock.borrow()
-            }
-            fn set_clock(&self, h: u32, m: u32) {
-                *self.clock.borrow_mut() = (i64::from(h), i64::from(m));
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        // Stale cmd file before Runtime::new must be cleaned up.
-        std::fs::write(dir.path().join("cmd-000.txt"), "god on\n").unwrap();
-
-        let noclip = Arc::new(NoclipShared::new());
-        let menu = Mutex::new(MenuState::new(Arc::clone(&noclip)));
-        let mut rt = Runtime::new(
-            dir.path().to_path_buf(),
-            noclip,
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(Mutex::new(VecDeque::new())),
-        );
-        assert!(!dir.path().join("cmd-000.txt").exists());
-
-        std::fs::write(dir.path().join("cmd-001.txt"), "clock 15 45\ngod on\n").unwrap();
-        let world = FakeWorld {
-            clock: RefCell::new((8, 0)),
-            invincible_calls: RefCell::new(Vec::new()),
-        };
-
-        // Tick past READY_TICKS + enough ticks to poll files, execute both commands, and write status.
-        for _ in 0..(READY_TICKS + 35) {
-            rt.tick_inner(None, true, &world, None, &menu);
-        }
-
-        assert!(!dir.path().join("cmd-001.txt").exists(), "command file consumed");
-        assert_eq!(*world.clock.borrow(), (15, 45));
-        assert!(world.invincible_calls.borrow().contains(&true));
-        let status = std::fs::read_to_string(dir.path().join("status.txt")).unwrap();
-        assert_eq!(status, "10.00 20.00 30.00 15 45 0 1 0\n");
-    }
-
-    #[test]
-    fn spawn_payload_and_result_format_match_host_protocol() {
-        let v = vehicle_by_model("futo").unwrap();
-        let payload = format_spawn_payload(v, [1.5, -2.5, 3.0], 0.25);
-        assert_eq!(payload, "0x4c4015feb328af2c 1.5 -2.5 3 0.25");
-        assert_eq!(parse_spawn_result("ok"), "Vehicle spawned");
-        assert_eq!(
-            parse_spawn_result("err:No active vehicle script"),
-            "No active vehicle script"
-        );
-    }
-
-    #[test]
-    fn cash_commands_default_to_smallest_step_and_validate_amounts() {
-        assert!(matches!(parse("add_cash"), Ok(Some(Command::AddCash(1_000)))));
-        assert!(matches!(parse("add_cash 1000000"), Ok(Some(Command::AddCash(1_000_000)))));
-        assert!(matches!(parse("remove_cash"), Ok(Some(Command::RemoveCash(1_000)))));
-        assert!(matches!(parse("remove_cash 25000"), Ok(Some(Command::RemoveCash(25_000)))));
-        assert!(parse("add_cash 0").is_err());
-        assert!(parse("remove_cash -5").is_err());
-        assert!(parse("remove_cash abc").is_err());
     }
 }

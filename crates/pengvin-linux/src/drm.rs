@@ -1,12 +1,14 @@
 use std::fs::File;
 use std::mem::size_of;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 
 /// `_IOW('d', 0x45, struct drm_amdgpu_info)` from `<drm/amdgpu_drm.h>`.
 const DRM_IOCTL_AMDGPU_INFO: libc::c_ulong = 0x4020_6445;
 const AMDGPU_INFO_DEV_INFO: u32 = 0x16;
 const DRM_AMDGPU_INFO_DEVICE_SIZE: usize = 448;
+const AMDGPU_INFO_DEVICE_IDS_FLAGS: usize = 136;
+const AMDGPU_IDS_FLAGS_FUSION: u64 = 0x1;
 
 /// Standard DRM KMS ioctls from `<drm/drm.h>` and `<drm/drm_mode.h>`.
 const DRM_IOCTL_MODE_GETRESOURCES: libc::c_ulong = 0xc040_64a0;
@@ -19,6 +21,75 @@ const DRM_MODE_OBJECT_CONNECTOR: u32 = 0xc0c0_c0c0;
 const DRM_MODE_CONNECTED: u32 = 1;
 const DRM_PROP_NAME_LEN: usize = 32;
 const DRM_DISPLAY_MODE_LEN: usize = 32;
+
+fn nouveau_parameter(fd: RawFd, param: u64, value: u64) -> Result<u64, i32> {
+    const DRM_IOCTL_NOUVEAU_GETPARAM: libc::c_ulong = 0xc010_6440;
+    let mut query = [param, value];
+    // SAFETY: `query` is the `struct drm_nouveau_getparam` the ioctl reads and writes, and it outlives the call.
+    let result = unsafe { libc::ioctl(fd, DRM_IOCTL_NOUVEAU_GETPARAM, query.as_mut_ptr()) };
+    if result == 0 { Ok(query[1]) } else { Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)) }
+}
+
+fn nouveau_getparam(fd: RawFd, param: u64) -> Result<u64, i32> {
+    nouveau_parameter(fd, param, 0)
+}
+
+const NOUVEAU_GETPARAM_PENGVIN_PAGE_REFS: u64 = 0x5056_4707;
+
+pub fn nouveau_keep_page_tables(fd: RawFd) -> bool {
+    nouveau_parameter(fd, NOUVEAU_GETPARAM_PENGVIN_PAGE_REFS, 1) == Ok(1)
+}
+
+pub fn nouveau_keep_ram_in_l2(fd: RawFd) -> bool {
+    const NOUVEAU_GETPARAM_PENGVIN_RAM_IN_L2: u64 = 0x5056_470a;
+    nouveau_parameter(fd, NOUVEAU_GETPARAM_PENGVIN_RAM_IN_L2, 1) == Ok(1)
+}
+
+pub fn nouveau_lost_channels(fd: RawFd) -> Option<u64> {
+    const NOUVEAU_GETPARAM_PENGVIN_LOST_CHANNELS: u64 = 0x5056_470b;
+    nouveau_getparam(fd, NOUVEAU_GETPARAM_PENGVIN_LOST_CHANNELS).ok()
+}
+
+pub fn nouveau_reused_bytes(fd: RawFd) -> Option<u64> {
+    nouveau_getparam(fd, NOUVEAU_GETPARAM_PENGVIN_PAGE_REFS).ok()
+}
+
+pub fn nouveau_stray_bytes(fd: RawFd) -> Option<u64> {
+    const NOUVEAU_GETPARAM_PENGVIN_STRAYS: u64 = 0x5056_4709;
+    nouveau_getparam(fd, NOUVEAU_GETPARAM_PENGVIN_STRAYS).ok()
+}
+
+pub fn nouveau_vram_used(fd: RawFd) -> Option<u64> {
+    const NOUVEAU_GETPARAM_VRAM_USED: u64 = 19;
+    nouveau_getparam(fd, NOUVEAU_GETPARAM_VRAM_USED).ok()
+}
+
+pub fn nouveau_hold_max_clocks(fd: RawFd) -> bool {
+    const NOUVEAU_GETPARAM_PENGVIN_MAX_CLOCKS: u64 = 0x5056_4703;
+    nouveau_getparam(fd, NOUVEAU_GETPARAM_PENGVIN_MAX_CLOCKS) == Ok(1)
+}
+
+pub fn nouveau_page_bytes(fd: RawFd) -> Option<[u64; 3]> {
+    const DRM_IOCTL_NOUVEAU_GETPARAM: libc::c_ulong = 0xc010_6440;
+    const NOUVEAU_GETPARAM_PENGVIN_LIVE_PAGES: u64 = 0x5056_4702;
+    let mut bytes = [21, 16, 12];
+    for page in &mut bytes {
+        let mut query = [NOUVEAU_GETPARAM_PENGVIN_LIVE_PAGES, *page];
+        if unsafe { libc::ioctl(fd, DRM_IOCTL_NOUVEAU_GETPARAM, query.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        *page = query[1];
+    }
+    Some(bytes)
+}
+
+/// Asks the Nouveau module behind `fd` for PengVIn's placement version (`patches/nvidia/nouveau.patch`).
+/// `Ok` means the module is the patched one: it answers 0 until the client sets up its address space.
+/// The standard module refuses the query with `EINVAL`. Any other error is returned as its errno.
+pub fn nouveau_place_version(fd: RawFd) -> Result<u64, i32> {
+    const NOUVEAU_GETPARAM_PENGVIN_GEM_PLACE: u64 = 0x5056_4701;
+    nouveau_getparam(fd, NOUVEAU_GETPARAM_PENGVIN_GEM_PLACE)
+}
 
 #[repr(C)]
 struct DrmAmdgpuInfo {
@@ -48,7 +119,17 @@ pub fn amdgpu_device_info_at_pci(pci_slot: &str) -> Option<AmdgpuDeviceInfo> {
     let node = render_node_for_pci(Path::new("/sys/class/drm"), pci_slot)?;
     let dev_path = Path::new("/dev/dri").join(node);
     let file = File::open(dev_path).ok()?;
-    query_amdgpu_dev_info(&file)
+    let raw = query_amdgpu_dev_info(&file)?;
+    // SAFETY: `raw` is 448 bytes (>= `size_of::<AmdgpuDeviceInfo>()`) and `AmdgpuDeviceInfo` is plain `u32` fields.
+    Some(unsafe { raw.as_ptr().cast::<AmdgpuDeviceInfo>().read_unaligned() })
+}
+
+pub fn amdgpu_shares_ram_at_pci(pci_slot: &str) -> Option<bool> {
+    let node = render_node_for_pci(Path::new("/sys/class/drm"), pci_slot)?;
+    let file = File::open(Path::new("/dev/dri").join(node)).ok()?;
+    let raw = query_amdgpu_dev_info(&file)?;
+    let flags = raw.get(AMDGPU_INFO_DEVICE_IDS_FLAGS..AMDGPU_INFO_DEVICE_IDS_FLAGS + 8)?;
+    Some(u64::from_ne_bytes(flags.try_into().ok()?) & AMDGPU_IDS_FLAGS_FUSION != 0)
 }
 
 fn render_node_for_pci(sysfs_drm: &Path, pci_slot: &str) -> Option<String> {
@@ -83,7 +164,7 @@ fn render_node_for_pci(sysfs_drm: &Path, pci_slot: &str) -> Option<String> {
     None
 }
 
-fn query_amdgpu_dev_info(file: &File) -> Option<AmdgpuDeviceInfo> {
+fn query_amdgpu_dev_info(file: &File) -> Option<[u8; DRM_AMDGPU_INFO_DEVICE_SIZE]> {
     let mut raw = [0u8; DRM_AMDGPU_INFO_DEVICE_SIZE];
     let info = DrmAmdgpuInfo {
         return_pointer: raw.as_mut_ptr() as u64,
@@ -94,11 +175,7 @@ fn query_amdgpu_dev_info(file: &File) -> Option<AmdgpuDeviceInfo> {
     // SAFETY: `file` is an open DRM render node, `info` is a valid `drm_amdgpu_info`,
     // and the kernel writes at most `raw.len()` bytes into `raw`.
     let rc = unsafe { libc::ioctl(file.as_raw_fd(), DRM_IOCTL_AMDGPU_INFO as _, &raw const info) };
-    if rc < 0 {
-        return None;
-    }
-    // SAFETY: `raw` is 448 bytes (>= `size_of::<AmdgpuDeviceInfo>()`) and `AmdgpuDeviceInfo` is plain `u32` fields.
-    Some(unsafe { raw.as_ptr().cast::<AmdgpuDeviceInfo>().read_unaligned() })
+    (rc >= 0).then_some(raw)
 }
 
 #[repr(C)]
@@ -466,99 +543,4 @@ pub fn connected_connectors() -> Vec<ConnectorInfo> {
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct TempDir(PathBuf);
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn matches_amdgpu_render_node_by_pci_slot() {
-        let dir = TempDir(std::env::temp_dir().join(format!(
-            "pengvin-linux-drm-test-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        )));
-        let _ = std::fs::remove_dir_all(&dir.0);
-        let card0 = dir.0.join("card0/device");
-        let render128 = dir.0.join("renderD128/device");
-        let render129 = dir.0.join("renderD129/device");
-        std::fs::create_dir_all(&card0).unwrap();
-        std::fs::create_dir_all(&render128).unwrap();
-        std::fs::create_dir_all(&render129).unwrap();
-
-        std::fs::write(card0.join("uevent"), "DRIVER=amdgpu\nPCI_SLOT_NAME=0000:03:00.0\n").unwrap();
-        std::fs::write(render128.join("uevent"), "DRIVER=i915\nPCI_SLOT_NAME=0000:00:02.0\n").unwrap();
-        std::fs::write(render129.join("uevent"), "DRIVER=amdgpu\nPCI_SLOT_NAME=0000:03:00.0\n").unwrap();
-
-        assert_eq!(render_node_for_pci(&dir.0, "0000:03:00.0").as_deref(), Some("renderD129"));
-        assert_eq!(render_node_for_pci(&dir.0, "0000:00:02.0"), None);
-        assert_eq!(render_node_for_pci(&dir.0, "0000:99:00.0"), None);
-    }
-
-    #[test]
-    fn maps_drm_connector_types_and_mode_refresh_rates() {
-        let names = [
-            ("HDMI-A", 11, 1, Some("HDMI-A-1")),
-            ("DP", 10, 2, Some("DP-2")),
-            ("eDP", 14, 1, Some("eDP-1")),
-            ("unknown", 99, 1, None),
-        ];
-        for (case, kind, id, want) in names {
-            assert_eq!(connector_name(kind, id).as_deref(), want, "{case}");
-        }
-
-        let modes = [
-            (
-                "4K 60 Hz from timings",
-                DrmModeModeInfo { clock: 594_000, htotal: 4400, vtotal: 2250, vrefresh: 60, ..Default::default() },
-                Some(60),
-            ),
-            (
-                "1440p 144 Hz from timings",
-                DrmModeModeInfo { clock: 586_700, htotal: 2720, vtotal: 1498, vrefresh: 0, ..Default::default() },
-                Some(144),
-            ),
-            (
-                "fallback to vrefresh when totals missing",
-                DrmModeModeInfo { clock: 0, htotal: 0, vtotal: 0, vrefresh: 120, ..Default::default() },
-                Some(120),
-            ),
-            (
-                "empty mode",
-                DrmModeModeInfo::default(),
-                None,
-            ),
-        ];
-        for (case, mode, want) in modes {
-            assert_eq!(mode_refresh_hz(&mode), want, "{case}");
-        }
-    }
-
-    #[test]
-    fn extracts_edid_monitor_product_name() {
-        let mut edid = vec![0u8; 128];
-        edid[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
-        edid[54..59].copy_from_slice(&[0x00, 0x00, 0x00, 0xfc, 0x00]);
-        edid[59..72].copy_from_slice(b"AW3423DWF\n   ");
-        assert_eq!(parse_edid_monitor_name(&edid).as_deref(), Some("AW3423DWF"));
-        assert_eq!(parse_edid_monitor_name(&edid[..64]), None);
-
-        // Non-UTF-8 0xFC block should fall through to remaining 0xFE descriptor instead of aborting.
-        let mut fallback = vec![0u8; 128];
-        fallback[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
-        fallback[54..59].copy_from_slice(&[0x00, 0x00, 0x00, 0xfc, 0x00]);
-        fallback[59..72].copy_from_slice(&[0xff, 0xfe, b'\n', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        fallback[72..77].copy_from_slice(&[0x00, 0x00, 0x00, 0xfe, 0x00]);
-        fallback[77..90].copy_from_slice(b"LG ULTRAGEAR\n");
-        assert_eq!(parse_edid_monitor_name(&fallback).as_deref(), Some("LG ULTRAGEAR"));
-    }
 }

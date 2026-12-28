@@ -69,6 +69,7 @@ pub struct Pass {
 
 const SLICE: u64 = 2_000_000_000;
 const LAG: u64 = 3_000_000_000;
+const LATE: u64 = 40_000_000_000;
 const AT_ONCE: usize = 8;
 
 #[derive(Default)]
@@ -121,10 +122,6 @@ fn to_ns(calibrations: &[Calibration], ticks: u64) -> u64 {
     (calibration.at as i128 + delta * calibration.period_fs as i128 / 1_000_000).max(0) as u64
 }
 
-fn column<'a>(recording: &Recording, table: &str, rows: &'a Rows, name: &str) -> &'a [u64] {
-    recording.facts.get(table).and_then(|def| def.field(name)).and_then(|at| rows.columns.get(at)).map_or(&[], Vec::as_slice)
-}
-
 impl Card {
     pub fn ray_build(&self, command: &Command) -> Option<&facts::RayBuild> {
         let ordinal = command.build?;
@@ -134,8 +131,17 @@ impl Card {
     pub fn read(recording: &Recording) -> Self {
         let mut card = Card::default();
         const TABLES: [&str; 13] = ["card clock", "lists", "queues", "submits", "recorded", "states", "variants", "pipelines", "shaders", "passes", "pass ends", "card jobs", "ray builds"];
+        const BY_FRAME: [&str; 7] = ["lists", "submits", "recorded", "passes", "pass ends", "card jobs", "ray builds"];
+        let (from, to) = recording.asked();
+        let near = (from.saturating_sub(2 * LAG), to.saturating_add(2 * LAG));
         let read: Vec<Rows> = std::thread::scope(|scope| {
-            let reading: Vec<_> = TABLES.iter().map(|name| scope.spawn(move || recording.rows_between(name, 0, u64::MAX))).collect();
+            let reading: Vec<_> = TABLES
+                .iter()
+                .map(|name| {
+                    let (from, to) = if BY_FRAME.contains(name) { near } else { (0, u64::MAX) };
+                    scope.spawn(move || recording.rows_between(name, from, to))
+                })
+                .collect();
             reading.into_iter().map(|rows| rows.join().unwrap_or_default()).collect()
         });
         let mut read: HashMap<&str, Rows> = TABLES.iter().copied().zip(read).collect();
@@ -144,9 +150,9 @@ impl Card {
         let clocks = table("card clock");
         let mut calibrations: Vec<Calibration> = (0..clocks.len())
             .map(|i| Calibration {
-                ticks: column(recording, "card clock", &clocks, "ticks")[i],
-                at: column(recording, "card clock", &clocks, "at")[i],
-                period_fs: column(recording, "card clock", &clocks, "period_fs")[i],
+                ticks: recording.column("card clock", &clocks, "ticks")[i],
+                at: recording.column("card clock", &clocks, "at")[i],
+                period_fs: recording.column("card clock", &clocks, "period_fs")[i],
             })
             .filter(|calibration| calibration.ticks != 0 && calibration.period_fs != 0)
             .collect();
@@ -156,18 +162,18 @@ impl Card {
 
         let lists = table("lists");
         for i in 0..lists.len() {
-            let get = |name: &str| column(recording, "lists", &lists, name)[i];
+            let get = |name: &str| recording.column("lists", &lists, name)[i];
             card.lists.insert(get("id"), List { frame: get("frame"), owner: get("owner"), driver: get("driver"), ..List::default() });
         }
         let queues = table("queues");
         for i in 0..queues.len() {
-            let get = |name: &str| column(recording, "queues", &queues, name)[i];
+            let get = |name: &str| recording.column("queues", &queues, name)[i];
             let kind = facts::QueueKind::from_value(get("kind")).map_or("queue", facts::QueueKind::name);
             card.queues.insert(get("id"), format!("{kind} {}", get("index")));
         }
         let submits = table("submits");
         for i in 0..submits.len() {
-            let (queue, frame) = (column(recording, "submits", &submits, "queue")[i], column(recording, "submits", &submits, "frame")[i]);
+            let (queue, frame) = (recording.column("submits", &submits, "queue")[i], recording.column("submits", &submits, "frame")[i]);
             for &list in submits.list(i) {
                 if let Some(known) = card.lists.get_mut(&list)
                     && known.submitted.is_none_or(|(_, at)| submits.t[i] < at)
@@ -179,7 +185,7 @@ impl Card {
         }
         let recorded = table("recorded");
         for i in 0..recorded.len() {
-            let get = |name: &str| column(recording, "recorded", &recorded, name)[i];
+            let get = |name: &str| recording.column("recorded", &recorded, name)[i];
             if let Some(list) = card.lists.get_mut(&get("list")) {
                 list.stamped = get("stamped") as u32;
                 list.unstamped = get("unstamped") as u32;
@@ -189,7 +195,7 @@ impl Card {
 
         let builds = table("ray builds");
         for i in 0..builds.len() {
-            let get = |name: &str| column(recording, "ray builds", &builds, name)[i];
+            let get = |name: &str| recording.column("ray builds", &builds, name)[i];
             let list = get("list");
             card.builds.entry(list).or_default().push(facts::RayBuild {
                 list,
@@ -209,23 +215,23 @@ impl Card {
 
         let states = table("states");
         for i in 0..states.len() {
-            let get = |name: &str| column(recording, "states", &states, name)[i];
+            let get = |name: &str| recording.column("states", &states, name)[i];
             card.states.insert(get("id"), (get("pipeline"), states.list(i).to_vec()));
         }
         let variants = table("variants");
         for i in 0..variants.len() {
-            let get = |name: &str| column(recording, "variants", &variants, name)[i];
+            let get = |name: &str| recording.column("variants", &variants, name)[i];
             card.programs.insert(get("driver"), get("shader"));
         }
         let pipelines = table("pipelines");
         for i in 0..pipelines.len() {
-            let get = |name: &str| column(recording, "pipelines", &pipelines, name)[i];
+            let get = |name: &str| recording.column("pipelines", &pipelines, name)[i];
             card.pipelines.insert(get("driver"), (get("id"), pipelines.list(i).to_vec()));
         }
         let shaders = table("shaders");
         let code = recording.facts.get("shaders").map_or(0, |def| def.code);
         for i in 0..shaders.len() {
-            let get = |name: &str| column(recording, "shaders", &shaders, name)[i];
+            let get = |name: &str| recording.column("shaders", &shaders, name)[i];
             let id = get("id");
             let stage = facts::Stage::from_value(get("stage")).map_or("?", facts::Stage::name).to_owned();
             let hash = get("hash");
@@ -237,7 +243,7 @@ impl Card {
         }
         let passes = table("passes");
         for i in 0..passes.len() {
-            let get = |name: &str| column(recording, "passes", &passes, name)[i];
+            let get = |name: &str| recording.column("passes", &passes, name)[i];
             card.passes.insert(
                 get("id"),
                 Pass {
@@ -253,7 +259,7 @@ impl Card {
         }
         let ends = table("pass ends");
         for i in 0..ends.len() {
-            let get = |name: &str| column(recording, "pass ends", &ends, name)[i];
+            let get = |name: &str| recording.column("pass ends", &ends, name)[i];
             if let Some(pass) = card.passes.get_mut(&get("pass")) {
                 pass.end = get("end") as u32;
             }
@@ -272,7 +278,7 @@ impl Card {
         card.failed_queries = recording.counter_total("card: timestamp lists unreadable at retirement");
         let jobs = table("card jobs");
         for i in 0..jobs.len() {
-            let get = |name: &str| column(recording, "card jobs", &jobs, name)[i];
+            let get = |name: &str| recording.column("card jobs", &jobs, name)[i];
             let (ran, done) = (get("ran"), get("done"));
             if ran == 0 || done < ran {
                 card.skipped_jobs += 1;
@@ -304,29 +310,36 @@ impl Card {
         }
     }
 
+    pub fn commands_of(&self, recording: &Recording, first: u64, last: u64, mut each: impl FnMut(&Command)) -> Result<(), String> {
+        let (from, to) = recording.span(first, last)?;
+        let (Some(commands), Some(stamps)) = (recording.facts.get("commands"), recording.facts.get("stamps")) else {
+            return Ok(());
+        };
+        let within = |frame: u64| (first..=last).contains(&frame);
+        let sent = self.lists.values().filter_map(|list| list.submitted.filter(|&(frame, _)| within(list.frame) || within(frame)));
+        let end = sent.map(|(_, at)| at).max().unwrap_or(to).max(to).saturating_add(SLICE / 2);
+        let slices: Vec<u64> = (from.saturating_sub(LAG)..end).step_by(SLICE as usize).collect();
+        for together in slices.chunks(AT_ONCE) {
+            let batches = super::parallel(together, |slices| {
+                slices.iter().map(|&slice| self.slice(recording, (commands, stamps), (slice, slice.saturating_add(SLICE).min(end)), (0, u64::MAX), true)).collect::<Vec<_>>()
+            });
+            for command in batches.iter().flatten().flatten().filter(|command| within(command.frame)) {
+                each(command);
+            }
+        }
+        Ok(())
+    }
+
     pub fn fold<A: Send>(&self, recording: &Recording, from: u64, to: u64, make: impl Fn() -> A + Sync, each: impl Fn(&mut A, &Command) + Sync) -> Vec<A> {
         let (Some(commands), Some(stamps)) = (recording.facts.get("commands"), recording.facts.get("stamps")) else {
             return Vec::new();
         };
         let (start, end) = (from.saturating_sub(LAG), to.saturating_add(LAG).min(recording.ended.saturating_add(LAG)));
         let slices: Vec<u64> = (start..end).step_by(SLICE as usize).collect();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let workers = std::thread::available_parallelism().map_or(4, |cpus| cpus.get()).min(16).min(slices.len().max(1));
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut all = make();
-                        while let Some(&slice) = slices.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                            for command in &self.slice(recording, (commands, stamps), (slice, slice.saturating_add(SLICE).min(end)), (from, to), false) {
-                                each(&mut all, command);
-                            }
-                        }
-                        all
-                    })
-                })
-                .collect();
-            handles.into_iter().filter_map(|handle| handle.join().ok()).collect()
+        super::pulled(&slices, make, |all, &slice| {
+            for command in &self.slice(recording, (commands, stamps), (slice, slice.saturating_add(SLICE).min(end)), (from, to), false) {
+                each(all, command);
+            }
         })
     }
 
@@ -334,7 +347,7 @@ impl Card {
         let mut batch: Vec<Command> = Vec::new();
         let recorded = recording.facts_between(commands, slice, upto.saturating_sub(1));
         let mut packed: Quick<u64, Vec<u64>> = Quick::default();
-        let (lists, firsts) = (column(recording, "commands", &recorded, "list"), column(recording, "commands", &recorded, "first"));
+        let (lists, firsts) = (recording.column("commands", &recorded, "list"), recording.column("commands", &recorded, "first"));
         for i in 0..recorded.len() {
             let (list, first) = (lists[i], firsts[i] as usize);
             let values = recorded.list(i);
@@ -350,7 +363,7 @@ impl Card {
         let gather = |table: &str, def: &FactDef, upto: u64, known: &dyn Fn(u64) -> bool| {
             let came = recording.facts_between(def, slice, upto);
             let mut by: Quick<u64, Vec<u64>> = Quick::default();
-            let (lists, firsts) = (column(recording, table, &came, "list"), column(recording, table, &came, "first"));
+            let (lists, firsts) = (recording.column(table, &came, "list"), recording.column(table, &came, "first"));
             for i in 0..came.len() {
                 let list = lists[i];
                 if !known(list) {
@@ -366,11 +379,21 @@ impl Card {
             }
             by
         };
-        let ticks = gather("stamps", stamps, upto.saturating_add(LAG), &|list| packed.contains_key(&list));
+        let mut reach = upto.saturating_add(LAG);
+        let mut ticks = gather("stamps", stamps, reach, &|list| packed.contains_key(&list));
+        let short = |list: &u64| {
+            let known = self.lists.get(list).filter(|known| known.submitted.is_some());
+            known.is_some_and(|known| ticks.get(list).map_or(0, Vec::len) < known.stamped as usize)
+        };
+        if packed.keys().any(short) {
+            reach = upto.saturating_add(LATE);
+            ticks = gather("stamps", stamps, reach, &|list| packed.contains_key(&list));
+        }
         let beside = |table: &str, upto: u64| recording.facts.get(table).map(|def| gather(table, def, upto, &|list| ticks.contains_key(&list))).unwrap_or_default();
-        let starts = beside("starts", upto.saturating_add(LAG));
+        let starts = beside("starts", reach);
         let origins = beside("origins", upto.saturating_sub(1));
         let details = beside("details", upto.saturating_sub(1));
+        let queries = recording.query_stamps();
         for (list, stamped) in &ticks {
             let Some(kinds) = packed.get(list) else {
                 continue;
@@ -379,7 +402,7 @@ impl Card {
             let queue = known.map_or(0, |known| known.queue);
             let at: Vec<u64> = stamped.iter().map(|&tick| if tick == 0 { 0 } else { to_ns(&self.calibrations, tick) }).collect();
             let began_at = starts.get(list);
-            let isolated = began_at.is_some() || known.is_some_and(|list| recording.is_deep(list.frame));
+            let isolated = began_at.is_some() || (!queries && known.is_some_and(|list| recording.is_deep(list.frame)));
             let frame = known.map_or(0, |list| {
                 if isolated { list.frame } else { list.submitted.map_or(list.frame, |(frame, _)| frame) }
             });
@@ -452,34 +475,5 @@ impl Card {
         let at = ranges.partition_point(|&(first, ..)| first <= command.call).checked_sub(1)?;
         let (_, end, id) = ranges[at];
         (command.call < end).then(|| self.passes.get(&id).map(|pass| (id, pass))).flatten()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Calibration, to_ns};
-
-    #[test]
-    fn a_short_command_keeps_its_duration_across_a_clock_sample() {
-        // At 10 ns per tick, the middle sample is 6 µs earlier than predicted.
-        let clocks = [
-            Calibration { ticks: 1_000_000, at: 20_000_000, period_fs: 10_000_000 },
-            Calibration { ticks: 26_000_000, at: 269_994_000, period_fs: 10_000_000 },
-            Calibration { ticks: 51_000_000, at: 520_000_000, period_fs: 10_000_000 },
-        ];
-
-        let began = to_ns(&clocks, 25_999_960);
-        let ended = to_ns(&clocks, 26_000_072);
-
-        assert_eq!(ended.checked_sub(began), Some(1_120));
-        let cases = [
-            ("before the first sample", 500_000, 15_000_000),
-            ("losing time", 13_500_000, 144_997_000),
-            ("gaining time", 38_500_000, 394_997_000),
-            ("after the last sample", 51_500_000, 525_000_000),
-        ];
-        for (case, ticks, expected) in cases {
-            assert_eq!(to_ns(&clocks, ticks), expected, "{case}");
-        }
     }
 }

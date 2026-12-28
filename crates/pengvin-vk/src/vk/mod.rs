@@ -1,44 +1,78 @@
+macro_rules! builtin {
+    ($name:literal) => {
+        $crate::vk::shader_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".raw.spv")))
+    };
+}
 
 pub mod anti_lag;
 pub mod arena;
+pub(crate) mod card_clock;
+mod commands;
+pub(crate) use commands::Timestamps;
+pub use commands::{Submission, SubmitBatch, Submitted};
 pub mod compose;
+pub mod compute;
 pub mod context;
+mod cuts;
+pub mod cuda;
 pub mod descriptors;
+pub mod generated;
 pub mod dlssg;
-pub mod directory;
+pub mod dlssnr;
 pub mod feed;
 pub mod ffi;
 pub mod frame_pacer;
 pub mod framegen;
 pub(crate) mod ftz_probe;
+mod graphics;
 pub mod harness;
+pub mod heap;
+#[cfg(test)]
+mod recode_diff_tests;
 pub mod hdr_surface;
 pub mod hdr_settings;
 pub mod host;
 pub mod image;
+pub mod in_order;
+pub mod labels;
 mod layout;
 pub mod memory;
+pub mod native_heap;
+pub mod ngx;
+pub mod planes;
 pub mod probe;
+#[cfg(feature = "frame-work")]
+pub mod recorded;
 pub mod provider;
+pub mod reflex;
+pub mod sent;
 mod sparse_image;
 pub mod retile;
 pub(crate) mod shown;
+pub mod shared_targets;
 mod smem_shadow;
+pub mod stalls;
 pub mod swapchain;
+pub mod tape;
 pub mod texture_heap;
+pub mod trail;
+pub mod reach;
+pub mod warps;
 
 #[cfg(test)]
 mod instructions;
-#[cfg(test)]
-mod merged;
-#[cfg(test)]
-mod ngx;
 #[cfg(test)]
 mod native_mix_tests;
 #[cfg(test)]
 mod tests;
 
 use std::fmt;
+
+pub fn shader_words(bytes: &[u8]) -> Vec<u32> {
+    let (words, tail) = bytes.as_chunks::<4>();
+    assert!(tail.is_empty());
+    words.iter().copied().map(u32::from_le_bytes).collect()
+}
 
 pub use context::{VkBufferAlloc, VkContext, VkExtensions, VkQueueHandle};
 pub use descriptors::{DescriptorExtractor, SamplerDesc};
@@ -58,6 +92,26 @@ pub use swapchain::SwapchainPresenter;
 
 use std::sync::OnceLock;
 
+pub type DeviceObserver = fn(&context::Adapter, String);
+
+pub(super) static OPENED: OnceLock<DeviceObserver> = OnceLock::new();
+
+pub fn observe_device(observer: DeviceObserver) {
+    let _ = OPENED.set(observer);
+}
+
+static RAM_IN_L2: OnceLock<fn(bool)> = OnceLock::new();
+
+pub fn on_ram_in_l2(report: fn(bool)) {
+    let _ = RAM_IN_L2.set(report);
+}
+
+pub(crate) fn report_ram_in_l2(kept: bool) {
+    if let Some(report) = RAM_IN_L2.get() {
+        report(kept);
+    }
+}
+
 static PHYSICAL_DEVICE: OnceLock<fn(u32, u32, &str)> = OnceLock::new();
 
 /// Reports the physical device the backend opens, for the benchmark to name the card the title ran on.
@@ -75,11 +129,41 @@ pub(crate) fn report_physical_device(vendor: u32, device: u32, name: &str) {
 pub enum VkError {
     Loader(String),
     Vulkan(&'static str, VkResult),
+    NoRoom,
     Unsupported(String),
+    OtherDriver(String),
     InvalidArgument(String),
 }
 
 impl VkError {
+    pub(super) fn enumerate<T: Default>(
+        op: &'static str,
+        mut read: impl FnMut(&mut u32, *mut T) -> VkResult,
+    ) -> Result<Vec<T>, Self> {
+        let mut items = Vec::new();
+        for _ in 0..8 {
+            let mut count = 0;
+            Self::check(op, read(&mut count, std::ptr::null_mut()))?;
+            items.resize_with(count as usize, T::default);
+            if count == 0 {
+                return Ok(items);
+            }
+            let status = read(&mut count, items.as_mut_ptr());
+            if status != ffi::VK_INCOMPLETE {
+                Self::check(op, status)?;
+                items.truncate(count as usize);
+                return Ok(items);
+            }
+        }
+        Err(Self::Vulkan(op, ffi::VK_INCOMPLETE))
+    }
+
+    pub(crate) fn output<T: Default>(op: &'static str, call: impl FnOnce(&mut T) -> VkResult) -> Result<T, Self> {
+        let mut value = T::default();
+        Self::check(op, call(&mut value))?;
+        Ok(value)
+    }
+
     #[inline]
     pub fn check(op: &'static str, result: VkResult) -> Result<(), Self> {
         if result == ffi::VK_SUCCESS {
@@ -95,7 +179,8 @@ impl fmt::Display for VkError {
         match self {
             Self::Loader(msg) => write!(f, "Vulkan loader error: {msg}"),
             Self::Vulkan(op, code) => write!(f, "{op} failed with VkResult({code})"),
-            Self::Unsupported(msg) => write!(f, "Vulkan unsupported: {msg}"),
+            Self::NoRoom => f.write_str("no room for the image where it was to go"),
+            Self::Unsupported(msg) | Self::OtherDriver(msg) => write!(f, "Vulkan unsupported: {msg}"),
             Self::InvalidArgument(msg) => write!(f, "Vulkan invalid argument: {msg}"),
         }
     }
@@ -123,19 +208,11 @@ impl VkContext {
     }
 
     #[inline]
-    pub fn texel_buffer_tsharp(
-        &self,
-        va: u64,
-        size: u64,
-        format: ffi::VkFormat,
-        is_storage: bool,
-    ) -> [u32; 8] {
-        self.descriptors()
-            .texel_buffer_tsharp(va, size, format, is_storage)
-    }
-
-    #[inline]
     pub fn sampler_ssharp(&self, info: &SamplerDesc) -> Result<(ffi::VkSampler, [u32; 4]), VkError> {
         self.descriptors().sampler_ssharp(info)
+    }
+
+    pub fn place_sampler(&self, info: &SamplerDesc, number: u32) -> Result<(), VkError> {
+        self.descriptors().place_sampler(info, number)
     }
 }

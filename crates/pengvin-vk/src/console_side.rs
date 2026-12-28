@@ -51,12 +51,14 @@ pub trait ConsoleSide {
     fn command_buffers(&self) -> (u64, u64, u64);
     fn lanes_stopped(&self, then: &mut dyn FnMut(&[(VkSemaphore, u64)])) -> Result<(), VkResult>;
     fn lane_points(&self) -> Result<Vec<(VkSemaphore, u64)>, VkResult>;
+    fn active_points(&self) -> Result<Vec<(VkSemaphore, u64)>, VkResult>;
     fn turn(&self, cmd: VkCommandBuffer) -> u64;
     fn now(&self) -> u64;
     fn hold(&self, cmd: VkCommandBuffer, thing: Box<dyn Send>);
-    fn retire_submitted(&self, thing: Box<dyn Send>);
     fn retire_since(&self, thing: Box<dyn Send>, born: u64);
     fn quiet(&self, timeout: Duration) -> bool;
+    fn past_card_waits(&self, timeout: Duration, work: &mut dyn FnMut());
+    fn with_lists_held(&self, work: &mut dyn FnMut()) -> bool;
     fn shift(&self, force: bool, place: &mut dyn FnMut() -> bool, timeout: Duration) -> Shift;
     fn notify_mapped(&self, at: u64, len: u64);
     fn notify_unmapped(&self, at: u64, len: u64);
@@ -122,6 +124,11 @@ pub(crate) fn lane_points() -> Result<Vec<(VkSemaphore, u64)>, VkResult> {
     pengvin_console_side().lane_points()
 }
 
+/// [`lane_points`], with the points of submits under way.
+pub(crate) fn active_points() -> Result<Vec<(VkSemaphore, u64)>, VkResult> {
+    pengvin_console_side().active_points()
+}
+
 pub(crate) fn turn(cmd: VkCommandBuffer) -> u64 {
     pengvin_console_side().turn(cmd)
 }
@@ -134,16 +141,22 @@ pub(crate) fn hold<T: Send + 'static>(cmd: VkCommandBuffer, thing: T) {
     pengvin_console_side().hold(cmd, Box::new(thing));
 }
 
-pub(crate) fn retire_submitted<T: Send + 'static>(thing: T) {
-    pengvin_console_side().retire_submitted(Box::new(thing));
-}
-
 pub(crate) fn retire_since<T: Send + 'static>(thing: T, born: u64) {
     pengvin_console_side().retire_since(Box::new(thing), born);
 }
 
 pub(crate) fn quiet(timeout: Duration) -> bool {
     pengvin_console_side().quiet(timeout)
+}
+
+pub(crate) fn past_card_waits<T>(timeout: Duration, work: impl FnOnce() -> T) -> Option<T> {
+    let (mut work, mut done) = (Some(work), None);
+    pengvin_console_side().past_card_waits(timeout, &mut || done = work.take().map(|work| work()));
+    done
+}
+
+pub(crate) fn with_lists_held(mut work: impl FnMut()) -> bool {
+    pengvin_console_side().with_lists_held(&mut work)
 }
 
 pub(crate) fn shift(force: bool, mut place: impl FnMut() -> bool, timeout: Duration) -> Shift {
@@ -250,6 +263,10 @@ mod no_console {
             Ok(Vec::new())
         }
 
+        fn active_points(&self) -> Result<Vec<(VkSemaphore, u64)>, VkResult> {
+            Ok(Vec::new())
+        }
+
         fn turn(&self, _: VkCommandBuffer) -> u64 {
             0
         }
@@ -260,11 +277,18 @@ mod no_console {
 
         fn hold(&self, _: VkCommandBuffer, _: Box<dyn Send>) {}
 
-        fn retire_submitted(&self, _: Box<dyn Send>) {}
-
         fn retire_since(&self, _: Box<dyn Send>, _: u64) {}
 
         fn quiet(&self, _: Duration) -> bool {
+            true
+        }
+
+        fn past_card_waits(&self, _: Duration, work: &mut dyn FnMut()) {
+            work();
+        }
+
+        fn with_lists_held(&self, work: &mut dyn FnMut()) -> bool {
+            work();
             true
         }
 

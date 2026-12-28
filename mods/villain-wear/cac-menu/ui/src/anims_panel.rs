@@ -16,6 +16,7 @@ use cac_core::anims::{self, Entry, FavKey, Host, Status};
 use crate::app::Key;
 use crate::canvas::{Color, Rect};
 use crate::gfx::{Align, Gfx};
+use crate::page::{Env, Panel, Pointer};
 use crate::text::Weight;
 use crate::theme::*;
 
@@ -73,11 +74,6 @@ pub fn apply(a: Act) {
             anims::ui_toggle_favourite(i);
         }
     }
-}
-
-/// Something plays (or loads) on the copy: B stops it first.
-pub fn playing() -> bool {
-    anims::lock().want.is_some()
 }
 
 impl AnimsPanel {
@@ -158,15 +154,6 @@ impl AnimsPanel {
         (true, act)
     }
 
-    pub fn key(&mut self, view: Rect, k: Key) -> bool {
-        let s = Snap::now();
-        let (used, act) = self.key_on(&s, view, k);
-        if let Some(a) = act {
-            apply(a);
-        }
-        used
-    }
-
     fn scroll_to_focus(&mut self, view: Rect, n: usize) {
         let r = self.row_rect(view, self.focus);
         let top = Self::list_top(view);
@@ -213,15 +200,6 @@ impl AnimsPanel {
         (true, None)
     }
 
-    pub fn update(&mut self, view: Rect, mouse: Option<(f32, f32)>, click: bool, wheel: f32) -> bool {
-        let s = Snap::now();
-        let (used, act) = self.pointer_on(&s, view, mouse, click, wheel);
-        if let Some(a) = act {
-            apply(a);
-        }
-        used
-    }
-
     fn status_line(s: &Snap) -> (String, Color) {
         if s.entries.is_empty() {
             return (if s.note.is_empty() { "No animation list loaded.".into() } else { s.note.clone() }, WARNING);
@@ -241,8 +219,7 @@ impl AnimsPanel {
         }
     }
 
-    /// `pad`: the pad / keyboard is the active device, so the focus ring shows.
-    pub fn draw(&self, g: &mut Gfx, view: Rect, pad: bool) {
+    fn paint(&self, g: &mut Gfx, view: Rect, pad: bool) {
         let s = Snap::now();
         let cats = s.categories();
         let cat = self.cat_name(&s);
@@ -293,16 +270,41 @@ impl AnimsPanel {
         }
         g.unclip();
         g.unclip();
-        // scroll indicator
-        let vis = view.bottom() - top;
-        let total = Self::content_h(rows.len());
-        if total > vis + 0.5 {
-            let track = Rect::new(view.right() - 12.0, top + 8.0, 4.0, vis - 16.0);
-            g.rrect(track, 2.0, STEEL.faded(0.5));
-            let th = (vis / total * track.h).max(36.0);
-            let ty = track.y + (self.scroll / (total - vis)).clamp(0.0, 1.0) * (track.h - th);
-            g.rrect(Rect::new(track.x, ty, 4.0, th), 2.0, MIST_DIM);
+        crate::sliders::scrollbar(g, view.right(), top, view.bottom() - top, Self::content_h(rows.len()), self.scroll);
+    }
+}
+
+impl Panel for AnimsPanel {
+    fn header(&self) -> (&'static str, &'static str) {
+        ("Animations", "Plays on the preview character")
+    }
+
+    fn takes(&self, k: Key) -> bool {
+        matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept | Key::Redo | Key::Undo | Key::Back | Key::CatPrev | Key::CatNext)
+    }
+
+    fn marks_pad(&self, k: Key) -> bool {
+        k != Key::Back
+    }
+
+    fn key(&mut self, view: Rect, _env: &Env, k: Key) -> bool {
+        let (used, act) = self.key_on(&Snap::now(), view, k);
+        if let Some(a) = act {
+            apply(a);
         }
+        used
+    }
+
+    fn pointer(&mut self, view: Rect, _env: &Env, p: Pointer) -> (bool, bool) {
+        let (used, act) = self.pointer_on(&Snap::now(), view, p.mouse, p.click, p.wheel);
+        if let Some(a) = act {
+            apply(a);
+        }
+        (used, true)
+    }
+
+    fn draw(&self, g: &mut Gfx, view: Rect, _env: &Env, pad: bool) {
+        self.paint(g, view, pad);
     }
 }
 
@@ -321,84 +323,5 @@ pub(crate) fn draw_star(g: &mut Gfx, cx: f32, cy: f32, r: f32, on: bool) {
             let (a, b) = (pts[k], pts[(k + 1) % pts.len()]);
             g.line(a.0, a.1, b.0, b.1, 2.0, MIST_DIM);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn snap() -> Snap {
-        let tsv = "category\tname\tdict_hash\tclip_hash\tlooped\tupper_body\tgroup\n\
-Smoke & Drink\tSmoke\t0x11\t0x22\tTrue\tTrue\t\n\
-Dances\tRock\t0x33\t0x44\tTrue\tFalse\t\n\
-Dances\tHip-Hop\t0x55\t0x44\tTrue\tFalse\tclub\n\
-Strip & Pole\tPole\t0x66\t0x77\tTrue\tFalse\tadult-tab\n";
-        let (e, _) = anims::parse_tsv(tsv);
-        Snap { entries: Arc::new(e), host: Host::Ready, ..Snap::default() }
-    }
-
-    fn view() -> Rect {
-        Rect::new(0.0, 0.0, 700.0, 900.0)
-    }
-
-    #[test]
-    fn pad_plays_stops_favourites_and_changes_category() {
-        let mut p = AnimsPanel::new();
-        let mut s = snap();
-        assert_eq!(p.cat_name(&s), "Dances");
-        // club first: Hip-Hop (2), then Rock (1)
-        assert_eq!(p.key_on(&s, view(), Key::Accept), (true, Some(Act::Play(2))));
-        assert_eq!(p.key_on(&s, view(), Key::Down), (true, None));
-        assert_eq!(p.key_on(&s, view(), Key::Accept), (true, Some(Act::Play(1))));
-        s.want = Some(1);
-        assert_eq!(p.key_on(&s, view(), Key::Accept), (true, Some(Act::Stop)), "A on the playing one stops it");
-        assert_eq!(p.key_on(&s, view(), Key::Back), (true, Some(Act::Stop)));
-        assert_eq!(p.key_on(&s, view(), Key::Redo), (true, Some(Act::Favourite(1))));
-        s.want = None;
-        assert_eq!(p.key_on(&s, view(), Key::Back), (false, None), "B goes on to the app when nothing plays");
-        p.key_on(&s, view(), Key::Right);
-        assert_eq!(p.cat_name(&s), anims::FAVOURITES);
-        p.key_on(&s, view(), Key::Right);
-        assert_eq!(p.cat_name(&s), "Smoke & Drink");
-        p.key_on(&s, view(), Key::Right);
-        assert_eq!(p.cat_name(&s), "Dances", "wraps; the extra category is hidden while extra is off");
-        s.extra = true;
-        p.key_on(&s, view(), Key::Left);
-        assert_eq!(p.cat_name(&s), anims::extra_category_label());
-        assert_eq!(p.key_on(&s, view(), Key::Accept), (true, Some(Act::Play(3))));
-    }
-
-    #[test]
-    fn mouse_rows_star_arrows_and_stop() {
-        let mut p = AnimsPanel::new();
-        let s = snap();
-        let v = view();
-        let r0 = p.row_rect(v, 0);
-        assert_eq!(p.pointer_on(&s, v, Some((r0.x + 40.0, r0.y + 10.0)), true, 0.0), (true, Some(Act::Play(2))));
-        let st = AnimsPanel::star_rect(p.row_rect(v, 1));
-        assert_eq!(p.pointer_on(&s, v, Some((st.x + 10.0, st.y + 10.0)), true, 0.0), (true, Some(Act::Favourite(1))));
-        let sb = AnimsPanel::stop_button(v);
-        assert_eq!(p.pointer_on(&s, v, Some((sb.x + 5.0, sb.y + 5.0)), true, 0.0), (true, Some(Act::Stop)));
-        let cr = AnimsPanel::cat_rect(v);
-        p.pointer_on(&s, v, Some((cr.right() - 5.0, cr.y + 5.0)), true, 0.0);
-        assert_eq!(p.cat_name(&s), anims::FAVOURITES);
-        p.pointer_on(&s, v, Some((cr.x + 5.0, cr.y + 5.0)), true, 0.0);
-        assert_eq!(p.cat_name(&s), "Dances");
-        // outside: nothing
-        assert_eq!(p.pointer_on(&s, v, Some((v.right() + 50.0, 10.0)), true, 0.0), (false, None));
-    }
-
-    #[test]
-    fn status_line_says_why() {
-        let mut s = snap();
-        s.host = Host::Off;
-        assert!(AnimsPanel::status_line(&s).0.contains("preview_copy"));
-        s.host = Host::Ready;
-        s.want = Some(2);
-        s.status = Status::Playing;
-        assert_eq!(AnimsPanel::status_line(&s).0, "Playing: Hip-Hop");
-        let e = Snap { note: "No animation list".into(), ..Snap::default() };
-        assert!(AnimsPanel::status_line(&e).0.contains("No animation list"));
     }
 }

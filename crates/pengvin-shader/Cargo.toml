@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+bumpalo = "3.20"
 sha2.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
@@ -18,11 +19,12 @@ zlib-rs.workspace = true
 # `examples/denormal_cost.rs --by-op`, never in a build that translates for a run.
 op-tally = []
 
-[dev-dependencies]
-pengvin-core.workspace = true
-
 [lints]
 workspace = true
 
 [build-dependencies]
+syn = { version = "2", features = ["full", "visit"] }
+toml.workspace = true
+walkdir.workspace = true
+blake3.workspace = true
 proc-macro2 = { version = "1", features = ["span-locations"] }
