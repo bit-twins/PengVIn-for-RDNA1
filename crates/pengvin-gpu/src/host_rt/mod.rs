@@ -529,6 +529,7 @@ const UNSET: u8 = 2;
 /// Rays see the whole scene (on) or what stands near the camera (off) from the next TLAS build.
 pub fn set_ray_tracing(on: bool) {
     RAY_TRACING.store(u8::from(on), Ordering::Relaxed);
+    crate::d3d12x::rq_null_tlas::sync_parts_off();
 }
 
 /// `display.load_ray_tracing` at launch: off, rehydrations are skipped and rays stay off whatever the menu says.

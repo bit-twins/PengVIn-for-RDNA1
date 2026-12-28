@@ -94,7 +94,7 @@ const UNSET: u32 = u32::MAX;
 /// Rays of the parts in `mask` (bits of [`Part::bit`]) miss from the next dispatch.
 pub fn set_parts_off(mask: u32) {
     OFF.store(mask, Ordering::Relaxed);
-    crate::d3d12x::rq_null_tlas::write_parts_off(mask);
+    crate::d3d12x::rq_null_tlas::sync_parts_off();
 }
 
 pub(crate) fn parts_off() -> u32 {

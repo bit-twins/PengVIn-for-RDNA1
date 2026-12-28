@@ -52,6 +52,7 @@ impl LoweringCtx<'_> {
 
     fn lowered_node(&mut self, [at, kind, tmax, origin, dir, inv_dir]: [u32; 6]) -> u32 {
         let bool_ty = self.b.ty_bool();
+        let u32_ty = self.b.ty_u32();
         let uvec4_ty = self.b.ty_uvec4();
         let ray = Ray {
             tmax,
@@ -63,6 +64,53 @@ impl LoweringCtx<'_> {
         let miss = self.b.const_u32(MISS);
         let missed = self.b.const_composite(uvec4_ty, &[miss, miss, miss, miss]);
 
+        if let Some((word_va, bit)) = self.opts.rq_part_off
+            && self.harness.is_none()
+        {
+            let c0 = self.b.const_u32(0);
+            let at_word = self.b.const_u64(word_va);
+            let ptr = self.title_word(at_word);
+            let off = self.b.load_aligned(u32_ty, ptr, 4);
+            let mask = self.b.const_u32(bit);
+            let masked = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[off, mask]);
+            let is_off = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[masked, c0]);
+
+            let off_lbl = self.b.alloc_id();
+            let trace_lbl = self.b.alloc_id();
+            let done_lbl = self.b.alloc_id();
+            self.b.selection_merge(done_lbl);
+            self.b.branch_cond(is_off, off_lbl, trace_lbl);
+
+            self.b.label(off_lbl);
+            let four = self.b.const_u32(BOX16);
+            let is_tri = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[kind, four]);
+            let inf = self.b.const_u32(0x7F80_0000);
+            let one = self.b.const_u32(0x3F80_0000);
+            let w0 = self.b.select(u32_ty, is_tri, inf, miss);
+            let w1 = self.b.select(u32_ty, is_tri, one, miss);
+            let w2 = self.b.select(u32_ty, is_tri, c0, miss);
+            let w3 = self.b.select(u32_ty, is_tri, c0, miss);
+            let off_res = self.b.composite_construct(uvec4_ty, &[w0, w1, w2, w3]);
+            self.b.branch(done_lbl);
+
+            self.b.label(trace_lbl);
+            self.invalidate_cache();
+            let trace_res = self.lowered_node_trace(at, kind, &ray, missed);
+            let trace_end = self.b.current_label();
+            self.b.branch(done_lbl);
+
+            self.b.label(done_lbl);
+            self.invalidate_cache();
+            return self.b.phi(uvec4_ty, &[(off_res, off_lbl), (trace_res, trace_end)]);
+        }
+
+        self.lowered_node_trace(at, kind, &ray, missed)
+    }
+
+    fn lowered_node_trace(&mut self, at: u32, kind: u32, ray: &Ray, missed: u32) -> u32 {
+        let bool_ty = self.b.ty_bool();
+        let uvec4_ty = self.b.ty_uvec4();
+
         let four = self.b.const_u32(BOX16);
         let is_triangle = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[kind, four]);
         let triangle_lbl = self.b.alloc_id();
@@ -72,7 +120,7 @@ impl LoweringCtx<'_> {
         self.b.branch_cond(is_triangle, triangle_lbl, other_lbl);
 
         self.b.label(triangle_lbl);
-        let hit = self.lowered_triangle(at, kind, &ray);
+        let hit = self.lowered_triangle(at, kind, ray);
         let tri_end = self.b.current_label();
         self.b.branch(merge_lbl);
 
@@ -89,7 +137,7 @@ impl LoweringCtx<'_> {
         self.b.branch_cond(is_box, box_lbl, box_merge);
 
         self.b.label(box_lbl);
-        let children = self.lowered_box(at, is_box32, &ray);
+        let children = self.lowered_box(at, is_box32, ray);
         let box_end = self.b.current_label();
         self.b.branch(box_merge);
 

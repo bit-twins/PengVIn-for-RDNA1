@@ -1003,4 +1003,29 @@ mod rdna1_triangles {
             assert!(branches.contains(&true), "rtz_f32 {rtz_f32}: no branch on a comparison with zero: {branches:?}");
         }
     }
+
+    #[test]
+    fn rdna1_lowered_ray_nodes_honor_rq_part_off_and_validate() {
+        const WORD: u64 = (1u64 << 37) - (20 << 20) + 64;
+        let mut opts = card(true, HostGfx::Gfx10_1);
+        opts.strip_custom_ext_for_validation = true;
+        let without = translate_gfx10_to_spirv(&super::program(), &opts).unwrap();
+        opts.rq_part_off = Some((WORD, 1u32 << 0));
+        let with = translate_gfx10_to_spirv(&super::program(), &opts).unwrap();
+        assert_spirv_valid(&with.as_bytes());
+        assert_ne!(without.words, with.words, "rq_part_off must gate lowered ray_nodes_intersect");
+        let body = helper(&spirv_insts(&with.words));
+        assert!(
+            body.iter().any(|&(op, _)| op == OP_I_NOT_EQUAL),
+            "expected live part_off != 0 guard in ray_nodes_intersect helper"
+        );
+        // Must select triangle miss (0x7F80_0000, 0x3F80_0000, 0, 0) vs box miss (u32::MAX).
+        let consts = spirv_insts(&with.words);
+        let has_u32 = |val: u32| {
+            consts
+                .iter()
+                .any(|&(op, d)| op == OP_CONSTANT && d.len() == 3 && d[2] == val)
+        };
+        assert!(has_u32(0x7F80_0000) && has_u32(0x3F80_0000) && has_u32(u32::MAX));
+    }
 }
