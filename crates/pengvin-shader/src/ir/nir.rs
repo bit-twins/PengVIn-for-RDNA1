@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::flow::{Block, blocks_of, functions};
@@ -286,6 +286,30 @@ pub(crate) fn specialized_words(words: &[u32], ids: &[u32]) -> HashMap<u32, usiz
     places
 }
 
+/// Pushes `id` onto `order` after every separate function it (transitively) calls: stable DFS
+/// post-order over `callees`. A callee already on the DFS stack (a cycle, or a self-call) has its
+/// edge ignored, so cycles terminate instead of looping.
+fn emit_after_callees(
+    id: u32,
+    callees: &HashMap<u32, Vec<u32>>,
+    active: &mut HashSet<u32>,
+    done: &mut HashSet<u32>,
+    order: &mut Vec<u32>,
+) {
+    if done.contains(&id) || active.contains(&id) {
+        return;
+    }
+    active.insert(id);
+    if let Some(cs) = callees.get(&id) {
+        for &callee in cs {
+            emit_after_callees(callee, callees, active, done, order);
+        }
+    }
+    active.remove(&id);
+    done.insert(id);
+    order.push(id);
+}
+
 pub fn write(module: &Module) -> Result<Vec<u32>, Refused> {
     let mut w = Writer::new(module);
     w.declare()?;
@@ -293,11 +317,55 @@ pub fn write(module: &Module) -> Result<Vec<u32>, Refused> {
     let version = if numbered { NUMBERED_VERSION } else { VERSION };
     let mut out = vec![MAGIC, version, module.model, 0, module.facts()];
     out.append(&mut w.head);
-    let order: Vec<u32> = functions(&module.functions)
-        .into_iter()
-        .map(|(begin, _)| module.functions.insts[begin].id)
-        .filter(|&id| w.separate(id))
-        .collect();
+    // The PVIR decoder refuses a CALL to a function it has not defined yet, so a separate
+    // function must be emitted after the separate functions it calls (the entry wrapper in
+    // `builder::module` calls `body_fn`, which follows it in the module). Callees reached
+    // through inlined (non-separate) helpers count too: that CALL lands in the caller's body.
+    // Non-separate functions are inlined by `call`, so they never appear in `order`.
+    let ranges = functions(&module.functions);
+    let mut range_by_id: HashMap<u32, (usize, usize)> = HashMap::new();
+    let mut separate_set: HashSet<u32> = HashSet::new();
+    let mut separate_ids: Vec<u32> = Vec::new();
+    for &(begin, end) in &ranges {
+        let id = module.functions.insts[begin].id;
+        range_by_id.insert(id, (begin, end));
+        if w.separate(id) {
+            separate_set.insert(id);
+            separate_ids.push(id);
+        }
+    }
+    let mut callees: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &id in &separate_ids {
+        let mut edges: Vec<u32> = Vec::new();
+        let mut expanded: HashSet<u32> = HashSet::new();
+        let mut queue = vec![id];
+        let mut at = 0;
+        while at < queue.len() {
+            let (begin, end) = range_by_id[&queue[at]];
+            at += 1;
+            for inst in &module.functions.insts[begin..end] {
+                if inst.op != OP_FUNCTION_CALL {
+                    continue;
+                }
+                if let Some(&target) = module.functions.args(inst).first() {
+                    if separate_set.contains(&target) {
+                        if !edges.contains(&target) {
+                            edges.push(target);
+                        }
+                    } else if range_by_id.contains_key(&target) && expanded.insert(target) {
+                        queue.push(target);
+                    }
+                }
+            }
+        }
+        callees.insert(id, edges);
+    }
+    let mut order: Vec<u32> = Vec::new();
+    let mut active: HashSet<u32> = HashSet::new();
+    let mut done: HashSet<u32> = HashSet::new();
+    for &id in &separate_ids {
+        emit_after_callees(id, &callees, &mut active, &mut done, &mut order);
+    }
     for id in order {
         push(&mut out, FUNCTION, &[id, u32::from(id == module.entry)]);
         w.function(id)?;
@@ -1915,5 +1983,34 @@ impl<'a> Writer<'a> {
             parts.push(Value::One(id));
         }
         Ok(if n.is_some() { Value::Many(parts.into()) } else { parts.remove(0) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::emit_after_callees;
+    use std::collections::{HashMap, HashSet};
+
+    fn order_of(roots: &[u32], edges: &[(u32, &[u32])]) -> Vec<u32> {
+        let callees: HashMap<u32, Vec<u32>> =
+            edges.iter().map(|&(id, cs)| (id, cs.to_vec())).collect();
+        let (mut active, mut done, mut order) = (HashSet::new(), HashSet::new(), Vec::new());
+        for &id in roots {
+            emit_after_callees(id, &callees, &mut active, &mut done, &mut order);
+        }
+        order
+    }
+
+    #[test]
+    fn callees_before_callers() {
+        // entry wrapper (1) calls body (2), body calls helper (3): module order is caller-first.
+        assert_eq!(order_of(&[1, 2, 3], &[(1, &[2]), (2, &[3]), (3, &[])]), vec![3, 2, 1]);
+        // No edges: original order is kept.
+        assert_eq!(order_of(&[5, 4], &[(5, &[]), (4, &[])]), vec![5, 4]);
+    }
+
+    #[test]
+    fn cycles_and_self_calls_terminate() {
+        assert_eq!(order_of(&[1], &[(1, &[1, 2]), (2, &[1])]), vec![2, 1]);
     }
 }
