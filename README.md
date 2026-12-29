@@ -39,6 +39,16 @@ Measured on an **AMD Radeon Pro V540** *(single Navi 12 die — identical silico
 
 *Same-session comparison; a separate locked 1080p baseline run measured 24.79 FPS mean (24.7975/24.7886, 1% low 17.82, peak 6,312 MiB). All runs: 0 faults, 0 errors, 0 lost frames, 0 frames >100 ms, junction ≤65 °C. 1440p Performance 50% reuses the same 1280×720 render at 1440p output, so its +0.18% is noise. 1440p Quality 67% renders 1706×960 (1.78× pixels) and costs 22.2% FPS; its measured run was clean, but its benchmark warm-up needed 11 attempts near ~19 FPS. Keep 1080p Quality as default; 1440p Performance 50% is the safe optional 1440p mode; 1440p Quality 67% is heavy/optional.*
 
+
+**Latest stable revision — v0.3.0-rdna1.5, official warm 150 s Rush Hour (1080p FSR4 Lite Quality, FG off, Navi 12 at 1900/1200 MHz, 156 W, 8c/16t CPU affinity):**
+
+| Pacing | Mean FPS | 1% low | p99 | Frames >100 ms |
+| :--- | ---: | ---: | ---: | ---: |
+| Anti-Lag | **25.27** | 16.89 | 55.85 ms | 0 |
+| GPU-Timed (completed retry) | **25.58** | 17.41 | 54.05 ms | 0 |
+
+*Initial GPU-Timed attempt ended early; completed earlier comparison was 25.98 FPS, so this release does not demonstrate an FPS gain. Earlier CPU3 paired results were mixed. These figures are a different workload/configuration from the historical spin, tour and TAAU measurements above.*
+
 ---
 
 ## Hardware Compatibility
