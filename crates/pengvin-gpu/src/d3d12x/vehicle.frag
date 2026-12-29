@@ -12,6 +12,16 @@
 
 #define TSharp spirv_type(id = 23, uint, 8)
 spirv_instruction(id = 80) TSharp makeTSharp(uint a0, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6, uint a7);
+#ifdef PENGVIN_GFX101
+TSharp makeCheckedTSharp(uint a0, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6, uint a7) {
+    bool is_image = (a3 >> 28u) >= 8u;
+    return makeTSharp(
+        is_image ? a0 : 0u, is_image ? a1 : 0u, is_image ? a2 : 0u, is_image ? a3 : 0u,
+        is_image ? a4 : 0u, is_image ? a5 : 0u, is_image ? a6 : 0u, is_image ? a7 : 0u
+    );
+}
+#define makeTSharp makeCheckedTSharp
+#endif
 spirv_instruction(set = "RADV.raw_desc", id = 1) vec4 rawSample(uint f, TSharp t, uvec4 s, vec4 coords, vec4 aux, vec4 ddx, vec4 ddy, uint off);
 spirv_instruction(set = "RADV.raw_desc", id = 7) uint rawBufLoad1(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
 spirv_instruction(set = "RADV.raw_desc", id = 7) uvec2 rawBufLoad2(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);

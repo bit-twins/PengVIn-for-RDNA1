@@ -531,6 +531,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "dev.unified_nvidia"
         | "dev.rt_cores"
         | "dev.recoded_shaders"
+        | "dev.urgent_retile"
         | "dev.lighting_first"
         | "dev.shadow_batch"
         | "dev.pager_vram"

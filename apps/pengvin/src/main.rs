@@ -49,6 +49,7 @@ mod upscaler_replay;
 mod tree_lod;
 mod vignette;
 mod world_markers;
+mod verify_game;
 
 use std::os::fd::RawFd;
 use std::path::PathBuf;
@@ -79,6 +80,19 @@ Exit codes: the title's own; 2 config, 10 a tool failed, 11 driver, 13 game file
     Diagnostics(diagnostics::Cli),
     /// Send a command to the title with dev.console_socket enabled, or read lines from stdin.
     Console(run::console::Args),
+    /// Compare files with your own working installation, without running or modifying either.
+    #[command(after_help = "Exit codes: 0 files match, 13 missing/different/unverified files (extras with --strict-extras), 1 invalid roots or I/O error. Reads all same-size files; can take several minutes.")]
+    VerifyGame {
+        /// Installation to check.
+        #[arg(long)]
+        game: PathBuf,
+        /// Local working installation chosen and owned by you.
+        #[arg(long)]
+        against: PathBuf,
+        /// Treat extra destination files as errors (otherwise list them separately).
+        #[arg(long)]
+        strict_extras: bool,
+    },
     /// Run the scripted benchmark and export its evidence.
     Benchmark(benchmark::cli::Cli),
     #[command(about = "Run a measurement request inside the isolated runtime.")]
@@ -243,6 +257,16 @@ static REGIONS: pengvin_linux::region::Regions = pengvin_linux::region::Regions;
 
 fn main() -> ExitCode {
     let helper = std::env::args_os().nth(1);
+    if helper.as_ref().is_some_and(|command| command == "verify-game") {
+        // This read-only tool does not initialize the logger or title runtime.
+        return match dispatch(Cli::parse().command) {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("pengvin: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if helper.as_ref().is_some_and(|command| command == pengvin_win32::steam_overlay::HELPER) {
         pengvin_win32::steam_overlay::serve();
     }
@@ -381,6 +405,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         Command::Run(args) => return Ok(run::run(args)),
         Command::Diagnostics(cli) => { cli.run()?; return Ok(ExitCode::SUCCESS); }
         Command::Console(args) => return run::console::client(args),
+        Command::VerifyGame { game, against, strict_extras } => return Ok(verify_game::run(&game, &against, strict_extras)?),
         Command::FgReplay(args) => {
             fg_replay::run(args)?;
             return Ok(ExitCode::SUCCESS);

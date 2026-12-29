@@ -242,18 +242,109 @@ impl Composer {
         overlays: &[Option<PerfHud<'_>>],
         generated: bool,
     ) {
+        self.record_shown_sampled(
+            cmd,
+            (frame.0, frame.1, None),
+            output,
+            extent,
+            over,
+            mod_overlay,
+            controls,
+            layered,
+            overlays,
+            generated,
+        );
+    }
+
+    /// Composite UI overlays over `frame` into `output`. When `frame.2` supplies a compatible sampled
+    /// `VkImageView`, reads `frame` directly with `OpImageFetch` + `LOAD_OP_DONT_CARE`, avoiding the
+    /// full-screen `copy_shown` copy and `LOAD_OP_LOAD` bandwidth.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_shown_sampled(
+        &self,
+        cmd: VkCommandBuffer,
+        frame: (VkImage, VkImageLayout, Option<VkImageView>),
+        output: (VkImage, VkImageView, VkImageLayout),
+        extent: VkExtent2D,
+        over: &Over,
+        mod_overlay: Option<PerfHud<'_>>,
+        controls: Option<PerfHud<'_>>,
+        layered: Option<PerfHud<'_>>,
+        overlays: &[Option<PerfHud<'_>>],
+        generated: bool,
+    ) {
+        let (frame_image, frame_layout, frame_view) = frame;
         let layers = Overlays { mod_overlay, controls, layered, banners: overlays, ..Default::default() };
         let remaining = if generated { 0.5 } else { 0.0 };
+        let sampled_done = (
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            VK_ACCESS_2_NONE,
+        );
         if let Some((source, view)) = over.cached.as_ref().and_then(|layer| layer.copy) {
             if over.moving() {
                 self.record_layer(cmd, extent, over, layers, remaining);
             }
-            copy_shown(self.ctx, cmd, frame, (source, SAMPLED), extent);
+            if let Some(src_view) = frame_view {
+                let restore = frame_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                // As in the fallback below: the cached layer sampled by `combine_layer` (with the
+                // overlays drawn into it when moving) was written outside or before this barrier's
+                // image transition, which alone covers only `frame_image`.
+                self.barrier(cmd, Some(&WRITTEN), &[transition(frame_image, frame_in(frame_layout), SAMPLED)]);
+                self.combine_layer(cmd, (src_view, SAMPLED.0), output, extent, over);
+                if restore {
+                    self.barrier(cmd, None, &[transition(frame_image, sampled_done, frame_out(frame_layout))]);
+                }
+                return;
+            }
+            copy_shown(self.ctx, cmd, (frame_image, frame_layout), (source, SAMPLED), extent);
             self.combine_layer(cmd, (view, SAMPLED.0), output, extent, over);
             return;
         }
         let (image, view, layout) = output;
-        copy_shown(self.ctx, cmd, frame, (image, DRAWN), extent);
+        if let Some(src_view) = frame_view {
+            let restore = frame_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            let to_draw = transition(image, OUTPUT_FRESH, DRAWN);
+            // Same `WRITTEN` barrier as the copy fallback below: the planes sampled by
+            // `draw_over`/`draw_overlays` were written outside this command buffer, and the
+            // image transitions here cover only `frame_image` and the output.
+            self.barrier(cmd, Some(&WRITTEN), &[transition(frame_image, frame_in(frame_layout), SAMPLED), to_draw]);
+            let whole = Placed {
+                viewport: VkViewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: extent.width as f32,
+                    height: extent.height as f32,
+                    minDepth: 0.0,
+                    maxDepth: 1.0,
+                },
+                uv: [0.0, 0.0, 1.0, 1.0],
+                footprint: [1.0, 1.0],
+            };
+            self.begin(cmd, view, extent, VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+            self.draw(
+                cmd,
+                self.unchanged,
+                src_view,
+                SAMPLED.0,
+                (extent.width, extent.height),
+                &whole,
+                None,
+            );
+            self.draw_over(cmd, 0, over, remaining);
+            self.draw_overlays(cmd, 0, extent, layers);
+            self.finish_frame(cmd, image, layout);
+            if restore {
+                self.barrier(cmd, None, &[transition(frame_image, sampled_done, frame_out(frame_layout))]);
+            }
+            return;
+        }
+        copy_shown(self.ctx, cmd, (frame_image, frame_layout), (image, DRAWN), extent);
+        // The planes sampled below (title UI, PengVIn layers/HUD) were written outside this
+        // command buffer (title submits and the present submission's uploads, reached here
+        // through AMD's present, whose semaphore wait stages are not ours to see), so their
+        // writes are not ordered to FRAGMENT_SHADER/SAMPLED_READ by any barrier in this
+        // command buffer. Keep the global WRITTEN barrier, as `record_into`/`record_layer_into` do.
         self.barrier(cmd, Some(&WRITTEN), &[]);
         self.begin(cmd, view, extent, VK_ATTACHMENT_LOAD_OP_LOAD);
         self.draw_over(cmd, 0, over, remaining);
@@ -305,15 +396,7 @@ impl Composer {
         layout: VkImageLayout,
     ) {
         unsafe { (self.ctx.dev.cmd_end_rendering)(cmd) };
-        let shown = transition(
-            image,
-            DRAWN,
-            (
-                layout,
-                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                VK_ACCESS_2_MEMORY_READ_BIT,
-            ),
-        );
+        let shown = transition(image, DRAWN, shown_dst(layout));
         self.barrier(cmd, None, &[shown]);
     }
 }

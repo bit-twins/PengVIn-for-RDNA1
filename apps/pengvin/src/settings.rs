@@ -1599,6 +1599,8 @@ pengvin_core::section! {
         pub rt_cores: bool = true,
         #[help = "Runs the title's own shader code on the card where the driver supports it. Off translates every shader."]
         pub recoded_shaders: bool = true,
+        #[help = "Diagnostic: off routes new texture retiles through the ordinary prologue; leaves dedicated compute queues unchanged."]
+        pub urgent_retile: bool = true,
         #[help = "Stops the title's watchdog ending the run after 30 s with no frame or a 300 s old heartbeat (the retail build only)."]
         pub hold_watchdog: bool = false,
         #[title = "Small Light Visibility"]
@@ -2918,6 +2920,7 @@ fn gpu_settings(
         rt_cores: s.dev.rt_cores,
         portable: s.dev.portable,
         compute_lanes: s.dev.compute_lanes,
+        urgent_retile: s.dev.urgent_retile,
         affinity: s.title.affinity,
         world_draws: s.dev.keys.world.as_ref().map(|world| world.draws),
         card_detail: s.profiling.gpu,
@@ -3274,6 +3277,30 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
         assert!(child.dev.marks);
         assert!(gpu_settings(&child, &Decided::outside_a_run(&child.experiments), &driver, None).marks);
+    }
+
+    #[test]
+    fn dev_urgent_retile_defaults_on_and_parses_via_set_flag() {
+        let driver = crate::run::driver::Driver { family: Family::Radv, icd: None, reason: String::new() };
+        let defaults = Settings::default();
+        assert!(defaults.dev.urgent_retile);
+        assert!(gpu_settings(&defaults, &Decided::outside_a_run(&defaults.experiments), &driver, None).urgent_retile);
+
+        for enabled in [false, true] {
+            let flag = Flag::set(&format!("dev.urgent_retile={enabled}")).expect("urgent-retile flag parses");
+            let mut settings = Settings::default();
+            let mut origins = Origins::default();
+            settings.apply(&flag.layer, "", &Source::Flag(flag.name), &mut origins);
+            assert_eq!(settings.dev.urgent_retile, enabled);
+            assert_eq!(settings.dev.compute_lanes, defaults.dev.compute_lanes);
+
+            let child: Settings =
+                serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+            assert_eq!(child.dev.urgent_retile, enabled);
+            let gpu = gpu_settings(&child, &Decided::outside_a_run(&child.experiments), &driver, None);
+            assert_eq!(gpu.urgent_retile, enabled);
+            assert_eq!(gpu.compute_lanes, defaults.dev.compute_lanes);
+        }
     }
 
     #[test]

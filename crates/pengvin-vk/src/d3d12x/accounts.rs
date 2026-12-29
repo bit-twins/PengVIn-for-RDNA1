@@ -8,10 +8,33 @@ use std::time::{Duration, Instant};
 use crate::um::{ORIGINS, Origin};
 
 const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
 const HEAP_DEVICE_LOCAL: u32 = 1;
 const BUDGET_REFRESH_EVERY: Duration = Duration::from_millis(250);
 
 pengvin_core::switch!(HOLD_MAX_CLOCKS = "dev.gpu.hold_max_clocks", NvidiaAndNvk, Live, "Holds the card at its highest clocks on the patched Nouveau module.");
+
+/// Physical VRAM headroom kept before pool expansion: `max(2048 MiB, vram_total / 8)` on >= 15 GiB cards,
+/// `max(1280 MiB, vram_total / 8)` on 10–15 GiB cards or whenever frame generation is active (to preserve
+/// swapchain/optical-flow headroom and prevent Present pacing jitter), and `min(896 MiB, vram_total / 8)`
+/// below 10 GiB with frame generation off so 8 GiB full-ReBAR cards keep GPU pager blocks in HBM2.
+pub fn vram_reserve_bytes_for(vram_total: u64, frame_generation: bool) -> u64 {
+    if vram_total == 0 {
+        return 0;
+    }
+    if vram_total >= 15 * GIB {
+        (vram_total / 8).max(2048 * MIB)
+    } else if vram_total >= 10 * GIB || frame_generation {
+        (vram_total / 8).max(1280 * MIB)
+    } else {
+        (vram_total / 8).min(896 * MIB)
+    }
+}
+
+pub fn vram_reserve_bytes(vram_total: u64) -> u64 {
+    let frame_generation = crate::vk::framegen::switched_on() || crate::vk::dlssg::wanted();
+    vram_reserve_bytes_for(vram_total, frame_generation)
+}
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetSample {
@@ -965,5 +988,47 @@ fn near_cap(card: BudgetSample) {
             cap_mb = mb(card.gtt_total),
             "card memory: the kernel's RAM side for the card is near its cap; at the cap command submissions fail (\"Not enough memory for command submission\")"
         );
+    }
+}
+
+#[cfg(test)]
+mod cpu_tests {
+    use super::*;
+
+    #[test]
+    fn gtt_deficit_uses_1536_mib_reserve_on_8g_gtt_and_keeps_4096_above_8g() {
+        let sample = |gtt_total_mib, gtt_used_mib| BudgetSample {
+            gtt_total: gtt_total_mib * MIB,
+            gtt_used: gtt_used_mib * MIB,
+            ..Default::default()
+        };
+        // BC-160 (7593 MiB GTT): 5781 MiB used leaves 1812 MiB free (>= 1536 MiB reserve).
+        assert_eq!(sample(7593, 5781).gtt_deficit(), 0);
+        assert_eq!(sample(7593, 6057).gtt_deficit(), 0);
+        assert_eq!(sample(7593, 6257).gtt_deficit(), 200 * MIB);
+        // >8 GiB GTT (e.g. 12 GiB APU): unchanged 4096 MiB reserve.
+        assert_eq!(sample(12288, 8192).gtt_deficit(), 0);
+        assert_eq!(sample(12288, 8292).gtt_deficit(), 100 * MIB);
+        // >16 GiB GTT: unchanged 3072 MiB reserve / 12288 MiB high water.
+        assert_eq!(sample(32768, 12288).gtt_deficit(), 0);
+        assert_eq!(sample(32768, 12544).gtt_deficit(), 256 * MIB);
+    }
+
+    #[test]
+    fn vram_reserve_bytes_caps_at_896_mib_on_8g_fg_off_and_keeps_1280_mib_when_fg_on() {
+        assert_eq!(vram_reserve_bytes_for(0, false), 0);
+        assert_eq!(vram_reserve_bytes_for(0, true), 0);
+        assert_eq!(vram_reserve_bytes_for(4096 * MIB, false), 512 * MIB);
+        assert_eq!(vram_reserve_bytes_for(4096 * MIB, true), 1280 * MIB);
+        assert_eq!(vram_reserve_bytes_for(8176 * MIB, false), 896 * MIB);
+        assert_eq!(vram_reserve_bytes_for(8176 * MIB, true), 1280 * MIB);
+        assert_eq!(vram_reserve_bytes_for(12288 * MIB, false), 1536 * MIB);
+        assert_eq!(vram_reserve_bytes_for(12288 * MIB, true), 1536 * MIB);
+        assert_eq!(vram_reserve_bytes_for(16384 * MIB, false), 2048 * MIB);
+        assert_eq!(vram_reserve_bytes_for(16384 * MIB, true), 2048 * MIB);
+        assert_eq!(vram_reserve_bytes_for(24576 * MIB, false), 3072 * MIB);
+        assert_eq!(vram_reserve_bytes_for(24576 * MIB, true), 3072 * MIB);
+        // Runtime wrapper matches `frame_generation = false` when no FG is active in unit tests.
+        assert_eq!(vram_reserve_bytes(8176 * MIB), 896 * MIB);
     }
 }

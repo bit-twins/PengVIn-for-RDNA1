@@ -2602,7 +2602,10 @@ impl<'a> LoweringCtx<'a> {
         let c1 = self.b.const_u32(1);
         let c4 = self.b.const_u32(4);
         let is_gfx10 = self.opts.target.gfx.gfx10();
-        let selector_table = matches!(self.opts.target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx12)
+        let selector_table = matches!(
+            self.opts.target.gfx,
+            HostGfx::Gfx10_1 | HostGfx::Gfx10_3 | HostGfx::Gfx12
+        )
             && self.opts.stage == ShaderStage::Compute;
         let host_of = |f: u32| {
             if is_gfx10 {

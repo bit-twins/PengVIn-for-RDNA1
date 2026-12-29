@@ -1506,3 +1506,40 @@ pub extern "win64" fn statistics(
 ) -> HRESULT {
     crate::pacing::statistics(token, kinds, count, out.cast())
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static SAMPLE_TEST: Mutex<()> = Mutex::new(());
+    static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+    fn sequence() -> u64 {
+        TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn start_test_run(run_id: &str, epoch: u64) -> u64 {
+        TEST_SEQUENCE.store(1, Ordering::Relaxed);
+        assert!(start_present_sampling(run_id, epoch, monotonic_ns(), sequence));
+        assert_eq!(latest_present_id(), None);
+        PRESENT_GENERATION.load(Ordering::Acquire)
+    }
+
+    #[test]
+    fn coalesce_title_submissions_reaches_zero_outstanding() {
+        let _exclusive = SAMPLE_TEST.lock().unwrap();
+        start_test_run("coalesced", 10);
+        let mark = present_boundary(3, 0).expect("sampled");
+        assert_eq!(
+            present_sampler().as_ref().unwrap().title_outstanding.get(&mark.boundary).copied(),
+            Some(3)
+        );
+        coalesce_title_submissions(mark, 2);
+        assert_eq!(
+            present_sampler().as_ref().unwrap().title_outstanding.get(&mark.boundary).copied(),
+            Some(1)
+        );
+        assert!(record_title_submission(mark, true, None));
+        assert!(present_sampler().as_ref().unwrap().title_outstanding.is_empty());
+        let _ = stop_present_sampling("coalesced");
+    }
+}

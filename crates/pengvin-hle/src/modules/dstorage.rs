@@ -663,6 +663,13 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+fn simulation_width_for(cores: usize, partitioned: bool) -> usize {
+    if partitioned {
+        return WORKERS;
+    }
+    cores.div_ceil(2).clamp(3, WORKERS)
+}
+
 #[derive(Clone, Copy)]
 enum DecodeLimit {
     PerLane(usize),
@@ -679,7 +686,7 @@ impl DecodeLimit {
         }
         let (topology, placement) = pengvin_linux::cpu::host();
         match topology.cores_in(&placement.all()) {
-            cores @ ..6 => Self::PerLane(cores.div_ceil(2).clamp(2, WORKERS)),
+            cores @ ..6 => Self::PerLane(simulation_width_for(cores, false)),
             6 => Self::Ramping,
             _ => Self::Moving,
         }
@@ -799,9 +806,10 @@ pub fn use_fast_bcpack(on: bool) {
     bcpack::use_fast(on);
 }
 
-// Keep worker 0 at default nice so real-time/high-priority requests and `wait_for_lane`
-// always make forward progress under full CPU saturation, while burst workers yield to title threads.
-const WORKER_NICE: i32 = 10;
+// Keep workers 0..2 at default nice so real-time/high-priority requests and high-speed
+// texture streaming bursts always make forward progress under 6C/12T saturation, while
+// overflow burst workers yield slightly to title threads.
+const WORKER_NICE: i32 = 5;
 
 fn trim_after(available: usize) -> Duration {
     if available <= blocks::RESERVE { blocks::REFRESH } else { Duration::from_secs(30) }
@@ -809,7 +817,7 @@ fn trim_after(available: usize) -> Duration {
 
 fn work(scheduler: &'static Scheduler, index: usize) {
     pengvin_gpu::topology::pin_background_worker();
-    if index > 0 {
+    if index >= 2 {
         pengvin_linux::thread::lower_current(WORKER_NICE);
     }
     let mut idle = None;
@@ -2163,6 +2171,37 @@ fn read_short(request: &Request, out: &mut [u8], attempt: &Attempt<'_>) -> Resul
     read_from(request, out, true, attempt)
 }
 
+fn read_at_loop(
+    offset: u64,
+    out: &mut [u8],
+    short: bool,
+    mut read_chunk: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+) -> Result<usize, HRESULT> {
+    let mut done = 0;
+    loop {
+        if done == out.len() {
+            break;
+        }
+        match read_chunk(&mut out[done..], offset + done as u64) {
+            Ok(0) if short => break,
+            Ok(0) => return Err(END_OF_FILE),
+            Ok(n) => done += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    offset,
+                    size = out.len(),
+                    done,
+                    "dstorage: a read of the file failed"
+                );
+                return Err(from_win32(&error));
+            }
+        }
+    }
+    Ok(done)
+}
+
 fn read_from(request: &Request, out: &mut [u8], short: bool, attempt: &Attempt<'_>) -> Result<usize, HRESULT> {
     if request.source.is_null() {
         return Err(E_INVALIDARG);
@@ -2210,28 +2249,14 @@ fn read_from(request: &Request, out: &mut [u8], short: bool, attempt: &Attempt<'
     }
     let files = &file.files;
     let _reading = pengvin_probe::tally!("streaming: a file is read");
-    let mut done = 0;
-    loop {
-        if done == out.len() {
-            break;
+    let done = match read_at_loop(request.offset, out, short, |buf, off| files.read_at(buf, off)) {
+        Ok(done) => done,
+        Err(error) if error == END_OF_FILE => return Err(error),
+        Err(error) => {
+            attempt.fault.set(Some(FileFault::Unreadable));
+            return Err(error);
         }
-        match files.read_at(&mut out[done..], request.offset + done as u64) {
-            Ok(0) if short => break,
-            Ok(0) => return Err(END_OF_FILE),
-            Ok(n) => done += n,
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    offset = request.offset,
-                    size = out.len(),
-                    done,
-                    "dstorage: a read of the file failed"
-                );
-                attempt.fault.set(Some(FileFault::Unreadable));
-                return Err(from_win32(&error));
-            }
-        }
-    }
+    };
     if done >= PAGE && !blocks::room_for_file_cache() {
         files.drop_cached(request.offset, done);
     }
@@ -2552,6 +2577,17 @@ mod tests {
         }
     }
 
+    /// Runs one request to completion against the title's memory, as the scheduler's `run` does
+    /// for `Destination::Title` through `execute_into`: the shape the rdna1.5 tests were written
+    /// against before that split. A delivery still pending (page destinations only) is not done.
+    fn execute(request: &Request) -> Result<(), HRESULT> {
+        match execute_into(request, Target::Title) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => Err(E_PENDING),
+            Err(hr) => Err(hr),
+        }
+    }
+
     fn enqueue(queue: *mut c_void, request: &Request) {
         let f: extern "win64" fn(*mut c_void, *const Request) = call(queue, 0x18);
         f(queue, request);
@@ -2663,6 +2699,44 @@ mod tests {
                 gate_at_submit: [0; 4],
                 taken: None,
             }));
+    }
+
+    #[test]
+    fn simulation_width_keeps_at_least_three_streaming_workers() {
+        assert_eq!(simulation_width_for(4, false), 3);
+        assert_eq!(simulation_width_for(6, false), 3);
+        assert_eq!(simulation_width_for(8, false), 4);
+        assert_eq!(simulation_width_for(12, false), 6);
+        assert_eq!(simulation_width_for(16, false), WORKERS);
+        assert_eq!(simulation_width_for(6, true), WORKERS);
+    }
+
+    #[test]
+    fn only_title_memory_address_destinations_get_an_interval_lease() {
+        let at = 0x7ffe_0000_0000usize as *mut c_void;
+        let address = request(0, at, 4096, std::ptr::null(), 0, 0);
+        assert!(
+            destination_lease(&address, &Destination::Title)
+                .unwrap()
+                .is_some()
+        );
+        let pages = request(PAGE_DESTINATION, at, 4096, std::ptr::null(), 0, 0);
+        assert!(
+            destination_lease(&pages, &Destination::Title)
+                .unwrap()
+                .is_none()
+        );
+        let null = request(0, std::ptr::null_mut(), 4096, std::ptr::null(), 0, 0);
+        assert!(
+            destination_lease(&null, &Destination::Title)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            destination_lease(&address, &Destination::Refused)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -2917,5 +2991,168 @@ mod tests {
                 Destination::Refused
             ));
         }
+    }
+
+    #[test]
+    fn raw_and_zlib_reads_past_4_gib_do_not_truncate_offset() {
+        use std::os::unix::fs::FileExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse_5gib.bin");
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let base: u64 = 0x1_069c_a000;
+        f.write_all_at(&vec![0xDEu8; 65_536], base & 0xffff_ffff).unwrap();
+        let mut expected = vec![0u8; 65_536];
+        for blk in 0..16usize {
+            for i in 0..4096usize {
+                expected[blk * 4096 + i] = ((blk * 37 + i * 7 + (i >> 8)) ^ 0x5A) as u8;
+            }
+        }
+        let packed = compress_zlib(&expected);
+        f.write_all_at(&expected, base).unwrap();
+        f.write_all_at(&packed, base + 65_536).unwrap();
+        drop(f);
+
+        let file = open(&path);
+        let mut raw_out = vec![0xEEu8; 65_536];
+        let r_raw = request(0, raw_out.as_mut_ptr().cast(), raw_out.len(), file, base, raw_out.len());
+        assert_eq!(execute(&r_raw), Ok(()));
+        assert_eq!(raw_out, expected);
+
+        let mut z_out = vec![0xCCu8; 65_536];
+        let r_z = request(ZLIB, z_out.as_mut_ptr().cast(), z_out.len(), file, base + 65_536, packed.len());
+        assert_eq!(execute(&r_z), Ok(()));
+        assert_eq!(z_out, expected);
+    }
+
+    #[test]
+    fn read_at_loop_retries_short_reads_and_eintr_across_4k_boundaries() {
+        let base: u64 = 0x1_069c_a000;
+        let expected: Vec<u8> = (0..65_536usize).map(|i| ((i / 4096) * 19 + i * 3) as u8).collect();
+        let mut out = vec![0xAAu8; expected.len()];
+        let mut step = 0usize;
+        let got = read_at_loop(base, &mut out, false, |buf, off| {
+            assert!(off >= base);
+            let rel = (off - base) as usize;
+            step += 1;
+            if step == 2 || step == 5 {
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            }
+            let take = match step % 3 {
+                0 => 4096,
+                1 => 1000,
+                _ => 1,
+            }
+            .min(buf.len());
+            buf[..take].copy_from_slice(&expected[rel..rel + take]);
+            Ok(take)
+        });
+        assert_eq!(got, Ok(expected.len()));
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn alternating_4k_blocks_do_not_bleed_across_reused_buffers() {
+        use std::os::unix::fs::FileExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alt4k.bin");
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let mut a = vec![0u8; 65_536];
+        let mut b = vec![0u8; 65_536];
+        for blk in 0..16usize {
+            let va = if blk % 2 == 0 { 0x11u8 } else { 0xA0u8 + blk as u8 };
+            let vb = if blk % 2 == 0 { 0x22u8 } else { 0xC0u8 + blk as u8 };
+            a[blk * 4096..(blk + 1) * 4096].fill(va);
+            b[blk * 4096..(blk + 1) * 4096].fill(vb);
+        }
+        let za = compress_zlib(&a);
+        let bad = vec![0xefu8, 0x34, 0x00, 0x01, 0x02, 0x03];
+        f.write_all_at(&a, 0).unwrap();
+        f.write_all_at(&b, 65_536).unwrap();
+        f.write_all_at(&za, 131_072).unwrap();
+        f.write_all_at(&bad, 131_072 + za.len() as u64).unwrap();
+        drop(f);
+
+        let file = open(&path);
+        let mut out = vec![0xEEu8; 65_536];
+        assert_eq!(execute(&request(0, out.as_mut_ptr().cast(), 65_536, file, 0, 65_536)), Ok(()));
+        assert_eq!(out, a);
+        let mut half = vec![0xEEu8; 32_768];
+        assert_eq!(execute(&request(0, half.as_mut_ptr().cast(), 32_768, file, 65_536, 32_768)), Ok(()));
+        assert_eq!(half, b[..32_768]);
+        let mut bad_out = vec![0xEEu8; 65_536];
+        assert!(execute(&request(ZLIB, bad_out.as_mut_ptr().cast(), 65_536, file, 131_072 + za.len() as u64, bad.len())).is_err());
+        assert!(bad_out.iter().all(|&x| x == 0xEE));
+        let mut zout = vec![0xCCu8; 65_536];
+        assert_eq!(execute(&request(ZLIB, zout.as_mut_ptr().cast(), 65_536, file, 131_072, za.len())), Ok(()));
+        assert_eq!(zout, a);
+    }
+
+    #[test]
+    fn read_at_loop_preserves_hard_eio_and_eof_after_interrupt() {
+        let base: u64 = 0x1_069c_a000;
+        // 1. Interrupt followed by hard EIO: must return mapped EIO error, leaving tail untouched.
+        let mut out = vec![0xCCu8; 4096];
+        let mut calls = 0usize;
+        let res = read_at_loop(base, &mut out, false, |buf, off| {
+            calls += 1;
+            match calls {
+                1 => {
+                    buf[..16].copy_from_slice(&[0x55u8; 16]);
+                    assert_eq!(off, base);
+                    Ok(16)
+                }
+                2 => Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+                _ => Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            }
+        });
+        assert_eq!(res, Err(from_win32(&std::io::Error::from_raw_os_error(libc::EIO))));
+        assert_eq!(calls, 3);
+        assert!(out[..16].iter().all(|&b| b == 0x55));
+        assert!(out[16..].iter().all(|&b| b == 0xCC));
+
+        // 2. Interrupt followed by EOF on non-short read: must return END_OF_FILE.
+        let mut out2 = vec![0xDDu8; 4096];
+        let mut calls2 = 0usize;
+        let res2 = read_at_loop(base, &mut out2, false, |buf, _| {
+            calls2 += 1;
+            match calls2 {
+                1 => {
+                    buf[..32].copy_from_slice(&[0x77u8; 32]);
+                    Ok(32)
+                }
+                2 => Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+                _ => Ok(0),
+            }
+        });
+        assert_eq!(res2, Err(END_OF_FILE));
+        assert_eq!(calls2, 3);
+
+        // 3. Interrupt followed by EOF on short=true read: must return partial byte count read.
+        let mut out3 = vec![0xEEu8; 4096];
+        let mut calls3 = 0usize;
+        let res3 = read_at_loop(base, &mut out3, true, |buf, _| {
+            calls3 += 1;
+            match calls3 {
+                1 => {
+                    buf[..32].copy_from_slice(&[0x88u8; 32]);
+                    Ok(32)
+                }
+                2 => Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+                _ => Ok(0),
+            }
+        });
+        assert_eq!(res3, Ok(32));
+        assert!(out3[..32].iter().all(|&b| b == 0x88));
+        assert!(out3[32..].iter().all(|&b| b == 0xEE));
     }
 }

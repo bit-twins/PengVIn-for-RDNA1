@@ -102,6 +102,9 @@ impl BudgetSample {
     pub fn gtt_deficit(self) -> u64 {
         match self.gtt_total {
             0 => 0,
+            // An 8 GiB GTT (e.g. BC-160) cannot spare a 4 GiB reserve; 1536 MiB keeps submissions possible.
+            total if total <= 8 * GIB => (1536 * MIB).saturating_sub(total.saturating_sub(self.gtt_used))
+                .max(self.gtt_used.saturating_sub(total.saturating_sub(1536 * MIB))),
             total if total <= 16 * GIB => (4 * GIB).saturating_sub(total.saturating_sub(self.gtt_used))
                 .max(self.gtt_used.saturating_sub(total.saturating_sub(4 * GIB))),
             total => (3 * GIB).saturating_sub(total.saturating_sub(self.gtt_used))

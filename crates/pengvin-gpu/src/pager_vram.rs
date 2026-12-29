@@ -31,7 +31,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::d3d12x::accounts::BudgetSample;
@@ -56,11 +56,28 @@ const GROWTH: u64 = SLAB as u64;
 const REUSE_HEADROOM: u64 = 1 << 30;
 const REUSE_LIMIT: u64 = 2 << 30;
 const SHORT_AT_MOST: Duration = Duration::from_secs(2);
+/// How long an unchanged/falling kernel `evicted_vram` counter may block `OnDemand` recovery
+/// when free VRAM is already back above `reserve + GROWTH`.
+const STALE_EVICTED_RECOVERY: Duration = Duration::from_secs(10);
 pub const SPARE_BLOCKS: usize = GROWTH as usize / BLOCK;
 const FEW_BLOCKS: usize = 8;
 static REFILLER: OnceLock<std::thread::Thread> = OnceLock::new();
 /// The smallest staging buffer made for an upload.
 const STAGING_MIN: u64 = 4 << 20;
+const STAGING_KEEP_IDLE: usize = 2;
+const STAGING_IDLE_MAX: Duration = Duration::from_secs(30);
+
+/// Lock-free mirror of the last refreshed pressure state: 0=calm/unset, 1=Tight, 2=Drain.
+static PRESSURE_STATE: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) fn pressure_level() -> u8 {
+    PRESSURE_STATE.load(Ordering::Relaxed)
+}
+
+struct SpareStaging {
+    alloc: crate::vk::VkBufferAlloc,
+    idle_since: Instant,
+}
 
 #[derive(Default)]
 pub struct StockBudget {
@@ -125,7 +142,7 @@ struct Growth {
 
 impl Growth {
     fn limit(&mut self, now: Instant, room: u64) -> u64 {
-        if room < BLOCK as u64 || (self.paused && room / GROWTH <= 2) {
+        if room < BLOCK as u64 || (self.paused && room < GROWTH) {
             self.paused = true;
             self.recovering = None;
             return 0;
@@ -145,6 +162,42 @@ impl Growth {
     }
 }
 
+/// Room on THEIRS' basis for stale-evicted recovery: `free` past `reserve`, floored at
+/// `headroom + GROWTH`, *before* any `evicted_vram` subtraction. This is deliberately not
+/// the `room` in [`Budget::update`], which is `HeapBudget::beyond` (evicted subtracted,
+/// floored): a kernel counter stuck above zero would subtract itself from `beyond`
+/// forever and block recovery, which is exactly what stale recovery exists to forgive
+/// after [`STALE_EVICTED_RECOVERY`] of a non-rising counter. The floor gate restates
+/// THEIRS' `room` (0 below the floor); under `HeapBudget::new`'s invariant
+/// (`reserve >= headroom`) `room_before_evicted >= GROWTH` already implies it, but the
+/// gate keeps the equivalence to THEIRS explicit rather than relying on that invariant.
+fn room_before_evicted(free: u64, reserve: u64, headroom: u64) -> u64 {
+    if free < headroom.saturating_add(GROWTH) {
+        0
+    } else {
+        free.saturating_sub(reserve)
+    }
+}
+
+/// Whether evicted bytes stopped rising long enough ago, with a whole slab of room past
+/// the reserve on the pre-evicted basis ([`room_before_evicted`]), to allow one cautious
+/// slab of placement. See that function for why this is not `beyond >= GROWTH`.
+fn stale_evicted_recovery(free: u64, reserve: u64, headroom: u64, evicted_vram: u64, evicted_age: Option<Duration>) -> bool {
+    evicted_vram != 0
+        && room_before_evicted(free, reserve, headroom) >= GROWTH
+        && evicted_age.is_some_and(|age| age >= STALE_EVICTED_RECOVERY)
+}
+
+/// Room for ahead-of-demand preallocation. Deliberately stricter than `beyond` room
+/// alone: while the kernel reports any evicted bytes this is 0, even when `beyond`
+/// still leaves room after subtracting them, so `Pressure::Open` stays off until the
+/// counter clears. Stale recovery ([`stale_evicted_recovery`]) is the only way back
+/// while evicted bytes are reported, and it grants capped on-demand placement of one
+/// slab in [`Budget::update`], not preallocation.
+fn preallocation_room(gtt_tight: bool, evicted_vram: u64, room: u64) -> u64 {
+    if gtt_tight || evicted_vram != 0 { 0 } else { room }
+}
+
 const STARVED_HOLD: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
@@ -154,6 +207,8 @@ struct Budget {
     preallocation: Growth,
     placement: Growth,
     above_floor: bool,
+    last_evicted: u64,
+    evicted_since: Option<Instant>,
     ceiling: u64,
     retain: u64,
     share: u64,
@@ -203,7 +258,7 @@ impl Budget {
         let mut owed = 0;
         let mut short = sample.displaced() != 0;
         let mut starved_drain = false;
-        let (room, urgent, evicting) = heap.as_ref().map_or((0, false, sample.displaced() != 0), |card| {
+        let (room, urgent, evicting, free) = heap.as_ref().map_or((0, false, sample.displaced() != 0, 0), |card| {
             let heap = card.budget;
             let free = sample.card_free(heap.free);
             let room = heap.beyond(sample, heap.reserve);
@@ -227,7 +282,7 @@ impl Budget {
             let evicting = sample.displaced() != 0
                 && free < heap.reserve
                 && free.saturating_sub(sample.evicted_vram) < floor;
-            (if free < floor { 0 } else { room }, urgent, evicting)
+            (if free < floor { 0 } else { room }, urgent, evicting, free)
         });
         if gtt_tight
             && sample.gtt_total <= 16 << 30
@@ -242,10 +297,39 @@ impl Budget {
         self.short = if short { self.short.or(Some(now)) } else { None };
         let waited = self.short.is_some_and(|since| now.duration_since(since) >= SHORT_AT_MOST);
         let keeps = !waited && self.share != 0 && held <= self.share;
+        // THEIRS stale-evicted recovery, adapted to the OURS `free`/`beyond`
+        // decomposition. `room` above is `HeapBudget::beyond` (evicted subtracted,
+        // floored); the stale test deliberately re-derives THEIRS' pre-evicted
+        // `room >= GROWTH` (`stale_evicted_recovery`) so a stuck counter cannot
+        // subtract itself for ever, and `preallocation_room` deliberately keeps
+        // `Open` off while any evicted bytes are reported. Once the counter stops
+        // rising for `STALE_EVICTED_RECOVERY`, the stale path below allows one
+        // cautious slab of placement, and nothing ahead of demand.
+        if sample.evicted_vram == 0 {
+            self.last_evicted = 0;
+            self.evicted_since = None;
+        } else if self.evicted_since.is_none() || sample.evicted_vram > self.last_evicted {
+            self.last_evicted = sample.evicted_vram;
+            self.evicted_since = Some(now);
+        } else if sample.evicted_vram < self.last_evicted {
+            self.last_evicted = sample.evicted_vram;
+        }
+        let reserve = heap.as_ref().map_or(0, |h| h.budget.reserve);
+        let headroom = heap.as_ref().map_or(0, |h| h.budget.headroom);
+        let evicted_age = self.evicted_since.map(|t| now.saturating_duration_since(t));
+        let stale_evicted = stale_evicted_recovery(free, reserve, headroom, sample.evicted_vram, evicted_age);
         let room = if starved { 0 } else { room };
-        let preallocate = self.preallocation.limit(now, if gtt_tight { 0 } else { room });
-        let place = self.placement.limit(now, if starved { 0 } else { placement_room });
-        let place = place.min(room.max(if starved { 0 } else { restorable }));
+        let preallocate = self
+            .preallocation
+            .limit(now, preallocation_room(gtt_tight, sample.evicted_vram, room));
+        let can_bind = pager_card && (!gtt_tight || gtt_free >= GTT_BIND_FLOOR);
+        let mut place_room = if starved { 0 } else { placement_room };
+        if place_room == 0 && stale_evicted && can_bind {
+            place_room = GROWTH;
+        }
+        let place = self.placement.limit(now, place_room);
+        let place_cap = if stale_evicted { room.max(GROWTH) } else { room };
+        let place = place.min(place_cap.max(if starved { 0 } else { restorable }));
         self.pressure = if (urgent || evicting || starved_drain) && !keeps {
             Pressure::Drain
         } else if preallocate != 0 {
@@ -441,8 +525,8 @@ struct Store {
     next_upload: u64,
     /// Blocks unbound whose submissions finished, waiting for uploads up to an id.
     parked: Vec<(Grant, u64)>,
-    /// Staging buffers free for the next upload.
-    staging: Vec<crate::vk::VkBufferAlloc>,
+    /// Staging buffers free for the next upload, with the time each became idle.
+    staging: Vec<SpareStaging>,
     /// Slab currently being evacuated under `Pressure::Drain`, one slab at a time so we wait for
     /// it to retire and free before touching another.
     draining_slab: Option<u32>,
@@ -467,15 +551,28 @@ impl Store {
         Some(bytes)
     }
 
-    fn finish_slab(&mut self, bytes: usize, slab: Option<Slab>) -> bool {
+    fn finish_slab(&mut self, bytes: usize, slab: Result<Slab, Bind>) -> Result<(), Bind> {
         self.allocating -= bytes as u64;
-        if let Some(slab) = slab {
-            self.add_slab(slab);
-            true
-        } else {
-            self.counts.no_memory += 1;
-            self.budget.ceiling = self.issued;
-            false
+        match slab {
+            Ok(slab) => {
+                self.add_slab(slab);
+                Ok(())
+            }
+            Err(Bind::Budget) => {
+                // Reserve race after `reserve_slab()`: skip as budget rather than blaming driver OOM.
+                self.counts.budget_skips += 1;
+                self.budget.ceiling = self.issued;
+                Err(Bind::Budget)
+            }
+            Err(Bind::NoMemory) => {
+                self.counts.no_memory += 1;
+                self.budget.ceiling = self.issued;
+                Err(Bind::NoMemory)
+            }
+            // `make_slab` yields only `Budget`/`NoMemory` above; `Bound`/`Refused` are
+            // `show_block` outcomes and never reach slab creation. Propagate them
+            // unchanged rather than mis-accounting them as a budget race or driver OOM.
+            Err(e @ (Bind::Bound | Bind::Refused)) => Err(e),
         }
     }
 
@@ -784,15 +881,27 @@ fn store<T>(f: impl FnOnce(&mut Store) -> T) -> T {
     f(STORE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Store::default))
 }
 
+/// `um`'s checked pager allocation errors as this module's [`Bind`] outcomes: a budget
+/// race (the reserve was dipped into before allocation ran) is not driver OOM.
+fn bind_from_pager_alloc_error(error: crate::um::PagerAllocError) -> Bind {
+    match error {
+        crate::um::PagerAllocError::Budget => Bind::Budget,
+        crate::um::PagerAllocError::NoMemory => Bind::NoMemory,
+    }
+}
+
 /// Makes a slab: card memory with a CPU mapping and a copy buffer over it.
-fn make_slab(bytes: usize, request: PagerRequest) -> Option<Slab> {
-    let (memory, cpu) = crate::um::pager_memory(bytes, request)?;
+fn make_slab(bytes: usize, request: PagerRequest) -> Result<Slab, Bind> {
+    // `um::pager_memory_checked` re-checks the room at allocation time and separates
+    // budget races from driver OOM (see `bind_from_pager_alloc_error`). Its own
+    // no-`Um` case is `NoMemory`, and a missing heap / short room is `Budget`.
+    let (memory, cpu) = crate::um::pager_memory_checked(bytes, request).map_err(bind_from_pager_alloc_error)?;
     let blocks = (bytes / BLOCK) as u32;
     match crate::um::keep_cpu_buffer(memory, bytes as u64, crate::vk::ffi::VK_BUFFER_USAGE_TRANSFER_DST_BIT) {
-        Some(buffer) => Some(Slab { blocks, memory, cpu, buffer, faulted: 0, gone: false, stuck: false }),
+        Some(buffer) => Ok(Slab { blocks, memory, cpu, buffer, faulted: 0, gone: false, stuck: false }),
         None => {
             crate::um::free_card_memory_for_keep_cpu(memory);
-            None
+            Err(Bind::NoMemory)
         }
     }
 }
@@ -836,6 +945,12 @@ pub fn refresh_budget(pager_card: bool) -> Pressure {
         if s.budget.pressure != Pressure::Drain {
             s.draining_slab = None;
         }
+        let level = match s.budget.pressure {
+            Pressure::Drain => 2,
+            Pressure::Tight => 1,
+            Pressure::Open | Pressure::OnDemand => 0,
+        };
+        PRESSURE_STATE.store(level, Ordering::Relaxed);
         s.budget.pressure
     })
 }
@@ -923,9 +1038,7 @@ fn grant() -> Result<Grant, Bind> {
     };
     let slab = make_slab(bytes, request);
     store(|s| {
-        if !s.finish_slab(bytes, slab) {
-            return Err(Bind::NoMemory);
-        }
+        s.finish_slab(bytes, slab)?;
         s.counts.slabs_made_in_bind += 1;
         s.take(s.budget.pressure).ok_or_else(|| {
             s.counts.budget_skips += 1;
@@ -1027,7 +1140,7 @@ pub fn keep_free(blocks: usize) -> u64 {
         s.reserve_slab()
     }) {
         let slab = make_slab(bytes, PagerRequest::Prefetch);
-        if !store(|s| s.finish_slab(bytes, slab)) {
+        if store(|s| s.finish_slab(bytes, slab)).is_err() {
             break;
         }
         made += 1;
@@ -1070,12 +1183,69 @@ fn take_free_slabs(s: &mut Store, keep: usize, most: usize) -> Vec<(u64, u64)> {
     out
 }
 
+/// How many idle staging buffers [`drop_idle_staging`] keeps before the kept-count
+/// limit alone drops the rest: one under Tight+GTT pressure, [`STAGING_KEEP_IDLE`]
+/// otherwise (`Drain` never reaches the limit, it drops all).
+fn idle_staging_keep_limit(pressure: Pressure, gtt_tight: bool) -> usize {
+    if pressure == Pressure::Tight && gtt_tight { 1 } else { STAGING_KEEP_IDLE }
+}
+
+/// Whether one idle staging buffer goes now, given how many younger ones were already
+/// kept in this pass. Pure over the buffer's size and idle age, so the decision and its
+/// expiry boundary are testable without a `VkBufferAlloc` (ours needs a live
+/// `VkContext`, so a `Store` of staging buffers cannot be built in a unit test; the
+/// `swap_remove` bookkeeping in [`take_idle_staging`] that applies this stays untested).
+fn drop_idle_staging(pressure: Pressure, gtt_tight: bool, size: u64, age: Duration, kept: usize) -> bool {
+    pressure == Pressure::Drain
+        || age >= STAGING_IDLE_MAX
+        || (pressure == Pressure::Tight && gtt_tight && size > STAGING_MIN)
+        || kept >= idle_staging_keep_limit(pressure, gtt_tight)
+}
+
+/// Idle upload staging buffers to destroy based on pressure, GTT pressure, and age:
+/// - `Drain`: drop all idle buffers.
+/// - `Tight` with `gtt_tight`: keep at most one small (`<= STAGING_MIN`) buffer younger than `STAGING_IDLE_MAX`.
+/// - `Open` / `OnDemand` / VRAM-only `Tight`: keep up to `STAGING_KEEP_IDLE` buffers younger than `STAGING_IDLE_MAX`.
+///
+/// The per-buffer decision is [`drop_idle_staging`].
+fn take_idle_staging(s: &mut Store, now: Instant, gtt_tight: bool) -> Vec<crate::vk::VkBufferAlloc> {
+    if s.staging.is_empty() {
+        return Vec::new();
+    }
+    let pressure = s.budget.pressure;
+    if pressure == Pressure::Drain {
+        return s.staging.drain(..).map(|e| e.alloc).collect();
+    }
+    let mut freed = Vec::new();
+    let mut kept = 0usize;
+    let mut i = 0;
+    while i < s.staging.len() {
+        let entry = &s.staging[i];
+        let age = now.saturating_duration_since(entry.idle_since);
+        if drop_idle_staging(pressure, gtt_tight, entry.alloc.size, age, kept) {
+            freed.push(s.staging.swap_remove(i).alloc);
+        } else {
+            kept += 1;
+            i += 1;
+        }
+    }
+    freed
+}
+
 /// Gives back to the driver up to `most` slabs whose blocks are all free, keeping at least `keep`
 /// free blocks for binds. A block reaches the free list only once the submissions active at its
 /// unbind have finished and the uploads taken by then are done ([`unbind`]), so nothing of the
-/// card reads or writes a slab given back. Returns the slabs given back.
+/// card reads or writes a slab given back. Also releases idle upload staging buffers under
+/// pressure or after `STAGING_IDLE_MAX`. Returns the slabs given back.
 pub fn release_free_slabs(keep: usize, most: usize) -> usize {
-    let gone = store(|s| take_free_slabs(s, keep, most));
+    let now = Instant::now();
+    let gtt_tight = crate::d3d12x::accounts::cached_budget_sample().gtt_deficit() != 0;
+    let (gone, idle_staging) = store(|s| (take_free_slabs(s, keep, most), take_idle_staging(s, now, gtt_tight)));
+    // OURS `VkBufferAlloc` destroys itself on drop; THEIRS called
+    // `ctx.destroy_buffer_alloc(buf)` on the old plain-struct alloc.
+    for buf in idle_staging {
+        drop(buf);
+    }
     for &(memory, buffer) in &gone {
         crate::um::destroy_keep_cpu_buffer(buffer);
         crate::um::free_card_memory_for_keep_cpu(memory);
@@ -1366,8 +1536,8 @@ impl Drop for Upload {
         store(|s| {
             s.outstanding.remove(&self.id);
             s.cut.remove(&self.id);
-            if let Some(b) = staging {
-                s.staging.push(b);
+            if let Some(alloc) = staging {
+                s.staging.push(SpareStaging { alloc, idle_since: Instant::now() });
             }
             s.unpark();
         });
@@ -1450,7 +1620,18 @@ pub(crate) fn record(vk: &crate::d3d12x::backend::VkBackend, cmd: crate::vk::ffi
         STAGED.store(false, Ordering::Release);
         let total: u64 = writes.iter().filter(|w| !w.is_title()).map(|w| w.len() as u64).sum();
         let spare = (total != 0)
-            .then(|| s.staging.iter().position(|b| b.size >= total).map(|i| s.staging.swap_remove(i)))
+            .then(|| {
+                // Pick the smallest spare staging buffer that fits so oversized burst buffers stay
+                // eligible for idle trimming instead of staying pinned in active rotation.
+                let idx = s
+                    .staging
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.alloc.size >= total)
+                    .min_by_key(|(_, e)| e.alloc.size)
+                    .map(|(i, _)| i)?;
+                Some(s.staging.swap_remove(idx).alloc)
+            })
             .flatten();
         let id = s.next_upload;
         s.next_upload += 1;
@@ -1515,8 +1696,31 @@ pub(crate) fn record(vk: &crate::d3d12x::backend::VkBackend, cmd: crate::vk::ffi
             regs.clear();
         }
     };
-    for step in steps {
+    let last_step = steps.len().saturating_sub(1);
+    for (idx, step) in steps.into_iter().enumerate() {
         match step {
+            Step::FullBarrier if idx == 0 => {
+                flush_copies(&mut cur_pair, &mut regions);
+                crate::d3d12x::barriers::emit(
+                    cmd,
+                    crate::d3d12x::backend::VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                    crate::d3d12x::backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
+                    crate::d3d12x::backend::VK_PIPELINE_STAGE_2_COPY_BIT,
+                    crate::d3d12x::backend::VK_ACCESS_2_TRANSFER_READ_BIT
+                        | crate::d3d12x::backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                );
+            }
+            Step::FullBarrier if idx == last_step => {
+                flush_copies(&mut cur_pair, &mut regions);
+                crate::d3d12x::barriers::emit(
+                    cmd,
+                    crate::d3d12x::backend::VK_PIPELINE_STAGE_2_COPY_BIT,
+                    crate::d3d12x::backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    crate::d3d12x::backend::VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                    crate::d3d12x::backend::VK_ACCESS_2_MEMORY_READ_BIT
+                        | crate::d3d12x::backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
+                );
+            }
             Step::FullBarrier => {
                 flush_copies(&mut cur_pair, &mut regions);
                 crate::d3d12x::sync::memory_barrier(cmd);
@@ -1722,5 +1926,185 @@ mod tests {
         assert!(s.done_through(6));
         s.outstanding.insert(6);
         assert!(s.done_through(6), "an upload taken after does not hold it");
+    }
+
+    #[test]
+    fn drain_picks_the_sparsest_clean_slab_and_waits_for_retirement_before_starting_another() {
+        let mut s = Store::default();
+        for m in 1..=3 {
+            s.add_slab(slab(m, m + 100));
+        }
+        s.budget.pressure = Pressure::Drain;
+
+        // Slab 0: 1 bound + 1 stuck (cannot ever be freed).
+        // Slab 1: 3 bound blocks.
+        // Slab 2: 2 bound blocks (sparsest cleanly-drainable slab).
+        let bind_from = |s: &mut Store, slab_id: u32, idx: u32, addr: usize| {
+            assert!(s.free.remove(&(slab_id, idx)));
+            s.after_bind(addr, Grant { slab: slab_id, index: idx }, true);
+        };
+        bind_from(&mut s, 0, 0, B);
+        assert!(s.free.remove(&(0, 1)));
+        s.after_bind(B + BLOCK, Grant { slab: 0, index: 1 }, false); // marks slab 0 stuck
+        for i in 0..3 {
+            bind_from(&mut s, 1, i, B + (2 + i as usize) * BLOCK);
+        }
+        for i in 0..2 {
+            bind_from(&mut s, 2, i, B + (10 + i as usize) * BLOCK);
+        }
+
+        // Picks slab 2 (2 bound), skipping stuck slab 0 (1 bound) and fuller slab 1 (3 bound).
+        let first = s.drain_slab_blocks();
+        assert_eq!(first, vec![B + 10 * BLOCK, B + 11 * BLOCK]);
+        assert_eq!(s.draining_slab, Some(2));
+
+        // Unbind one block of slab 2 (chunked reclaim): still returns the remaining block of slab 2.
+        let g0 = s.bound.remove(&(B + 10 * BLOCK)).unwrap();
+        s.counts.retiring += 1;
+        assert_eq!(s.drain_slab_blocks(), vec![B + 11 * BLOCK]);
+
+        // Unbind the second block of slab 2: now slab 2 has 0 bound blocks and is retiring.
+        // Must wait rather than starting slab 1.
+        let g1 = s.bound.remove(&(B + 11 * BLOCK)).unwrap();
+        s.counts.retiring += 1;
+        assert!(s.drain_slab_blocks().is_empty(), "waits while slab 2 retires");
+
+        // Both blocks retire to free: slab 2 is 100% free, still waits for `take_free_slabs`.
+        s.counts.retiring = 0;
+        s.give(g0);
+        s.give(g1);
+        assert!(s.drain_slab_blocks().is_empty(), "waits for free slab 2 to be released");
+
+        // Release slab 2: frees 64 MiB and clears `draining_slab`.
+        assert_eq!(take_free_slabs(&mut s, 0, 8), [(3, 103)]);
+        assert_eq!(s.draining_slab, None);
+
+        // If still in Drain after budget refresh, now picks slab 1 (never stuck slab 0).
+        let next = s.drain_slab_blocks();
+        assert_eq!(next, vec![B + 2 * BLOCK, B + 3 * BLOCK, B + 4 * BLOCK]);
+        assert_eq!(s.draining_slab, Some(1));
+    }
+
+    // Adapted from THEIRS: `finish_slab` errors are `Bind` here (see `make_slab`),
+    // and the stale-evicted heap scenario needs the OURS `HeapBudget`, which has
+    // no literal construction outside pengvin-vk; the `Growth` half is verbatim.
+    #[test]
+    fn finish_slab_separates_budget_race_from_driver_oom_and_growth_unpauses_at_one_slab() {
+        let mut s = Store::default();
+        s.budget.ceiling = 2 * GROWTH;
+        s.allocating = GROWTH;
+        assert_eq!(s.finish_slab(GROWTH as usize, Err(Bind::Budget)), Err(Bind::Budget));
+        assert_eq!((s.counts.budget_skips, s.counts.no_memory, s.allocating, s.budget.ceiling), (1, 0, 0, 0));
+
+        s.budget.ceiling = 2 * GROWTH;
+        s.allocating = GROWTH;
+        assert_eq!(s.finish_slab(GROWTH as usize, Err(Bind::NoMemory)), Err(Bind::NoMemory));
+        assert_eq!((s.counts.budget_skips, s.counts.no_memory, s.allocating, s.budget.ceiling), (1, 1, 0, 0));
+
+        let t0 = Instant::now();
+        let mut g = Growth::default();
+        assert_eq!(g.limit(t0, 0), 0);
+        assert_eq!(g.limit(t0 + Duration::from_millis(500), GROWTH - BLOCK as u64), 0);
+        assert_eq!(g.limit(t0 + Duration::from_millis(600), GROWTH), 0, "waits 1s before unpausing");
+        assert_eq!(g.limit(t0 + Duration::from_millis(1600), GROWTH), GROWTH);
+    }
+
+    #[test]
+    fn pager_alloc_errors_map_to_the_same_named_bind_outcomes() {
+        assert_eq!(bind_from_pager_alloc_error(crate::um::PagerAllocError::Budget), Bind::Budget);
+        assert_eq!(bind_from_pager_alloc_error(crate::um::PagerAllocError::NoMemory), Bind::NoMemory);
+        // Hole: `make_slab` itself allocates through a live `Um`, so only this mapping
+        // (and `finish_slab`'s accounting above) is covered, not a real allocation.
+    }
+
+    #[test]
+    fn stale_evicted_uses_pre_evicted_room_and_preallocation_stays_off_while_evicted() {
+        use pengvin_vk::residency::HeapBudget;
+        const MIB: u64 = 1 << 20;
+        let capacity = 16 << 30;
+        let headroom = 256 * MIB;
+        // 256 MiB past the reserve, with a phantom 512 MiB of evicted bytes stuck reported.
+        let free = (2 << 30) + 256 * MIB;
+        let budget = HeapBudget::new(capacity, capacity, capacity - free, headroom);
+        assert_eq!(budget.free, free);
+        assert_eq!(budget.reserve, 2 << 30, "reserve of a 16 GiB heap in `HeapBudget::new`");
+        assert!(budget.reserve >= budget.headroom, "the invariant the floor gate restates");
+        let sample = crate::d3d12x::accounts::BudgetSample { evicted_vram: 512 * MIB, ..Default::default() };
+        assert_eq!(budget.beyond(sample, budget.reserve), 0, "`beyond` subtracts the stuck counter itself");
+        assert_eq!(room_before_evicted(free, budget.reserve, headroom), 256 * MIB);
+        assert!(!stale_evicted_recovery(free, budget.reserve, headroom, 512 * MIB, None));
+        assert!(!stale_evicted_recovery(
+            free,
+            budget.reserve,
+            headroom,
+            512 * MIB,
+            Some(STALE_EVICTED_RECOVERY - Duration::from_millis(1))
+        ));
+        assert!(stale_evicted_recovery(free, budget.reserve, headroom, 512 * MIB, Some(STALE_EVICTED_RECOVERY)));
+        assert!(!stale_evicted_recovery(free, budget.reserve, headroom, 0, Some(2 * STALE_EVICTED_RECOVERY)));
+        // The floor gate itself, with reserve < headroom numbers `HeapBudget::new` never makes.
+        assert_eq!(room_before_evicted(1000, 100, 900), 0);
+        assert_eq!(room_before_evicted(900 + GROWTH, 100, 900), GROWTH + 800);
+        // Intent (a): `Open` preallocation stays off while any evicted bytes are reported,
+        // even when a beyond-room remains; stale recovery is capped on-demand placement.
+        assert_eq!(preallocation_room(false, 512 * MIB, 256 * MIB), 0);
+        assert_eq!(preallocation_room(true, 0, 256 * MIB), 0);
+        assert_eq!(preallocation_room(false, 0, 256 * MIB), 256 * MIB);
+    }
+
+    #[test]
+    fn stale_evicted_recovers_one_slab_on_demand_but_never_opens_while_evicted_is_reported() {
+        use pengvin_vk::residency::HeapBudget;
+        const MIB: u64 = 1 << 20;
+        let t0 = Instant::now();
+        let capacity = 16 << 30;
+        let headroom = 256 * MIB;
+        let free = (2 << 30) + 256 * MIB;
+        let heap = || {
+            Some(PagerHeap {
+                capacity,
+                rdna: crate::vk::host::Rdna::None,
+                budget: HeapBudget::new(capacity, capacity, capacity - free, headroom),
+            })
+        };
+        let sample = |evicted_mib: u64| crate::d3d12x::accounts::BudgetSample { evicted_vram: evicted_mib * MIB, ..Default::default() };
+        let mut b = Budget::default();
+        // `held` past any streamed share, so the share/`owed` path cannot mask the stale path.
+        let update = |b: &mut Budget, now: Instant, evicted_mib: u64| {
+            b.update(now, sample(evicted_mib), heap(), 0, true, 0, 3 << 30, 0, 0);
+        };
+        update(&mut b, t0, 512);
+        assert_eq!(b.pressure, Pressure::Tight);
+        // A rising counter resets the stale timer.
+        update(&mut b, t0 + Duration::from_secs(6), 640);
+        assert_eq!(b.pressure, Pressure::Tight);
+        update(&mut b, t0 + Duration::from_secs(12), 640);
+        assert_eq!(b.pressure, Pressure::Tight, "still within 10s of the latest rise");
+        // Non-rising for >= 10s on the pre-evicted basis starts the 1s placement unpause.
+        update(&mut b, t0 + Duration::from_secs(17), 640);
+        assert_eq!(b.pressure, Pressure::Tight, "starts the 1s placement unpause timer");
+        update(&mut b, t0 + Duration::from_secs(18), 640);
+        assert_eq!(b.pressure, Pressure::OnDemand, "stale recovery is on-demand, not `Open` preallocation");
+        assert_eq!(b.ceiling, GROWTH, "one cautious slab");
+    }
+
+    #[test]
+    fn idle_staging_drop_decision_expires_and_trims_by_pressure() {
+        // Hole: a `Store` of idle staging cannot be built here - `VkBufferAlloc` needs a
+        // live `VkContext` - so only the pure decision `take_idle_staging` applies is
+        // covered, not its `swap_remove` bookkeeping.
+        let fresh = Duration::from_secs(1);
+        assert!(!drop_idle_staging(Pressure::Open, false, STAGING_MIN, STAGING_IDLE_MAX - Duration::from_millis(1), 0));
+        assert!(drop_idle_staging(Pressure::Open, false, STAGING_MIN, STAGING_IDLE_MAX, 0), "expiry boundary");
+        assert!(!drop_idle_staging(Pressure::Open, false, STAGING_MIN * 4, fresh, 1));
+        assert!(drop_idle_staging(Pressure::Open, false, STAGING_MIN, fresh, STAGING_KEEP_IDLE));
+        assert!(!drop_idle_staging(Pressure::Tight, false, STAGING_MIN * 4, fresh, 0), "VRAM-only Tight keeps host staging");
+        assert!(drop_idle_staging(Pressure::Tight, false, STAGING_MIN, fresh, STAGING_KEEP_IDLE));
+        assert!(!drop_idle_staging(Pressure::Tight, true, STAGING_MIN, fresh, 0));
+        assert!(drop_idle_staging(Pressure::Tight, true, STAGING_MIN + 1, fresh, 0), "oversized under GTT pressure");
+        assert!(drop_idle_staging(Pressure::Tight, true, STAGING_MIN, fresh, 1), "keeps at most one small buffer");
+        assert!(drop_idle_staging(Pressure::Drain, false, STAGING_MIN, fresh, 0), "Drain drops all");
+        assert_eq!(idle_staging_keep_limit(Pressure::Tight, true), 1);
+        assert_eq!(idle_staging_keep_limit(Pressure::OnDemand, true), STAGING_KEEP_IDLE);
     }
 }

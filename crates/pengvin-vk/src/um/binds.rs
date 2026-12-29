@@ -435,6 +435,9 @@ impl Pending {
     }
 
     pub(crate) fn requeue(&self, from: Order, to: Order) {
+        if !self.busy() {
+            return;
+        }
         let mut queue = self.queue();
         let Some(queue) = queue.as_mut() else {
             return;

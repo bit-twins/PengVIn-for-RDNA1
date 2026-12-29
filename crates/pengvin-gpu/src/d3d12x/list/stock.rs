@@ -2,6 +2,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::fast_hash::FastMap;
 use std::sync::{LazyLock, OnceLock};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use smallvec::SmallVec;
@@ -61,7 +63,7 @@ struct Stock {
     shelves: HashMap<VkCommandPool, Shelf, BuildHasherDefault<FastHasher<32>>>,
     open: BTreeMap<u32, VecDeque<VkCommandPool>>,
     worn: Vec<VkCommandPool>,
-    pools: HashMap<VkCommandBuffer, VkCommandPool, BuildHasherDefault<FastHasher<32>>>,
+    pools: FastMap<VkCommandBuffer, VkCommandPool>,
     free: BTreeMap<u32, VecDeque<(VkCommandBuffer, Instant)>>,
     used: Vec<(u32, VkCommandBuffer)>,
     quiet: bool,

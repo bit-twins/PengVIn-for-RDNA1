@@ -16,6 +16,11 @@ struct BudgetSample {
     at: Instant,
     /// Bytes available under `budget - usage - headroom`, or `None` when the driver reports no budget.
     available: Option<u64>,
+    /// True when free VRAM is below `accounts::vram_reserve_bytes(heap_size)`. That reserve
+    /// (896 MiB on an 8 GiB card with frame generation off) is deliberately not
+    /// `residency::reserve` (1280 MiB there, as used by `vram_low`/`HeapBudget`): this flag only
+    /// drives cross-class packing and empty-block reclaim in the heap, not pool expansion.
+    tight: bool,
 }
 
 pub use self::ranges::{BLOCK, Class, Load, Stats};
@@ -32,7 +37,30 @@ const NOT_PLAIN: VkFlags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT
 const MEMORY_TYPES: usize = 32;
 const KEYS: usize = MEMORY_TYPES * 2;
 const KEEP_EMPTY: Duration = Duration::from_secs(2);
+const KEEP_EMPTY_TIGHT: Duration = Duration::from_millis(500);
+/// Dead tail slack threshold up to which calm allocations pack across size classes before growing.
+const TAIL_SLACK_MAX: u64 = 2 << 20;
 const SPILLED_OWN_INFO_LIMIT: u64 = 4;
+
+/// `VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT` (`VK_EXT_memory_priority`).
+const VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT: VkStructureType = 1000238001;
+const PRIORITY_CARD_TEXTURE: f32 = 0.8;
+const PRIORITY_SPILLED_TEXTURE: f32 = 0.2;
+
+#[repr(C)]
+struct MemoryPriorityAllocateInfo {
+    s_type: VkStructureType,
+    p_next: *const std::ffi::c_void,
+    priority: f32,
+}
+
+fn texture_memory_priority(device_local: bool) -> f32 {
+    if device_local {
+        PRIORITY_CARD_TEXTURE
+    } else {
+        PRIORITY_SPILLED_TEXTURE
+    }
+}
 
 impl Key {
     fn index(self) -> usize {
@@ -98,15 +126,16 @@ impl State {
         count.store(self.ranges.spilled_blocks(), Ordering::Relaxed);
     }
 
-    fn reclaimable(&self, urgent: bool) -> impl Iterator<Item = (usize, Key)> {
+    fn reclaimable(&self, urgent: bool, tight: bool) -> impl Iterator<Item = (usize, Key)> {
         let now = Instant::now();
+        let keep_empty = if tight { KEEP_EMPTY_TIGHT } else { KEEP_EMPTY };
         let mut spare = [false; MEMORY_TYPES];
         self.ranges.empty().filter(move |&(block, key)| {
-            let keep_spare = !self.ranges.is_spilled(block);
+            let keep_spare = !tight && !self.ranges.is_spilled(block);
             let past_spare =
                 !keep_spare || std::mem::replace(&mut spare[key.memory_type as usize], true);
             urgent
-                || (past_spare && now.duration_since(self.slots[block].empty_since) >= KEEP_EMPTY)
+                || (past_spare && now.duration_since(self.slots[block].empty_since) >= keep_empty)
         })
     }
 }
@@ -159,11 +188,9 @@ impl TextureHeap {
         }
     }
 
-    fn card_fits(&self, memory_type: u32, need: u64) -> bool {
+    fn budget_sample(&self, memory_type: u32) -> Option<BudgetSample> {
         let types = &self.ctx.memory_properties.memoryTypes;
-        let Some(kind) = types.get(memory_type as usize) else {
-            return false;
-        };
+        let kind = types.get(memory_type as usize)?;
         let heap = kind.heapIndex;
         let mut cache = self
             .budget_cache
@@ -173,15 +200,47 @@ impl TextureHeap {
             && sample.heap == heap
             && sample.at.elapsed() < BUDGET_CACHE_TTL
         {
-            return sample.available.is_none_or(|avail| need <= avail);
+            return Some(sample);
         }
-        let available = self.ctx.residency(heap).map(|r| r.available());
-        *cache = Some(BudgetSample {
+        let heap_size = self
+            .ctx
+            .memory_properties
+            .memoryHeaps
+            .get(heap as usize)
+            .map_or(0, |h| h.size);
+        let (available, tight) = match self.ctx.residency(heap) {
+            Some(room) => {
+                let reserve = crate::d3d12x::accounts::vram_reserve_bytes(heap_size);
+                (Some(room.available()), reserve != 0 && room.free < reserve)
+            }
+            None => (None, false),
+        };
+        let sample = BudgetSample {
             heap,
             at: Instant::now(),
             available,
-        });
-        available.is_none_or(|avail| need <= avail)
+            tight,
+        };
+        *cache = Some(sample);
+        Some(sample)
+    }
+
+    fn card_fits(&self, memory_type: u32, need: u64) -> bool {
+        self.budget_sample(memory_type)
+            .is_some_and(|s| s.available.is_none_or(|avail| need <= avail))
+    }
+
+    fn card_tight(&self, memory_type: u32) -> bool {
+        self.budget_sample(memory_type).is_some_and(|s| s.tight)
+    }
+
+    fn heap_tight(&self, heap: u32) -> bool {
+        let types = &self.ctx.memory_properties.memoryTypes;
+        let count = (self.ctx.memory_properties.memoryTypeCount as usize).min(MEMORY_TYPES);
+        types[..count]
+            .iter()
+            .position(|t| t.heapIndex == heap)
+            .is_some_and(|mt| self.card_tight(mt as u32))
     }
 
     fn invalidate_budget_cache(&self) {
@@ -261,13 +320,19 @@ impl TextureHeap {
             })?;
         let pool = &ctx.host().pool;
         let spill = pool.spill_types.select(req.memoryTypeBits);
-        let bound = bind_into(
+        let max_cross_class_gap = if self.card_tight(card) {
+            u64::MAX
+        } else {
+            TAIL_SLACK_MAX
+        };
+        let bound = bind_into_with_gap(
             &self.state,
             &self.expansion,
             image,
             req,
             card,
             spill,
+            max_cross_class_gap,
             pool.spill_textures_on_budget
                 .then_some((&self.card_growth, |need| self.card_fits(card, need))),
             allocate,
@@ -338,9 +403,21 @@ impl TextureHeap {
         if size > memory.memoryHeaps[heap as usize].size {
             return Err(VkError::Vulkan(op, VK_ERROR_OUT_OF_DEVICE_MEMORY));
         }
+        let device_local = memory.memoryTypes[memory_type as usize].propertyFlags
+            & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+            != 0;
+        let priority = MemoryPriorityAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT,
+            p_next: std::ptr::null(),
+            priority: texture_memory_priority(device_local),
+        };
         let info = VkMemoryAllocateInfo {
             sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            pNext: std::ptr::null(),
+            pNext: if ctx.extensions.memory_priority {
+                (&raw const priority).cast()
+            } else {
+                std::ptr::null()
+            },
             allocationSize: size,
             memoryTypeIndex: memory_type,
         };
@@ -365,13 +442,14 @@ impl TextureHeap {
     }
 
     pub fn trim_one(&self, heap: u32, urgent: bool) -> bool {
+        let tight = urgent || self.heap_tight(heap);
         let memory = {
             let Ok(mut state) = self.state.try_lock() else {
                 return false;
             };
             let types = &self.ctx.memory_properties.memoryTypes;
             let candidate = state
-                .reclaimable(urgent)
+                .reclaimable(urgent, tight)
                 .find(|(_, key)| types[key.memory_type as usize].heapIndex == heap);
             let Some((block, _)) = candidate else {
                 return false;
@@ -409,7 +487,7 @@ impl TextureHeap {
         let mut stats = state.ranges.stats();
         if stats.empty_bytes > 0 {
             stats.reclaimable_bytes = state
-                .reclaimable(false)
+                .reclaimable(false, false)
                 .filter(|&(block, _)| !state.ranges.is_spilled(block))
                 .count() as u64
                 * BLOCK;
@@ -466,11 +544,12 @@ fn pack_any_class_in(
     state_lock: &Mutex<State>,
     memory_type: u32,
     req: VkMemoryRequirements,
+    max_gap: u64,
 ) -> Option<(Place, VkDeviceMemory)> {
     let mut state = lock_state(state_lock);
     let place = state
         .ranges
-        .pack_any_class(memory_type, req.size, req.alignment)?;
+        .pack_any_class_max_gap(memory_type, req.size, req.alignment, max_gap)?;
     Some((place, state.slots[place.block].memory))
 }
 
@@ -480,6 +559,7 @@ fn place_for(
     req: VkMemoryRequirements,
     memory_type: u32,
     spilled: bool,
+    max_cross_class_gap: u64,
     initial: Option<(Fit, VkDeviceMemory)>,
     allocate: &impl Fn(u64, u32, &'static str) -> Result<VkDeviceMemory, VkError>,
 ) -> Result<(VkDeviceMemory, Option<Place>), VkError> {
@@ -493,6 +573,13 @@ fn place_for(
         match fit {
             Fit::Placed(place) => return Ok((placed_in, Some(place))),
             Fit::NewBlock(key) if expanding.is_none() => {
+                if !spilled
+                    && max_cross_class_gap > 0
+                    && let Some((place, mem)) =
+                        pack_any_class_in(state_lock, memory_type, req, max_cross_class_gap)
+                {
+                    return Ok((mem, Some(place)));
+                }
                 expanding = Some(
                     expansion[key.index()]
                         .lock()
@@ -500,6 +587,13 @@ fn place_for(
                 );
             }
             Fit::NewBlock(key) => {
+                if !spilled
+                    && max_cross_class_gap > 0
+                    && let Some((place, mem)) =
+                        pack_any_class_in(state_lock, memory_type, req, max_cross_class_gap)
+                {
+                    return Ok((mem, Some(place)));
+                }
                 let memory = match allocate(BLOCK, memory_type, "vkAllocateMemory(texture block)") {
                     Err(err @ VkError::Vulkan(_, VK_ERROR_OUT_OF_DEVICE_MEMORY)) => {
                         let mut state = lock_state(state_lock);
@@ -576,13 +670,14 @@ fn place_for(
     clippy::too_many_arguments,
     reason = "dependency-injected core of TextureHeap::bind so spill and fallback paths run offline"
 )]
-fn bind_into(
+fn bind_into_with_gap(
     state_lock: &Mutex<State>,
     expansion: &[Mutex<()>; KEYS],
     image: VkImage,
     req: VkMemoryRequirements,
     card: u32,
     spill: Option<u32>,
+    max_cross_class_gap: u64,
     budget: Option<(&Mutex<()>, impl FnOnce(u64) -> bool)>,
     allocate: impl Fn(u64, u32, &'static str) -> Result<VkDeviceMemory, VkError>,
     bind_memory: impl FnOnce(VkImage, VkDeviceMemory, VkDeviceSize) -> VkResult,
@@ -606,9 +701,10 @@ fn bind_into(
     // invalidates the cached sample, and release it before binding the image,
     // spilling to host RAM, or retrying on another memory type.
     let mut growing = None;
-    let initial = if let Some(spill_type) = spill.filter(|&s| s != card)
+    let mut initial = Some((fit, placed_in));
+    if growth_need(fit, req.size) != 0
+        && let Some(spill_type) = spill.filter(|&s| s != card)
         && let Some((gate, fits)) = budget
-        && growth_need(fit, req.size) != 0
     {
         let guard = gate.lock().unwrap_or_else(PoisonError::into_inner);
         if matches!(fit, Fit::NewBlock(_)) {
@@ -617,33 +713,32 @@ fn bind_into(
         let need = growth_need(fit, req.size);
         if need == 0 {
             drop(guard);
-            Some((fit, placed_in))
+            initial = Some((fit, placed_in));
         } else if fits(need) {
             growing = Some(guard);
-            Some((fit, placed_in))
+            initial = Some((fit, placed_in));
         } else {
             drop(guard);
             // Before spilling to host RAM, try existing card blocks of any size class so
             // already-owned card gaps are reused before allocating a fresh host block.
             if matches!(fit, Fit::NewBlock(_))
-                && let Some((place, mem)) = pack_any_class_in(state_lock, card, req)
+                && let Some((place, mem)) = pack_any_class_in(state_lock, card, req, u64::MAX)
             {
-                Some((Fit::Placed(place), mem))
+                initial = Some((Fit::Placed(place), mem));
             } else {
                 memory_type = spill_type;
                 spilled = true;
-                None
+                initial = None;
             }
         }
-    } else {
-        Some((fit, placed_in))
-    };
+    }
     let first = place_for(
         state_lock,
         expansion,
         req,
         memory_type,
         spilled,
+        max_cross_class_gap,
         initial,
         &allocate,
     );
@@ -678,6 +773,7 @@ fn bind_into(
                 req,
                 alt_type,
                 alt_spilled,
+                if alt_spilled { 0 } else { u64::MAX },
                 None,
                 &allocate,
             )?;
@@ -753,6 +849,7 @@ fn move_into(
                 req,
                 card,
                 false,
+                u64::MAX,
                 Some((fit, placed_in)),
                 &allocate,
             );
@@ -761,7 +858,7 @@ fn move_into(
         }
         MoveTo::Ram => {
             let spill = spill.filter(|&spill| Some(spill) != card)?;
-            (spill, true, place_for(state_lock, expansion, req, spill, true, None, &allocate))
+            (spill, true, place_for(state_lock, expansion, req, spill, true, 0, None, &allocate))
         }
     };
     let (memory, place) = match placed {

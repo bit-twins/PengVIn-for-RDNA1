@@ -18,7 +18,7 @@ use crate::d3d12x::kernels::{self, Kernel};
 use crate::d3d12x::marks::InternalSite;
 use crate::object::This;
 use crate::um::to_gpu_va;
-use crate::vk::ffi::{VK_ACCESS_2_INDEX_READ_BIT, VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT, VkShaderEXT, VkUmWaitTagRADV};
+use crate::vk::ffi::{VK_ACCESS_2_INDEX_READ_BIT, VkShaderEXT, VkUmWaitTagRADV};
 use crate::vk::ffi::pass::{Stale, Units};
 use crate::vk::trail::Pen;
 use crate::{query, resource};
@@ -37,7 +37,7 @@ const QUERY_OCCLUSION: u32 = 0;
 const QUERY_BINARY_OCCLUSION: u32 = 1;
 const QUERY_PIPELINE_STATISTICS: u32 = 3;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Counter {
     Occlusion,
     GraphicsStatistics,
@@ -213,7 +213,23 @@ impl Streams {
         self.draws.iter().any(|draw| draw.steps.is_some())
     }
 
-    fn place(&self, cmd: VkCommandBuffer, vk: &backend::VkBackend) {
+    fn write_table(&mut self) {
+        // Keep `region_args` in original row order: slot `i` is coupled to
+        // job/row `i` downstream (`QueuedRegions::enqueue(i, ..)` reads
+        // `jobs.job[i]` built in row order by `generate`, and the steps
+        // record is `steps + STEP_RECORD * i` vs `encode`'s
+        // `steps + STEP_RECORD * row`). THEIRS sorted by `group_bytes` as a
+        // packing heuristic in its `place`, where each row's explicit
+        // destination VA made the slot order free; OURS has no such freedom.
+        debug_assert_eq!(self.region_args.len() as u32, self.rows);
+        for (slot, args) in self.region_args.iter().enumerate() {
+            // SAFETY: `self.table` holds at least `self.rows` contiguous `RegionArgs` slots.
+            unsafe { (self.table as *mut kernels::RegionArgs).add(slot).write_unaligned(*args) };
+        }
+    }
+
+    fn place(&mut self, cmd: VkCommandBuffer, vk: &backend::VkBackend) {
+        self.write_table();
         let [low, high] = super::halves(to_gpu_va(self.table));
         let [steps, above] = super::halves(if self.stepped() { self.steps } else { 0 });
         let push = [low, high, self.rows, self.size, steps, above];
@@ -239,13 +255,16 @@ impl Streams {
         done
     }
 
-    fn publish(cmd: VkCommandBuffer) {
+    fn publish(cmd: VkCommandBuffer, has_compact: bool) {
+        let (mut dst_stage, mut dst_access) = Self::post_barrier_masks(has_compact);
+        dst_stage |= backend::VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT;
+        dst_access |= VK_ACCESS_2_INDEX_READ_BIT;
         barriers::emit(
             cmd,
             backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            backend::VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT,
-            backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT,
+            dst_stage,
+            dst_access,
         );
     }
 
@@ -263,7 +282,7 @@ impl Streams {
 
     fn run_step(&mut self, cmd: VkCommandBuffer, vk: &backend::VkBackend, pick: impl Fn(&StreamDraw) -> Option<(VkShaderEXT, bool)>) {
         let push = |first: u32, words: &[u32]| super::push_words(vk, cmd, 4 * first, words);
-        self.encode(
+        let binds = self.encode(
             backend::shader_target().nvk_ir || vk.rdna1() && crate::settings::settings().rdna1_stream_pushes,
             to_gpu_va,
             pick,
@@ -272,14 +291,46 @@ impl Streams {
                 vk.cmd_bind_shaders(cmd, &[backend::VK_SHADER_STAGE_COMPUTE_BIT], &[shader]);
             },
             push,
-            |va| {
-                deferred::emit(vk, cmd, DrawCall::DispatchIndirect { va, stride: 12, count: 1 }, None, None);
+            |va, direct| {
+                let call = if direct != 0 {
+                    DrawCall::Dispatch([direct, 1, 1])
+                } else {
+                    DrawCall::DispatchIndirect { va, stride: 12, count: 1 }
+                };
+                deferred::emit(vk, cmd, call, None, None);
             },
         );
+        STREAM_STATS.binds.fetch_add(binds.actual, std::sync::atomic::Ordering::Relaxed);
+        STREAM_STATS.binds_saved.fetch_add(binds.saved, std::sync::atomic::Ordering::Relaxed);
+    }
+
+
+    fn post_barrier_masks(has_compact: bool) -> (u64, u64) {
+        if has_compact {
+            (
+                backend::VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT
+                    | backend::VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                backend::VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT
+                    | backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+            )
+        } else {
+            (
+                backend::VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+            )
+        }
+    }
+
+    fn place_dst_access(storage: u64, has_compact: bool) -> u64 {
+        backend::VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT
+            | if storage != 0 { backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT } else { 0 }
+            | if has_compact { backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT } else { 0 }
     }
 
     // All dispatches here use the same pipeline layout. Start with a full push on
     // every batch, including when a command buffer or a draw allocation is reused.
+    // Batched draws are side-effect-free and write disjoint stream regions, so sorting
+    // by shader handle cuts redundant shader binds and shrinks push-constant diffs.
     fn encode(
         &mut self,
         compact: bool,
@@ -287,19 +338,34 @@ impl Streams {
         pick: impl Fn(&StreamDraw) -> Option<(VkShaderEXT, bool)>,
         mut bind: impl FnMut(&StreamDraw, VkShaderEXT),
         mut push: impl FnMut(u32, &[u32]),
-        mut dispatch: impl FnMut(u64),
-    ) {
+        mut dispatch: impl FnMut(u64, u32),
+    ) -> StreamBinds {
         use pengvin_shader::spirv::STREAM_BASE;
+        let mut unsorted_binds = 0u64;
+        let mut prev_unsorted = None;
+        for d in &self.draws {
+            if prev_unsorted.replace(d.shader) != Some(d.shader) {
+                unsorted_binds += 1;
+            }
+        }
+        if self.draws.len() > 1 {
+            // Co-sort by (shader, push words) to minimize shader binds and push-constant diffs.
+            self.draws.sort_unstable_by(|a, b| a.shader.cmp(&b.shader).then_with(|| a.words.cmp(&b.words)));
+        }
+        let direct_only = self.direct_only;
+        let mut actual_binds = 0u64;
         let mut bound = None;
         let mut previous = None;
         for draw in &mut self.draws {
             let Some((shader, counted)) = pick(draw) else { continue };
             if bound.replace(shader) != Some(shader) {
                 bind(draw, shader);
+                actual_binds += 1;
             }
             if !compact {
                 push(0, &draw.words);
             }
+            let direct = if direct_only { draw.direct_groups } else { 0 };
             for row in draw.rows.clone() {
                 let va = self.records + kernels::STREAM_RECORD * u64::from(row);
                 let step = kernels::STEP_RECORD * u64::from(row);
@@ -319,11 +385,18 @@ impl Streams {
                 } else {
                     push(0, &draw.words);
                 }
-                dispatch(if counted { self.steps + step } else { va });
+                dispatch(if counted { self.steps + step } else { va }, if counted { 0 } else { direct });
             }
             previous = Some(&draw.words);
         }
+        StreamBinds { actual: actual_binds, saved: unsorted_binds.saturating_sub(actual_binds) }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StreamBinds {
+    actual: u64,
+    saved: u64,
 }
 
 impl Recorded {
@@ -365,7 +438,10 @@ struct Streams {
     size: u32,
     steps: u64,
     reserved: u64,
+    has_compact: bool,
+    direct_only: bool,
     draws: Vec<StreamDraw>,
+    region_args: Vec<kernels::RegionArgs>,
 }
 
 struct StreamDraw {
@@ -375,6 +451,7 @@ struct StreamDraw {
     steps: Option<[VkShaderEXT; 2]>,
     words: [u32; 64],
     rows: std::ops::Range<u32>,
+    direct_groups: u32,
 }
 
 /// The rows batches of one list take for their mesh draws, and the records written for them.
@@ -384,6 +461,7 @@ pub(super) struct StreamRows {
     records: u64,
     used: u32,
     spare: Vec<StreamDraw>,
+    spare_args: Vec<kernels::RegionArgs>,
 }
 
 impl StreamRows {
@@ -393,10 +471,22 @@ impl StreamRows {
         self.used = 0;
     }
 
-    fn recycle(&mut self, mut draws: Vec<StreamDraw>, reuse: bool) {
+    /// Holds four full batches before rolling over, cutting mid-batch slab-wrap flushes.
+    const SLAB_ROWS: u32 = 4 * kernels::REGION_ROWS;
+
+    fn recycle(
+        &mut self,
+        mut draws: Vec<StreamDraw>,
+        mut region_args: Vec<kernels::RegionArgs>,
+        reuse: bool,
+    ) {
         if reuse && draws.capacity() <= kernels::REGION_ROWS as usize {
             draws.clear();
             self.spare = draws;
+        }
+        if reuse && region_args.capacity() <= kernels::REGION_ROWS as usize {
+            region_args.clear();
+            self.spare_args = region_args;
         }
     }
 
@@ -404,15 +494,19 @@ impl StreamRows {
         std::mem::take(&mut self.spare)
     }
 
+    fn take_region_args(&mut self) -> Vec<kernels::RegionArgs> {
+        std::mem::take(&mut self.spare_args)
+    }
+
     const fn left(&self) -> u32 {
-        if self.table == 0 { 0 } else { kernels::REGION_ROWS - self.used }
+        if self.table == 0 { 0 } else { Self::SLAB_ROWS - self.used }
     }
 
     const fn holds(&self, n: u32) -> bool {
         n <= self.left()
     }
 
-    /// `n` rows next to each other and their records; `fresh` gives memory for [`kernels::REGION_ROWS`] of both.
+    /// `n` rows next to each other and their records; `fresh` gives memory for [`Self::SLAB_ROWS`] of both.
     fn take(&mut self, n: u32, fresh: impl FnOnce() -> Option<(u64, u64)>) -> Option<(u64, u64)> {
         if !self.holds(n) {
             let (table, records) = fresh()?;
@@ -425,6 +519,47 @@ impl StreamRows {
         Some((self.table + size_of::<kernels::RegionArgs>() as u64 * row, self.records + kernels::STREAM_RECORD * row))
     }
 }
+
+struct StreamStats {
+    batches: std::sync::atomic::AtomicU64,
+    draws: std::sync::atomic::AtomicU64,
+    rows: std::sync::atomic::AtomicU64,
+    binds: std::sync::atomic::AtomicU64,
+    binds_saved: std::sync::atomic::AtomicU64,
+    fb_memory: std::sync::atomic::AtomicU64,
+    fb_stats: std::sync::atomic::AtomicU64,
+    fb_pred: std::sync::atomic::AtomicU64,
+    fb_limit: std::sync::atomic::AtomicU64,
+    fb_size: std::sync::atomic::AtomicU64,
+    fl_room: std::sync::atomic::AtomicU64,
+    fl_limit: std::sync::atomic::AtomicU64,
+    fl_wrap: std::sync::atomic::AtomicU64,
+    frames: std::sync::atomic::AtomicU64,
+}
+
+impl StreamStats {
+    const fn new() -> Self {
+        use std::sync::atomic::AtomicU64;
+        Self {
+            batches: AtomicU64::new(0),
+            draws: AtomicU64::new(0),
+            rows: AtomicU64::new(0),
+            binds: AtomicU64::new(0),
+            binds_saved: AtomicU64::new(0),
+            fb_memory: AtomicU64::new(0),
+            fb_stats: AtomicU64::new(0),
+            fb_pred: AtomicU64::new(0),
+            fb_limit: AtomicU64::new(0),
+            fb_size: AtomicU64::new(0),
+            fl_room: AtomicU64::new(0),
+            fl_limit: AtomicU64::new(0),
+            fl_wrap: AtomicU64::new(0),
+            frames: AtomicU64::new(0),
+        }
+    }
+}
+
+static STREAM_STATS: StreamStats = StreamStats::new();
 
 /// How many mesh draws one batch may place in the stream, from the room the batches of past frames asked for.
 /// Over three quarters of the stream cuts it to five eighths, before rising demand loses a draw. Too much cuts it to
@@ -509,10 +644,14 @@ pub(super) fn reset_query_pools(pool: &mut AllocatorPool) {
 }
 
 pub(super) fn destroy_query_pools(pool: &mut AllocatorPool) {
+    destroy_query_slabs(&mut pool.query_pools);
+}
+
+pub(super) fn destroy_query_slabs(slabs: &mut Vec<QuerySlab>) {
     let Some(vk) = backend::get() else {
         return;
     };
-    for slab in pool.query_pools.drain(..) {
+    for slab in slabs.drain(..) {
         vk.destroy_query_pool(slab.pool);
     }
 }
@@ -660,6 +799,40 @@ pub(super) fn sync_packed4(
 
 pub(super) fn bytes_of<T>(value: &T) -> &[u8] {
     unsafe { std::slice::from_raw_parts((value as *const T).cast(), size_of::<T>()) }
+}
+
+/// Builds strictly contiguous `(pool, counter, first, last, word_offset)` runs across ended
+/// query segments. Merging non-contiguous slots into one `vkCmdCopyQueryPoolResults(..., WAIT)`
+/// would wait indefinitely on unexecuted gap slots belonging to another command list on the same
+/// allocator or an unended query.
+fn gather_copy_ranges(ended: &[Ended]) -> (Vec<(VkQueryPool, Counter, u32, u32, u64)>, u64) {
+    let mut slots: Vec<(VkQueryPool, u32, Counter)> = ended
+        .iter()
+        .flat_map(|e| e.segments.iter().map(move |&(pool, slot)| (pool, slot, e.counter)))
+        .collect();
+    slots.sort_unstable_by_key(|&(pool, slot, _)| (pool, slot));
+    slots.dedup_by_key(|&mut (pool, slot, _)| (pool, slot));
+
+    let mut ranges: Vec<(VkQueryPool, Counter, u32, u32, u64)> = Vec::new();
+    for (pool, slot, counter) in slots {
+        match ranges.last_mut() {
+            Some(last) if last.0 == pool && last.1 == counter && slot == last.3 + 1 => {
+                last.3 = slot;
+            }
+            _ => ranges.push((pool, counter, slot, slot, 0)),
+        }
+    }
+    let mut words = 0u64;
+    for r in &mut ranges {
+        r.4 = words;
+        words += u64::from(r.3 - r.2 + 1) * r.1.width();
+    }
+    (ranges, words)
+}
+
+fn gather_slot_offset(ranges: &[(VkQueryPool, Counter, u32, u32, u64)], slot: Slot) -> u64 {
+    let r = ranges.iter().find(|r| r.0 == slot.0 && slot.1 >= r.2 && slot.1 <= r.3).unwrap();
+    r.4 + u64::from(slot.1 - r.2) * r.1.width()
 }
 
 impl CommandList {
@@ -1000,27 +1173,8 @@ impl CommandList {
             .map(|e| (e.boxes[0], to_gpu_va(e.destination) | u64::from(e.binary)))
             .collect();
         let ended: Vec<Ended> = ended.into_iter().filter(|e| !whole(e)).collect();
-        let mut ranges: Vec<(VkQueryPool, Counter, u32, u32, u64)> = Vec::new();
-        for e in &ended {
-            for &(pool, slot) in &e.segments {
-                match ranges.iter_mut().find(|r| r.0 == pool) {
-                    Some(r) => {
-                        r.2 = r.2.min(slot);
-                        r.3 = r.3.max(slot);
-                    }
-                    None => ranges.push((pool, e.counter, slot, slot, 0)),
-                }
-            }
-        }
-        let mut words = 0u64;
-        for r in &mut ranges {
-            r.4 = words;
-            words += u64::from(r.3 - r.2 + 1) * r.1.width();
-        }
-        let base = |slot: Slot| -> u64 {
-            let r = ranges.iter().find(|r| r.0 == slot.0).unwrap();
-            r.4 + u64::from(slot.1 - r.2) * r.1.width()
-        };
+        let (ranges, mut words) = gather_copy_ranges(&ended);
+        let base = |slot: Slot| -> u64 { gather_slot_offset(&ranges, slot) };
         let mut parts: Vec<(Run, u64)> = Vec::new();
         let mut lists: Vec<u32> = Vec::new();
         let mut entries: Vec<(u64, usize, u32, u32)> = Vec::new();
@@ -1144,10 +1298,25 @@ impl CommandList {
             self.cmd,
             backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            backend::VK_ACCESS_2_MEMORY_READ_BIT | backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
+            backend::VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
+                | barriers::PRE_RASTERIZATION_STAGE
+                | backend::VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                | backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            backend::VK_ACCESS_2_TRANSFER_READ_BIT
+                | backend::VK_ACCESS_2_TRANSFER_WRITE_BIT
+                | backend::VK_ACCESS_2_SHADER_READ_BIT
+                | backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+                | backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+                | backend::VK_ACCESS_2_UNIFORM_READ_BIT,
+        );
+        let mut dirty = self.dirty_stages;
+        dirty.mark(barriers::DirtyStages::COMPUTE);
+        dirty.update_after_emit(
+            backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
         );
         self.compute_clobbered();
+        self.dirty_stages = dirty;
     }
 
     fn resolve_queries(&mut self, heap: This, kind: u32, start: u32, n: u32, dst: u64) {
@@ -1198,13 +1367,7 @@ impl CommandList {
         if self.planned() {
             self.ask(CARD, Units::COMPUTE, Stale::DATA, (at, at + 8));
         } else {
-            barriers::emit(
-                self.cmd,
-                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
-                backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
-            );
+            barriers::before_records(self.cmd, &mut self.dirty_stages);
         }
         let args = kernels::PredicateArgs {
             source: to_gpu_va(at),
@@ -1232,7 +1395,14 @@ impl CommandList {
             backend::VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT,
             backend::VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT,
         );
+        let mut dirty = self.dirty_stages;
+        dirty.mark(barriers::DirtyStages::COMPUTE);
+        dirty.update_after_emit(
+            backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        );
         self.compute_clobbered();
+        self.dirty_stages = dirty;
         self.predicate = Predicate::new(value);
     }
 
@@ -1240,26 +1410,23 @@ impl CommandList {
         #[cfg(feature = "frame-work")]
         self.witnessed("wait memory", &[u64::from(func), reference, mask], &[(super::witness::Usage::Wait, at, if wide { 8 } else { 4 }, 0)]);
         self.run_batch();
-        if !(2..=7).contains(&func) || at == 0 || self.cmd == 0 {
+        if !valid_memory_wait(at, func, self.cmd != 0) {
             return;
         }
-        match crate::d3d12x::queue::Gate::new(at, func, reference, mask, wide) {
-            Some(gate) if self.try_leading_wait(gate) || self.gate(gate) => return,
-            Some(_) => {}
-            None => {
-                static SEEN: std::sync::Once = std::sync::Once::new();
-                SEEN.call_once(|| tracing::error!(at, func, reference, wide, kind = self.kind, "a memory wait at an unaligned address cannot wait on the CPU: it waits on the GPU, and a page-mapping copy handed while it runs waits for it"));
-            }
+        let cpu = cpu_memory_wait(crate::d3d12x::queue::Gate::new(at, func, reference, mask, wide),
+            |gate| self.try_leading_wait(gate) || self.gate(gate));
+        // Never log a failed CPU gate before the provider route or driver outcome is known.
+        // Preserve the fast CPU path: never touch the Vulkan backend if the CPU gate succeeded.
+        let vk = if cpu == CpuWaitOutcome::Taken { None } else { backend::get() };
+        match memory_wait_route(cpu, vk.map(|vk| vk.ctx.host().provider), wide) {
+            MemoryWaitRoute::Cpu => return,
+            MemoryWaitRoute::Refuse(reason) => refuse_memory_wait(at, func, reference, mask, wide, self.kind, reason),
+            MemoryWaitRoute::Card => {}
         }
         self.seg_work = true;
-        let Some(vk) = backend::get() else {
-            return;
+        let Some(vk) = vk else {
+            refuse_memory_wait(at, func, reference, mask, wide, self.kind, "Vulkan backend unavailable");
         };
-        if !can_wait_memory_on_card(vk.ctx.host().provider, wide) {
-            static SKIPPED: std::sync::Once = std::sync::Once::new();
-            SKIPPED.call_once(|| tracing::error!(at, func, reference, wide, kind = self.kind, "a memory wait the CPU cannot take is skipped: this host cannot wait on memory on the card"));
-            return;
-        }
         let wait = VkUmWaitTagRADV {
             address: to_gpu_va(at),
             reference,
@@ -1268,11 +1435,21 @@ impl CommandList {
             wide: u32::from(wide),
         };
         self.own(*b"WAIT", 0);
-        self.plainly(|list| match vk.ctx.cmd_wait_memory(list.cmd, wait) {
-            Ok(_) => {
+        let kind = self.kind;
+        self.plainly(|list| {
+            finish_card_memory_wait(vk.ctx.cmd_wait_memory(list.cmd, wait), || {
                 crate::d3d12x::sync::gpu_wait(list.cmd);
-            }
-            Err(why) => tracing::error!(%why, at, func, reference, wide, "memory wait not recorded"),
+                // These diagnostics describe a *recorded* fallback only. A failed driver tag must
+                // reach the nonblocking terminal path without waiting for a logger or Once.
+                match cpu {
+                    CpuWaitOutcome::Unaligned => {
+                        static SEEN: std::sync::Once = std::sync::Once::new();
+                        SEEN.call_once(|| tracing::error!(at, func, reference, wide, kind, "a memory wait at an unaligned address cannot wait on the CPU: it waits on the GPU, and a page-mapping copy handed while it runs waits for it"));
+                    }
+                    CpuWaitOutcome::CutUnavailable => tracing::error!(at, func, reference, mask, wide, kind, "a memory wait has no command buffer to continue in: it waits on the GPU"),
+                    CpuWaitOutcome::Taken => {}
+                }
+            }, at, func, reference, mask, wide, kind);
         });
     }
 
@@ -1401,23 +1578,20 @@ impl CommandList {
         self.pen.rest(cmd);
         let mut streams = batch.streams.take();
         if streams.is_some() {
-            // The draws before this one may still read the stream, in this list or in one submitted before it.
-            barriers::emit(
-                cmd,
-                backend::VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
-                backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                backend::VK_ACCESS_2_MEMORY_READ_BIT | backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
-            );
+            barriers::before_streams(cmd, &mut batch.dirty);
         } else {
             barriers::before_records(cmd, &mut batch.dirty);
         }
         self.play_records(cmd, vk, &batch.records, batch.grids);
         let summed = self.sum_tables(vk, cmd);
         batch.grids |= summed;
+        if let Some(streams) = &mut streams {
+            // The materials path reads the same table the regions kernel would write.
+            streams.write_table();
+        }
         let generated = !batch.grids && streams.as_ref().is_some_and(|s| s.generate(self, cmd, vk));
         if !generated {
-            if let Some(streams) = &streams {
+            if let Some(streams) = &mut streams {
                 self.pen.own(cmd, *b"KRNL", Kernel::MeshRegions as u32);
                 streams.place(cmd, vk);
             }
@@ -1425,13 +1599,13 @@ impl CommandList {
             let storage = if batch.grids { STAGE_MESH_SHADER } else { 0 }
                 | if summed { crate::vk::ffi::VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT } else { 0 }
                 | if streams.is_some() { backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT } else { 0 };
+            let has_compact = streams.as_ref().is_some_and(|s| s.has_compact);
             barriers::emit(
                 cmd,
                 backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                 backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                 backend::VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | storage,
-                backend::VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT
-                    | if storage != 0 { backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT } else { 0 },
+                Streams::place_dst_access(storage, has_compact),
             );
         }
         if let Some(mut streams) = streams.take() {
@@ -1441,8 +1615,11 @@ impl CommandList {
                 streams.run_individual(cmd, vk);
             }
             self.pen.rest(cmd);
-            Streams::publish(cmd);
-            self.stream_rows.recycle(streams.draws, !vk.rdna1() || crate::settings::settings().rdna1_reuse_batches);
+            STREAM_STATS.batches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            STREAM_STATS.draws.fetch_add(streams.draws.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            STREAM_STATS.rows.fetch_add(u64::from(streams.rows), std::sync::atomic::Ordering::Relaxed);
+            Streams::publish(cmd, streams.has_compact);
+            self.stream_rows.recycle(streams.draws, streams.region_args, !vk.rdna1() || crate::settings::settings().rdna1_reuse_batches);
         }
         self.pen.rest(cmd);
         let ended = vk.try_end_command_buffer(cmd);
@@ -1460,7 +1637,7 @@ impl CommandList {
             backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
             backend::VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            backend::VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+            Streams::place_dst_access(backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, streams.has_compact),
         );
         vk.descriptors.bind(cmd, backend::VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);
         streams.run_individual(cmd, vk);
@@ -1470,7 +1647,7 @@ impl CommandList {
         if let Some(buffer) = vk.mesh_scratch() {
             uses.add(buffer.device_address, buffer.size, Units::COMPUTE, true);
         }
-        self.stream_rows.recycle(streams.draws, !vk.rdna1() || crate::settings::settings().rdna1_reuse_batches);
+        self.stream_rows.recycle(streams.draws, streams.region_args, !vk.rdna1() || crate::settings::settings().rdna1_reuse_batches);
     }
 
     fn play_records(&mut self, cmd: VkCommandBuffer, vk: &backend::VkBackend, records: &[Recorded], grids: bool) {
@@ -1545,8 +1722,17 @@ impl CommandList {
             backend::VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
             backend::VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
         );
+        let mut dirty = self.dirty_stages;
+        dirty.mark(barriers::DirtyStages::COMPUTE);
+        dirty.update_after_emit(
+            backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        );
         self.compute_clobbered();
         self.stray();
+        if !self.planned() {
+            self.dirty_stages = dirty;
+        }
         true
     }
 
@@ -1577,7 +1763,7 @@ impl CommandList {
     }
 
     pub(super) fn dispatch_records(&mut self, va: u64, stride: u32, max: u32, count_va: u64, kind: Records) -> Option<u64> {
-        let args = record_args(va, count_va, stride, max, 3);
+        let args = record_args(va, count_va, stride, max, 3, 0);
         self.record_rows((Kernel::DispatchRecords, kind), (12 * max as usize, 16), max, Source::of(va, stride, max, count_va), args)
     }
 
@@ -1621,7 +1807,7 @@ impl CommandList {
             return None;
         }
         let bytes = kernels::DRAW_RECORD * u64::from(max);
-        let args = record_args(va, 0, stride, max, words);
+        let args = record_args(va, 0, stride, max, words, 0);
         let from = Source::of(va, stride, max, 0);
         let out = self.record_rows((Kernel::VisibleDraws, kind), (bytes as usize + 4, 16), 32, from, |dst, stats| {
             let mut record = args(dst, stats);
@@ -1635,13 +1821,15 @@ impl CommandList {
         let kind = if words == 4 { Records::Draw } else { Records::Indexed };
         let bytes = kernels::DRAW_RECORD as usize * max as usize;
         let from = Source::of(va, stride, max, count_va);
-        self.record_rows((Kernel::DrawRecords, kind), (bytes, 16), max, from, record_args(va, count_va, stride, max, words))
+        self.record_rows((Kernel::DrawRecords, kind), (bytes, 16), max, from, record_args(va, count_va, stride, max, words, 0))
     }
 
     pub(super) fn stream_records(&mut self, va: u64, stride: u32, max: u32, count_va: u64, capacity: u32, layout: pengvin_shader::spirv::MeshStream) -> Option<u64> {
         let records = max.checked_mul(kernels::MESH_GROUPS.div_ceil(capacity))?;
         let bytes = records as usize * kernels::STREAM_RECORD as usize;
-        let args = record_args(va, count_va, stride, max, capacity | (layout.record_vertices() << 16));
+        // `pad` reaches the shader as `Record.gridRows` (STREAM kernel only): compact prims
+        // start vertexCount at 0 and let the mesh epilogue's atomicUMax raise it.
+        let args = record_args(va, count_va, stride, max, capacity | (layout.record_vertices() << 16), u32::from(layout.compact_prims()));
         self.record_rows((Kernel::MeshStreams, Records::Mesh), (bytes, 256), max, Source::of(va, stride, max, count_va), args)
     }
 
@@ -1655,11 +1843,21 @@ impl CommandList {
         words: &[u32; 64],
         call: DrawCall,
     ) -> Option<(u64, u32)> {
-        if layout.writes_memory() || self.counting_statistics() || self.predicate.open || self.predicate.value != 0 {
+        use std::sync::atomic::Ordering::Relaxed;
+        if layout.writes_memory() {
+            STREAM_STATS.fb_memory.fetch_add(1, Relaxed);
             return None;
         }
-        let limit = BATCH_DRAWS.load(std::sync::atomic::Ordering::Relaxed).min(draws_that_fit(size));
-        let (source, stride, count, max) = match call {
+        if self.counting_statistics() {
+            STREAM_STATS.fb_stats.fetch_add(1, Relaxed);
+            return None;
+        }
+        if self.predicate.open || self.predicate.value != 0 {
+            STREAM_STATS.fb_pred.fetch_add(1, Relaxed);
+            return None;
+        }
+        let limit = BATCH_DRAWS.load(Relaxed).min(draws_that_fit(size));
+        let (source, stride, count, max, direct_groups) = match call {
             DrawCall::Mesh([n, ..]) if n <= kernels::MESH_GROUPS && limit != 0 => {
                 let at = self.transient(12);
                 if at == 0 {
@@ -1667,23 +1865,40 @@ impl CommandList {
                 }
                 // SAFETY: `at` is 12 bytes of the list's upload memory.
                 unsafe { (at as *mut [u32; 3]).write([n, 1, 1]) };
-                (at, 12, 0, 1)
+                (at, 12, 0, 1, n)
             }
             DrawCall::Indirect { range, count, max, .. } if (1..=limit).contains(&max) => {
-                (range.address, range.stride, count.address, max)
+                (range.address, range.stride, count.address, max, 0)
             }
-            _ => return None,
+            _ => {
+                STREAM_STATS.fb_limit.fetch_add(1, Relaxed);
+                return None;
+            }
         };
         let bytes = u64::from(layout.group_bytes());
-        let needed = known_groups(&call) * bytes;
+        let needed = known_groups(&call).checked_mul(bytes)?;
         if bytes == 0 || needed > size {
+            STREAM_STATS.fb_size.fetch_add(1, Relaxed);
             return None;
         }
         let mut reserved = needed;
         self.split_streams();
         if let Some(stream) = self.batch.as_ref().and_then(|b| b.streams.as_ref()) {
-            let end = stream.reserved.next_multiple_of(bytes) + needed;
-            if end > size || stream.rows + max > limit || !self.stream_rows.holds(max) {
+            // Do not inflate `reserved` with alignment padding for indirect draws (`needed == 0`);
+            // rows stay in original order (see `write_table`) and `BatchLimit` bounds indirect demand.
+            let end = if needed == 0 {
+                stream.reserved
+            } else {
+                stream.reserved.checked_next_multiple_of(bytes)?.checked_add(needed)?
+            };
+            if end > size {
+                STREAM_STATS.fl_room.fetch_add(1, Relaxed);
+                self.run_streams();
+            } else if stream.rows + max > limit {
+                STREAM_STATS.fl_limit.fetch_add(1, Relaxed);
+                self.run_streams();
+            } else if !self.stream_rows.holds(max) {
+                STREAM_STATS.fl_wrap.fetch_add(1, Relaxed);
                 self.run_streams();
             } else {
                 reserved = end;
@@ -1695,7 +1910,7 @@ impl CommandList {
         }
         let mut rows = std::mem::take(&mut self.stream_rows);
         let taken = rows.take(max, || {
-            const ROWS: usize = kernels::REGION_ROWS as usize;
+            const ROWS: usize = StreamRows::SLAB_ROWS as usize;
             let table = self.alloc_list_upload(super::Writer::Cpu, ROWS * size_of::<kernels::RegionArgs>(), 16);
             let records = self.gpu_output(ROWS * kernels::STREAM_RECORD as usize);
             (table != 0 && records != 0).then_some((table, records))
@@ -1710,9 +1925,21 @@ impl CommandList {
         }
         // A batch's later draws take the rows right after its first, or it would have run above.
         let streams = self.batch.as_mut()?.streams.get_or_insert_with(|| Streams {
-            table, records, rows: 0, size: size as u32, steps: address + size, reserved: 0, draws: self.stream_rows.take_draws(),
+            table,
+            records,
+            rows: 0,
+            size: size as u32,
+            steps: address + size,
+            reserved: 0,
+            has_compact: false,
+            direct_only: true,
+            draws: self.stream_rows.take_draws(),
+            region_args: self.stream_rows.take_region_args(),
         });
         streams.reserved = reserved;
+        let compact = layout.compact_prims();
+        streams.has_compact |= compact;
+        streams.direct_only &= direct_groups != 0;
         let first = streams.rows;
         streams.rows += max;
         for index in 0..max {
@@ -1725,14 +1952,14 @@ impl CommandList {
                 index,
                 vertices: layout.record_vertices(),
                 group_bytes: layout.group_bytes(),
-                pad: 0,
+                pad: u32::from(compact),
             };
-            // SAFETY: `take` gave this batch its rows next to each other, and `row` is one of them.
-            unsafe { (streams.table as *mut kernels::RegionArgs).add(row as usize).write_unaligned(args) };
+            streams.region_args.push(args);
         }
         let shader = stage.shader();
         if let Some(previous) = streams.draws.last_mut()
             && previous.shader == shader && previous.steps == steps && previous.words == *words
+            && previous.direct_groups == direct_groups
         {
             previous.rows.end = streams.rows;
         } else {
@@ -1743,6 +1970,7 @@ impl CommandList {
                 indirect: stage.indirect().then(|| Arc::clone(stage)),
                 words: *words,
                 rows: first..streams.rows,
+                direct_groups,
             });
         }
         Some((streams.record(first), max))
@@ -1777,7 +2005,7 @@ impl Source {
     }
 }
 
-fn record_args(va: u64, count_va: u64, stride: u32, max: u32, words: u32) -> impl FnOnce(u64, u64) -> kernels::RecordArgs {
+fn record_args(va: u64, count_va: u64, stride: u32, max: u32, words: u32, pad: u32) -> impl FnOnce(u64, u64) -> kernels::RecordArgs {
     move |destination, stats| kernels::RecordArgs {
         source: to_gpu_va(va),
         destination,
@@ -1786,7 +2014,7 @@ fn record_args(va: u64, count_va: u64, stride: u32, max: u32, words: u32) -> imp
         stride,
         max,
         words,
-        pad: 0,
+        pad,
     }
 }
 
@@ -1912,7 +2140,48 @@ pub(crate) fn report_refused() {
         let mib = |units: u32| (u64::from(units) * kernels::WANTED_UNIT) >> 20;
         tracing::warn!("{dropped} mesh groups did not fit the mesh stream and were not drawn: a batch asked for {} MiB of {}, and now holds {} draws", mib(wanted), mib(room), limit.draws);
     }
+    let batch_draws_limit = limit.draws;
     drop(limit);
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        let frames = STREAM_STATS.frames.fetch_add(1, Relaxed) + 1;
+        if frames % 300 == 0 {
+            let batches = STREAM_STATS.batches.swap(0, Relaxed);
+            let draws = STREAM_STATS.draws.swap(0, Relaxed);
+            let rows = STREAM_STATS.rows.swap(0, Relaxed);
+            let binds = STREAM_STATS.binds.swap(0, Relaxed);
+            let binds_saved = STREAM_STATS.binds_saved.swap(0, Relaxed);
+            let fb_memory = STREAM_STATS.fb_memory.swap(0, Relaxed);
+            let fb_stats = STREAM_STATS.fb_stats.swap(0, Relaxed);
+            let fb_pred = STREAM_STATS.fb_pred.swap(0, Relaxed);
+            let fb_limit = STREAM_STATS.fb_limit.swap(0, Relaxed);
+            let fb_size = STREAM_STATS.fb_size.swap(0, Relaxed);
+            let fl_room = STREAM_STATS.fl_room.swap(0, Relaxed);
+            let fl_limit = STREAM_STATS.fl_limit.swap(0, Relaxed);
+            let fl_wrap = STREAM_STATS.fl_wrap.swap(0, Relaxed);
+            if batches != 0 || fb_memory != 0 || fb_stats != 0 || fb_pred != 0 || fb_limit != 0 || fb_size != 0 {
+                tracing::info!(
+                    batches,
+                    draws,
+                    rows,
+                    binds,
+                    binds_saved,
+                    fb_memory,
+                    fb_stats,
+                    fb_pred,
+                    fb_limit,
+                    fb_size,
+                    fl_room,
+                    fl_limit,
+                    fl_wrap,
+                    batch_draws_limit,
+                    wanted_mib = (u64::from(wanted) * kernels::WANTED_UNIT) >> 20,
+                    room_mib = (u64::from(room) * kernels::WANTED_UNIT) >> 20,
+                    "stats: mesh_stream"
+                );
+            }
+        }
+    }
     for (k, (block, was)) in blocks.iter().zip(&before).enumerate() {
         if k >= Records::Draw as usize {
             density(k, block, was);
@@ -2005,6 +2274,316 @@ pub(super) fn record_grid(n: u32, max: u32, parallel: bool, packed: bool) -> [u3
         [groups, 1, shift]
     } else {
         [max.div_ceil(64), n, 0]
+    }
+}
+
+const fn valid_memory_wait(at: u64, func: u32, recording: bool) -> bool {
+    func >= 2 && func <= 7 && at != 0 && recording
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CpuWaitOutcome {
+    Taken,
+    Unaligned,
+    CutUnavailable,
+}
+
+fn cpu_memory_wait(gate: Option<crate::d3d12x::queue::Gate>, take: impl FnOnce(crate::d3d12x::queue::Gate)->bool) -> CpuWaitOutcome {
+    match gate {
+        None => CpuWaitOutcome::Unaligned,
+        Some(gate) if take(gate) => CpuWaitOutcome::Taken,
+        Some(_) => CpuWaitOutcome::CutUnavailable,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemoryWaitRoute {
+    Cpu,
+    Card,
+    Refuse(&'static str),
+}
+
+const fn memory_wait_route(cpu: CpuWaitOutcome, provider: Option<crate::vk::host::ProviderFacts>, wide: bool) -> MemoryWaitRoute {
+    if matches!(cpu,CpuWaitOutcome::Taken) {
+        return MemoryWaitRoute::Cpu;
+    }
+    match provider {
+        Some(provider) if can_wait_memory_on_card(provider, wide) => MemoryWaitRoute::Card,
+        Some(_) => MemoryWaitRoute::Refuse(match cpu {
+            CpuWaitOutcome::Unaligned => "unaligned CPU gate; host lacks required card memory wait",
+            CpuWaitOutcome::CutUnavailable => "CPU gate cut unavailable; host lacks required card memory wait",
+            CpuWaitOutcome::Taken => unreachable!(),
+        }),
+        None => MemoryWaitRoute::Refuse(match cpu {
+            CpuWaitOutcome::Unaligned => "unaligned CPU gate; Vulkan backend unavailable",
+            CpuWaitOutcome::CutUnavailable => "CPU gate cut unavailable; Vulkan backend unavailable",
+            CpuWaitOutcome::Taken => unreachable!(),
+        }),
+    }
+}
+
+/// Only successful driver recording may notify the GPU-wait tracker and continue.
+fn finish_card_memory_wait<E: std::fmt::Display>(recorded: Result<(), E>, notify: impl FnOnce(), at: u64, func: u32, reference: u64, mask: u64, wide: bool, kind: u32) {
+    match recorded {
+        Ok(()) => notify(),
+        Err(why) => refuse_memory_wait(at, func, reference, mask, wide, kind, why),
+    }
+}
+
+/// Open an independent nonblocking writer to the *same* stderr pipe/FIFO. Never use dup/fcntl
+/// F_SETFL: those would change the open-file description shared by other threads/processes.
+/// Do not write to regular files/TTYs here: O_NONBLOCK is not a guaranteed bound for those.
+fn terminal_diagnostic_pipe(path: &std::ffi::CStr) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::{FromRawFd, AsRawFd};
+    // SAFETY: zeroed stat structs are valid outputs; open has no O_CREAT argument. The new fd,
+    // when valid, is independently owned and closes on every return from this helper.
+    unsafe {
+        let mut original:libc::stat=std::mem::zeroed();
+        if libc::fstat(libc::STDERR_FILENO,&mut original)!=0 || original.st_mode&libc::S_IFMT!=libc::S_IFIFO { return None; }
+        let fd=libc::open(path.as_ptr(),libc::O_WRONLY|libc::O_NONBLOCK|libc::O_CLOEXEC|libc::O_NOCTTY);
+        if fd<0 { return None; }
+        let fd=std::os::fd::OwnedFd::from_raw_fd(fd);
+        let mut opened:libc::stat=std::mem::zeroed();
+        if libc::fstat(fd.as_raw_fd(),&mut opened)!=0 || opened.st_mode&libc::S_IFMT!=libc::S_IFIFO ||
+            (original.st_dev,original.st_ino)!=(opened.st_dev,opened.st_ino) { return None; }
+        let flags=libc::fcntl(fd.as_raw_fd(),libc::F_GETFL);
+        if flags<0 || flags&libc::O_NONBLOCK==0 { return None; }
+        Some(fd)
+    }
+}
+
+struct TerminalDiagnostic { bytes:[u8;512], len:usize }
+impl std::fmt::Write for TerminalDiagnostic {
+    fn write_str(&mut self,s:&str)->std::fmt::Result {
+        let n=s.len().min(self.bytes.len()-self.len);
+        self.bytes[self.len..self.len+n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len+=n;
+        Ok(())
+    }
+}
+
+fn emit_terminal_diagnostic(at:u64,func:u32,reference:u64,mask:u64,wide:bool,kind:u32,reason:impl std::fmt::Display) {
+    use std::{fmt::Write,os::fd::AsRawFd};
+    let Some(fd)=terminal_diagnostic_pipe(c"/proc/self/fd/2") else { return; };
+    let mut message=TerminalDiagnostic{bytes:[0;512],len:0};
+    let _=writeln!(message,"PENGVIN_MEMORY_WAIT_UNREPRESENTABLE: at={at:#x} func={func} reference={reference:#x} mask={mask:#x} wide={wide} kind={kind}: {reason}");
+    // A reader may vanish after reopen. Block SIGPIPE only on this terminal thread, avoiding
+    // signal death instead of exit(1). The process terminates immediately after this helper.
+    // SAFETY: valid sigset storage; pthread_sigmask is thread-local. No shared fd flags mutate.
+    unsafe {
+        let mut mask:libc::sigset_t=std::mem::zeroed();
+        if libc::sigemptyset(&mut mask)!=0 || libc::sigaddset(&mut mask,libc::SIGPIPE)!=0 ||
+            libc::pthread_sigmask(libc::SIG_BLOCK,&mask,std::ptr::null_mut())!=0 { return; }
+        // Exactly one <=512 byte nonblocking pipe write, below Linux PIPE_BUF. Full pipe, no
+        // reader, EINTR, or any error: drop the optional diagnostic; never wait/retry.
+        let _=libc::write(fd.as_raw_fd(),message.bytes.as_ptr().cast(),message.len);
+    }
+}
+
+/// WaitMemory has a void guest ABI; dropping its list or returning would allow later Execute/Signal
+/// to pass the unrepresented dependency. Stop rather than inventing a CPU read or GPU spin.
+/// Normal exit joins Vulkan workers (fence watcher, list resetter, image memory), possibly needing
+/// locks held by the recording thread. Skip those handlers and any unsafe/blocking diagnostics.
+#[cold]
+fn refuse_memory_wait(at: u64, func: u32, reference: u64, mask: u64, wide: bool, kind: u32, reason: impl std::fmt::Display) -> ! {
+    emit_terminal_diagnostic(at,func,reference,mask,wide,kind,reason);
+    // SAFETY: _exit terminates the whole process without atexit joins or guest ABI unwind.
+    unsafe { libc::_exit(1) }
+}
+
+#[cfg(test)]
+mod fail_closed_wait_tests {
+    use super::*;
+    use crate::d3d12x::queue::Gate;
+    use crate::vk::host::ProviderFacts;
+
+    fn provider(narrow: bool, wide: bool) -> ProviderFacts {
+        ProviderFacts { memory_waits_on_card:narrow, wide_memory_waits_on_card:wide, rect_lists_on_card:false, quad_mask_on_card:false, shows_device_memory:false }
+    }
+
+    #[test]
+    fn valid_waits_preserve_supported_routes_and_refuse_unrepresentable_dependencies() {
+        for func in 0..=9 {
+            for (at, recording) in [(0,false),(0,true),(0x1000,false),(0x1000,true),(0x1004,true),(0x1002,true)] {
+                assert_eq!(valid_memory_wait(at,func,recording), (2..=7).contains(&func)&&at!=0&&recording);
+            }
+        }
+        let narrow=provider(true,false); // GFX10.1
+        let both=provider(true,true);
+        let neither=provider(false,false);
+        for wide in [false,true] {
+            for at in [0x1000,0x1004,0x1002] {
+                let gate=Gate::new(at,3,1,u64::MAX,wide);
+                assert_eq!(gate.is_some(),at % (if wide {8}else{4})==0);
+                for cpu_taken in [false,true] {
+                    if cpu_taken && gate.is_none() { continue; }
+                    for caps in [None,Some(narrow),Some(both),Some(neither)] {
+                        let mut called=0;
+                        let cpu=cpu_memory_wait(gate, |_| { called+=1; cpu_taken });
+                        assert_eq!(called,usize::from(gate.is_some()));
+                        assert_eq!(cpu,if gate.is_none(){CpuWaitOutcome::Unaligned}else if cpu_taken{CpuWaitOutcome::Taken}else{CpuWaitOutcome::CutUnavailable});
+                        let route=memory_wait_route(cpu,caps,wide);
+                        if cpu_taken {assert_eq!(route,MemoryWaitRoute::Cpu);}
+                        else if caps.is_some_and(|p| if wide {p.wide_memory_waits_on_card}else{p.memory_waits_on_card}) {assert_eq!(route,MemoryWaitRoute::Card);}
+                        else {assert!(matches!(route,MemoryWaitRoute::Refuse(_)));}
+                    }
+                }
+            }
+        }
+    }
+
+
+    #[test]
+    fn card_memory_wait_success_notifies_once() {
+        let mut notified=0;
+        finish_card_memory_wait(Ok::<(),&str>(()),||notified+=1,0x1000,3,1,u64::MAX,false,0);
+        assert_eq!(notified,1);
+    }
+
+    static BLOCKED_WORKER: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
+
+    extern "C" fn join_worker_at_exit() {
+        eprintln!("UNSAFE_ATEXIT_JOIN_ENTERED");
+        if let Some(worker)=BLOCKED_WORKER.lock().unwrap().take() { let _=worker.join(); }
+    }
+
+    #[test]
+    fn terminal_wait_refusal_exits_with_stable_diagnostic() {
+        use std::{io::{Read,Write},os::fd::AsRawFd};
+        const CHILD: &str = "PENGVIN_TEST_UNREPRESENTABLE_MEMORY_WAIT_CHILD";
+        if let Some(mode)=std::env::var_os(CHILD) {
+            let (ready_tx,ready_rx)=std::sync::mpsc::sync_channel(0);
+            let worker=std::thread::spawn(move || {
+                ready_tx.send(()).unwrap();
+                loop { std::thread::park(); }
+            });
+            ready_rx.recv().unwrap();
+            *BLOCKED_WORKER.lock().unwrap()=Some(worker);
+            // SAFETY: static C-ABI callback. Ordinary exit would join the permanently parked worker.
+            assert_eq!(unsafe{libc::atexit(join_worker_at_exit)},0);
+            if mode=="driver" {
+                let cpu=cpu_memory_wait(Gate::new(0x1004,3,0x100,u64::MAX,true), |_| panic!("unaligned gate must not call CPU taker"));
+                assert_eq!(memory_wait_route(cpu,Some(provider(true,true)),true),MemoryWaitRoute::Card);
+                finish_card_memory_wait(Err("injected cmd_wait_memory failure"),||eprintln!("UNSAFE_GPU_WAIT_NOTIFY_OR_FALLBACK_DIAGNOSTIC"),0x1004,3,0x100,u64::MAX,true,0);
+                eprintln!("UNSAFE_EXECUTE_SIGNAL_AFTER_WAIT");
+                std::process::exit(9);
+            }
+            if mode=="saturated" {
+                let flags=unsafe{libc::fcntl(libc::STDERR_FILENO,libc::F_GETFL)};
+                assert!(flags>=0 && flags&libc::O_NONBLOCK==0,"test requires blocking stderr");
+                let fd=terminal_diagnostic_pipe(c"/proc/self/fd/2").expect("independent nonblocking stderr");
+                assert_eq!(unsafe{libc::fcntl(libc::STDERR_FILENO,libc::F_GETFL)},flags);
+                assert!(terminal_diagnostic_pipe(c"/proc/self/nonexistent-stderr").is_none());
+                assert!(terminal_diagnostic_pipe(c"/proc/self/fd/1").is_none(),"must reject wrong pipe identity");
+                let data=[b'x';4096];
+                let mut n=0usize;
+                for size in [4096,1]{
+                    loop{
+                        let written=unsafe{libc::write(fd.as_raw_fd(),data.as_ptr().cast(),size)};
+                        if written<0{
+                            assert_eq!(std::io::Error::last_os_error().raw_os_error(),Some(libc::EAGAIN));
+                            break;
+                        }
+                        assert!(written>0);
+                        n+=written as usize;
+                    }
+                }
+                assert!(n>0);
+                assert_eq!(unsafe{libc::fcntl(libc::STDERR_FILENO,libc::F_GETFL)},flags);
+                println!("FILLED_BLOCKING_STDERR {n}");
+                std::io::stdout().flush().unwrap();
+            }
+            if mode=="closed_reader" {
+                // Parent drops the stderr read end before releasing this barrier.
+                let mut ready=[0u8;1];
+                std::io::stdin().read_exact(&mut ready).unwrap();
+                assert_eq!(ready,[1]);
+                unsafe{libc::signal(libc::SIGPIPE,libc::SIG_DFL);}
+                // Anonymous-pipe reopen may succeed without a reader: the write must then
+                // safely handle EPIPE rather than letting SIGPIPE replace our exit status.
+                println!("CLOSED_READER_READY");std::io::stdout().flush().unwrap();
+            }
+            if matches!(mode.to_str(),Some("unsupported_stderr"|"regular_stderr")) {
+                assert!(terminal_diagnostic_pipe(c"/proc/self/fd/2").is_none());
+                println!("UNSUPPORTED_STDERR_READY");std::io::stdout().flush().unwrap();
+            }
+            let at=if mode=="failed_cut"{0x1000}else{0x1004};
+            let mut called=0;
+            let cpu=cpu_memory_wait(Gate::new(at,3,0x100,u64::MAX,true), |_| {called+=1;false});
+            assert_eq!(called,usize::from(at%8==0));
+            match memory_wait_route(cpu,Some(provider(true,false)),true){
+                MemoryWaitRoute::Refuse(reason)=>refuse_memory_wait(at,3,0x100,u64::MAX,true,0,reason),
+                _=>panic!("unrepresentable predecessor continued"),
+            }
+        }
+        let name=format!("{}::terminal_wait_refusal_exits_with_stable_diagnostic",module_path!().split_once("::").unwrap().1);
+        for mode in ["unsupported","failed_cut","driver","saturated","closed_reader","unsupported_stderr","regular_stderr"] {
+            let start=std::time::Instant::now();
+            let mut cmd=std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact",&name,"--nocapture"]).env(CHILD,mode)
+                .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+            let regular_path=std::env::temp_dir().join(format!("pengvin-wait-stderr-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+            cmd.stderr(if mode=="regular_stderr" {
+                std::process::Stdio::from(std::fs::OpenOptions::new().create_new(true).write(true).open(&regular_path).unwrap())
+            }else if mode=="unsupported_stderr" {std::process::Stdio::null()}else{std::process::Stdio::piped()});
+            let mut child=cmd.spawn().unwrap();
+            if mode=="closed_reader" {
+                drop(child.stderr.take());
+                child.stdin.take().unwrap().write_all(&[1]).unwrap();
+            }
+            loop {
+                if child.try_wait().unwrap().is_some() { break; }
+                if start.elapsed()>std::time::Duration::from_secs(5) {
+                    let _=child.kill(); let _=child.wait();
+                    panic!("terminal wait refusal hung with active worker: {mode}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // In the saturated case this is the FIRST read: no reader consumed pipe bytes before exit.
+            let child=child.wait_with_output().unwrap();
+            assert_eq!(child.status.code(),Some(1),"{mode}");
+            let stderr=String::from_utf8_lossy(&child.stderr);
+            let stdout=String::from_utf8_lossy(&child.stdout);
+            if mode=="regular_stderr" {
+                let redirected=std::fs::read(&regular_path).unwrap();
+                std::fs::remove_file(&regular_path).unwrap();
+                assert!(redirected.is_empty(),"unsafe terminal diagnostic was written to regular file");
+            }
+            if matches!(mode,"unsupported"|"failed_cut"|"driver"){
+                assert_eq!(stderr.matches("PENGVIN_MEMORY_WAIT_UNREPRESENTABLE").count(),1);
+                assert!(stderr.contains(if mode=="failed_cut"{"at=0x1000"}else{"at=0x1004"})&&stderr.contains("wide=true"));
+                assert!(stderr.contains(match mode {"driver"=>"injected cmd_wait_memory failure","failed_cut"=>"CPU gate cut unavailable",_=>"unaligned CPU gate"}));
+                assert!(!stderr.contains("it waits on the GPU"),"terminal predecessor must not log normal fallback");
+            }else{
+                assert_eq!(stderr.matches("PENGVIN_MEMORY_WAIT_UNREPRESENTABLE").count(),0);
+                if mode=="saturated"{
+                    assert!(stdout.contains("FILLED_BLOCKING_STDERR") && !stderr.is_empty() && stderr.bytes().all(|b|b==b'x'));
+                }else if mode=="closed_reader"{assert!(stdout.contains("CLOSED_READER_READY"));}
+                else{assert!(stdout.contains("UNSUPPORTED_STDERR_READY"));}
+            }
+            for marker in ["UNSAFE_ATEXIT_JOIN_ENTERED","UNSAFE_GPU_WAIT_NOTIFY","UNSAFE_EXECUTE_SIGNAL_AFTER_WAIT"]{
+                assert!(!stderr.contains(marker)&&!stdout.contains(marker),"{mode}: {marker}");
+            }
+            eprintln!("{mode}: terminal status=1 elapsed_ms={}",start.elapsed().as_millis());
+        }
+    }
+
+    #[test]
+    fn unsupported_wait_cannot_release_consumer_before_producer() {
+        // An aligned 64-bit gate may fail to cut; an unaligned one cannot be constructed.
+        // In both cases GFX10.1 cannot represent it on the card. Neither may return success.
+        let gfx10_1=provider(true,false);
+        for at in [0x1000,0x1004] {
+            assert!(valid_memory_wait(at,3,true));
+            let mut called=0;
+            let cpu=cpu_memory_wait(Gate::new(at,3,1,u64::MAX,true), |_| { called+=1; false });
+            assert_eq!(called,usize::from(at%8==0));
+            let reason=if at%8==0 {"CPU gate cut unavailable; host lacks required card memory wait"}else{"unaligned CPU gate; host lacks required card memory wait"};
+            assert_eq!(memory_wait_route(cpu,Some(gfx10_1),true),MemoryWaitRoute::Refuse(reason));
+        }
+        // Positive controls: successful CPU gate or supported 32-bit card route.
+        assert_eq!(memory_wait_route(CpuWaitOutcome::Taken,Some(gfx10_1),true),MemoryWaitRoute::Cpu);
+        assert_eq!(memory_wait_route(CpuWaitOutcome::CutUnavailable,Some(gfx10_1),false),MemoryWaitRoute::Card);
     }
 }
 
@@ -2183,7 +2762,7 @@ fn copy_clocks(vk: &backend::VkBackend, cmd: VkCommandBuffer, pending: &[Pending
     barriers::emit(
         cmd,
         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
+        backend::VK_ACCESS_2_NONE,
         backend::VK_PIPELINE_STAGE_2_COPY_BIT,
         backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
     );
@@ -2218,8 +2797,21 @@ fn copy_clocks(vk: &backend::VkBackend, cmd: VkCommandBuffer, pending: &[Pending
         cmd,
         backend::VK_PIPELINE_STAGE_2_COPY_BIT,
         backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        backend::VK_ACCESS_2_MEMORY_READ_BIT | backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
+        backend::VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
+            | backend::VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT
+            | backend::VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT
+            | backend::VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT
+            | barriers::PRE_RASTERIZATION_STAGE
+            | backend::VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+            | backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        backend::VK_ACCESS_2_TRANSFER_READ_BIT
+            | backend::VK_ACCESS_2_TRANSFER_WRITE_BIT
+            | backend::VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT
+            | backend::VK_ACCESS_2_INDEX_READ_BIT
+            | backend::VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT
+            | backend::VK_ACCESS_2_SHADER_READ_BIT
+            | backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+            | backend::VK_ACCESS_2_UNIFORM_READ_BIT,
     );
     super::host_barrier(cmd);
 }
@@ -2395,10 +2987,335 @@ mod batch_limit_tests {
         let mut rows = StreamRows::default();
         let mut tables = 0;
         let mut seen = std::collections::HashSet::new();
-        for _ in 0..4 * REGION_ROWS {
+        for _ in 0..4 * StreamRows::SLAB_ROWS {
             let (table, records) = rows.take(1, || { tables += 1; Some((tables << 32, (tables << 32) + (1 << 31))) }).unwrap();
             assert!(seen.insert(table) && seen.insert(records), "two draws share a row");
         }
         assert_eq!(tables, 4);
+    }
+
+    #[test]
+    fn rows_of_one_draw_never_cross_into_another_table() {
+        let mut rows = StreamRows::default();
+        let first = rows.take(200, || Some((1 << 32, 1 << 33))).unwrap();
+        assert!(!rows.holds(StreamRows::SLAB_ROWS - 199) && rows.holds(StreamRows::SLAB_ROWS - 200));
+        assert_eq!(first, (1 << 32, 1 << 33));
+        assert_eq!(rows.take(StreamRows::SLAB_ROWS - 199, || Some((2 << 32, 2 << 33))), Some((2 << 32, 2 << 33)));
+        assert_eq!(rows.take(REGION_ROWS, || None), None);
+    }
+    #[test]
+    fn gather_queries_skips_unexecuted_gap_slots_in_shared_pool() {
+        use super::{Counter, Ended, VkQueryPool, gather_copy_ranges, gather_slot_offset};
+        let pool: VkQueryPool = 0x7777;
+        let ended = vec![
+            Ended {
+                destination: 0x1000,
+                counter: Counter::Occlusion,
+                binary: false,
+                segments: vec![(pool, 0)],
+                boxes: vec![],
+            },
+            Ended {
+                destination: 0x2000,
+                counter: Counter::Occlusion,
+                binary: false,
+                segments: vec![(pool, 2), (pool, 3)],
+                boxes: vec![],
+            },
+        ];
+        let (ranges, words) = gather_copy_ranges(&ended);
+        assert_eq!(
+            ranges,
+            vec![
+                (pool, Counter::Occlusion, 0, 0, 0),
+                (pool, Counter::Occlusion, 2, 3, 1),
+            ],
+            "gap slot 1 must not be copied with VK_QUERY_RESULT_WAIT_BIT"
+        );
+        assert_eq!(words, 3);
+        assert_eq!(gather_slot_offset(&ranges, (pool, 0)), 0);
+        assert_eq!(gather_slot_offset(&ranges, (pool, 2)), 1);
+        assert_eq!(gather_slot_offset(&ranges, (pool, 3)), 2);
+    }
+
+    #[test]
+    fn gather_queries_deduplicates_overlapping_segments_and_computes_statistics_offsets() {
+        use super::{Counter, Ended, VkQueryPool, gather_copy_ranges, gather_slot_offset};
+        let pool: VkQueryPool = 0x8888;
+        let ended = vec![
+            Ended {
+                destination: 0x3000,
+                counter: Counter::GraphicsStatistics,
+                binary: false,
+                segments: vec![(pool, 4), (pool, 2)],
+                boxes: vec![],
+            },
+            Ended {
+                destination: 0x4000,
+                counter: Counter::GraphicsStatistics,
+                binary: false,
+                segments: vec![(pool, 2), (pool, 0)],
+                boxes: vec![],
+            },
+        ];
+        let (ranges, words) = gather_copy_ranges(&ended);
+        let w = Counter::GraphicsStatistics.width();
+        assert_eq!(
+            ranges,
+            vec![
+                (pool, Counter::GraphicsStatistics, 0, 0, 0),
+                (pool, Counter::GraphicsStatistics, 2, 2, w),
+                (pool, Counter::GraphicsStatistics, 4, 4, 2 * w),
+            ]
+        );
+        assert_eq!(words, 3 * w);
+        assert_eq!(gather_slot_offset(&ranges, (pool, 0)), 0);
+        assert_eq!(gather_slot_offset(&ranges, (pool, 2)), w);
+        assert_eq!(gather_slot_offset(&ranges, (pool, 4)), 2 * w);
+    }
+
+    // Adapted from the deleted `stream_tests.rs` (upstream 0.3.3 moved its tests into
+    // this module and changed `encode`/`StreamDraw`): per-row dispatch bases,
+    // direct dispatch, barrier-mask gating, slab recycling and the gfx-only
+    // barrier predicates. (`kernels/region_tests.rs` was not ported: it drove
+    // THEIRS' SPIR-V-builder `mesh_regions(parallel)`, absent from OURS'
+    // compiled-from-source kernels; see merge report.)
+    #[test]
+    fn direct_only_batch_dispatches_known_group_counts_and_skips_indirect_place_barrier() {
+        use super::{StreamDraw, Streams, kernels};
+        let draw = |shader: u64, rows: std::ops::Range<u32>, direct_groups: u32| StreamDraw {
+            program: 0,
+            indirect: None,
+            shader,
+            steps: None,
+            words: std::array::from_fn(|i| i as u32 + 100),
+            rows,
+            direct_groups,
+        };
+        let mut streams = Streams {
+            table: 0,
+            records: 0x2000,
+            rows: 2,
+            size: 4096,
+            steps: 0,
+            reserved: 0,
+            has_compact: false,
+            direct_only: true,
+            draws: vec![draw(7, 0..1, 12), draw(7, 1..2, 4)],
+            region_args: Vec::new(),
+        };
+        let mut seen = Vec::new();
+        streams.encode(true, |va| va, |d| Some((d.shader, false)), |_, _| {}, |_, _| {}, |va, direct| seen.push((va, direct)));
+        seen.sort_by_key(|&(va, _)| va);
+        assert_eq!(seen, [(0x2000, 12), (0x2000 + kernels::STREAM_RECORD, 4)]);
+        // Mixed direct + indirect batch falls back to indirect for all rows.
+        streams.direct_only = false;
+        seen.clear();
+        streams.encode(true, |va| va, |d| Some((d.shader, false)), |_, _| {}, |_, _| {}, |va, direct| seen.push((va, direct)));
+        assert!(seen.iter().all(|&(_, d)| d == 0));
+    }
+
+    // Ported from the deleted `stream_tests.rs`
+    // (`each_dispatch_sees_its_own_base_and_the_complete_draw_constants`),
+    // adapted to OURS `encode` (pick/bind closures, `StreamDraw::steps`)
+    // and OURS `STREAM_RECORD` (36 bytes, not THEIRS' 28).
+    #[test]
+    fn each_dispatch_sees_its_own_base_and_the_complete_draw_constants() {
+        use super::{StreamDraw, Streams, kernels};
+        use pengvin_shader::spirv::STREAM_BASE;
+        use std::cell::RefCell;
+
+        let draw = |shader: u64, rows: std::ops::Range<u32>| StreamDraw {
+            program: 0,
+            indirect: None,
+            shader,
+            steps: None,
+            words: std::array::from_fn(|i| i as u32 + 100),
+            rows,
+            direct_groups: 0,
+        };
+        // The address crosses a 4 GiB boundary on the second row, then only its low word changes.
+        let mut draws = vec![draw(7, 0..2), draw(7, 2..3), draw(8, 3..4), draw(7, 4..5)];
+        draws[1].words[8] = 900;
+        draws[2].words[63] = 901;
+        let mut streams = Streams {
+            table: 0,
+            records: 0x1000,
+            rows: 5,
+            size: 4096,
+            steps: 0,
+            reserved: 0,
+            has_compact: false,
+            direct_only: false,
+            draws,
+            region_args: Vec::new(),
+        };
+        let expected = [0, 0, 1, 2, 3].map(|i| streams.draws[i].words);
+        for compact in [false, true, true] {
+            let constants = RefCell::new([0u32; 64]);
+            let mut binds = Vec::new();
+            let mut widths = Vec::new();
+            let mut submitted = Vec::new();
+            let stats = streams.encode(
+                compact,
+                |va| va + 0xffff_ffd0 - 0x1000,
+                |draw| Some((draw.shader, false)),
+                |_, shader| binds.push(shader),
+                |first, words| {
+                    let start = first as usize;
+                    constants.borrow_mut()[start..start + words.len()].copy_from_slice(words);
+                    widths.push(words.len());
+                },
+                |va, direct| {
+                    assert_eq!(direct, 0);
+                    submitted.push((va, *constants.borrow()));
+                },
+            );
+            // Sorted by (shader, words): [draws[0], draws[3], draws[1], draws[2]] saves 1 bind
+            // and groups the two identical shader-7 push blocks so draws[3] only pushes STREAM_BASE.
+            assert_eq!(binds, [7, 8]);
+            assert_eq!(stats.actual, 2);
+            assert_eq!(submitted.len(), 5);
+            submitted.sort_by_key(|&(va, _)| va);
+            for (row, ((va, actual), mut want)) in submitted.into_iter().zip(expected).enumerate() {
+                assert_eq!(va, 0x1000 + row as u64 * kernels::STREAM_RECORD);
+                let base = 0xffff_ffd0 + (kernels::STREAM_RECORD - 4) + row as u64 * kernels::STREAM_RECORD;
+                want[STREAM_BASE as usize] = base as u32;
+                want[STREAM_BASE as usize + 1] = (base >> 32) as u32;
+                assert_eq!(actual, want, "row {row}");
+            }
+            if compact {
+                assert_eq!(widths.len(), 5);
+                assert_eq!(widths[0], 64);
+                // Row 1 (same draw) and row 4 (co-sorted identical push words) push only STREAM_BASE.
+                assert!(widths[1] <= 2 && widths[2] <= 2 && widths[3..].iter().all(|&n| n <= 56));
+            } else {
+                assert_eq!(widths, [64, 2, 2, 64, 2, 64, 2, 64, 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn has_compact_gates_indirect_command_and_ssbo_write_barriers() {
+        use super::Streams;
+        use crate::d3d12x::backend::{
+            VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+        };
+        let (ds_off, da_off) = Streams::post_barrier_masks(false);
+        assert_eq!(ds_off, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT);
+        assert_eq!(da_off, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+
+        let (ds_on, da_on) = Streams::post_barrier_masks(true);
+        assert_eq!(ds_on, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT);
+        assert_eq!(da_on, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+
+        let place_off = Streams::place_dst_access(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, false);
+        assert_eq!(place_off & VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, 0);
+        assert_ne!(place_off & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, 0);
+        assert_ne!(place_off & VK_ACCESS_2_SHADER_STORAGE_READ_BIT, 0);
+
+        let place_on = Streams::place_dst_access(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, true);
+        assert_ne!(place_on & VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, 0);
+    }
+
+    #[test]
+    fn recycled_draw_storage_survives_slab_rollover_without_replaying_draws() {
+        use super::{StreamDraw, StreamRows, kernels};
+        let draw = |shader: u64, rows: std::ops::Range<u32>| StreamDraw {
+            program: 0,
+            indirect: None,
+            shader,
+            steps: None,
+            words: [0; 64],
+            rows,
+            direct_groups: 0,
+        };
+        let mut rows = StreamRows::default();
+        let draws = vec![draw(1, 0..1), draw(2, 1..2)];
+        let allocation = draws.as_ptr();
+        rows.recycle(draws, Vec::with_capacity(4), true);
+        assert_eq!(rows.take(kernels::REGION_ROWS, || Some((16, 32))), Some((16, 32)));
+        // Still fits in the 4x slab without rolling over.
+        assert!(rows.holds(1));
+        assert_eq!(
+            rows.take(StreamRows::SLAB_ROWS - kernels::REGION_ROWS, || Some((99, 99))),
+            Some((16 + size_of::<kernels::RegionArgs>() as u64 * u64::from(kernels::REGION_ROWS), 32 + kernels::STREAM_RECORD * u64::from(kernels::REGION_ROWS)))
+        );
+        assert_eq!(rows.take(1, || Some((64, 128))), Some((64, 128)));
+        let draws = rows.take_draws();
+        assert!(draws.is_empty());
+        assert_eq!(draws.as_ptr(), allocation);
+        assert_eq!(rows.take_draws().capacity(), 0);
+        rows.recycle(draws, Vec::new(), false);
+        assert_eq!(rows.take_draws().capacity(), 0);
+        rows.recycle(Vec::with_capacity(kernels::REGION_ROWS as usize + 1), Vec::new(), true);
+        assert_eq!(rows.take_draws().capacity(), 0);
+    }
+
+    #[test]
+    fn gfx_only_barrier_predicates_allow_raster_and_flush_compute_or_buffers() {
+        use crate::d3d12x::barriers::{
+            self, D3d12BarrierGroup, D3d12ResourceBarrier, D3d12TransitionBarrier,
+        };
+        use crate::d3d12x::list::{barrier_groups_gfx_only, barriers_gfx_only};
+
+        let leg = |ty: u32, flags: u32, before: u32, after: u32| D3d12ResourceBarrier {
+            ty,
+            flags,
+            transition: D3d12TransitionBarrier {
+                resource: std::ptr::null_mut(),
+                subresource: u32::MAX,
+                state_before: before,
+                state_after: after,
+            },
+        };
+        assert!(barriers_gfx_only(&[leg(
+            0,
+            0,
+            barriers::STATE_RENDER_TARGET,
+            barriers::STATE_PIXEL_SHADER_RESOURCE
+        )]));
+        assert!(barriers_gfx_only(&[leg(
+            0,
+            0,
+            barriers::STATE_DEPTH_WRITE,
+            barriers::STATE_DEPTH_READ
+        )]));
+        assert!(!barriers_gfx_only(&[leg(0, 1, barriers::STATE_RENDER_TARGET, barriers::STATE_PIXEL_SHADER_RESOURCE)]));
+        assert!(!barriers_gfx_only(&[leg(2, 0, barriers::STATE_RENDER_TARGET, barriers::STATE_PIXEL_SHADER_RESOURCE)]));
+        for bad in [
+            barriers::STATE_COMMON,
+            barriers::STATE_UNORDERED_ACCESS,
+            barriers::STATE_NON_PIXEL_SHADER_RESOURCE,
+            barriers::STATE_INDIRECT_ARGUMENT,
+            barriers::STATE_VERTEX_AND_CBV,
+            barriers::STATE_COPY_DEST,
+            barriers::STATE_COPY_SOURCE,
+        ] {
+            assert!(!barriers_gfx_only(&[leg(0, 0, barriers::STATE_RENDER_TARGET, bad)]), "after={bad:#x}");
+            assert!(!barriers_gfx_only(&[leg(0, 0, bad, barriers::STATE_PIXEL_SHADER_RESOURCE)]), "before={bad:#x}");
+        }
+
+        let make_tex = |sb: u32, sa: u32, ab: u32, aa: u32| {
+            let mut buf = [0u8; barriers::TEXTURE_BARRIER_BYTES];
+            for (i, w) in [sb, sa, ab, aa].into_iter().enumerate() {
+                buf[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
+            buf
+        };
+        let ok = make_tex(0x40, 0x10, 0x8, 0x80); // RT -> PS, RT -> SRV
+        assert!(barrier_groups_gfx_only(&[D3d12BarrierGroup { ty: 1, count: 1, ptr: ok.as_ptr() }]));
+        let bad_sync_none = make_tex(0, 0x10, 0x8000_0000, 0x80);
+        assert!(!barrier_groups_gfx_only(&[D3d12BarrierGroup { ty: 1, count: 1, ptr: bad_sync_none.as_ptr() }]));
+        let bad_cs = make_tex(0x80, 0x10, 0x10, 0x80); // COMPUTE_SHADING / UAV
+        assert!(!barrier_groups_gfx_only(&[D3d12BarrierGroup { ty: 1, count: 1, ptr: bad_cs.as_ptr() }]));
+        let bad_nps = make_tex(0x40, 0x2000, 0x8, 0x80); // NON_PIXEL_SHADING
+        assert!(!barrier_groups_gfx_only(&[D3d12BarrierGroup { ty: 1, count: 1, ptr: bad_nps.as_ptr() }]));
+        let bad_uav = make_tex(0x40, 0x10, 0x10, 0x80); // ACCESS_UNORDERED_ACCESS
+        assert!(!barrier_groups_gfx_only(&[D3d12BarrierGroup { ty: 1, count: 1, ptr: bad_uav.as_ptr() }]));
+        assert!(!barrier_groups_gfx_only(&[D3d12BarrierGroup { ty: 0, count: 1, ptr: ok.as_ptr() }])); // GLOBAL
+        assert!(!barrier_groups_gfx_only(&[D3d12BarrierGroup { ty: 2, count: 1, ptr: ok.as_ptr() }])); // BUFFER
     }
 }

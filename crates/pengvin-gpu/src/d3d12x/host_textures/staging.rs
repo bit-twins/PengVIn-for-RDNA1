@@ -11,9 +11,9 @@ use crate::vk::texture_heap::ranges::{Class, Fit, Key, Place, Ranges};
 
 pub(super) const BLOCK: u64 = 16 << 20;
 pub(super) const GUARD: u64 = 64 << 10;
-pub(super) const SPARE: usize = 4;
+pub(super) const SPARE: usize = 2;
 const AHEAD: [Class; 6] = [Class::Small, Class::Large, Class::Large, Class::Small, Class::Large, Class::Large];
-pub(super) const HELD_FOR: Duration = Duration::from_secs(300);
+pub(super) const HELD_FOR: Duration = Duration::from_secs(30);
 /// Where a range starts: the staging buffer's start keeps the alignment the retiler's reads have at
 /// a title address (`staged::ALIGN`).
 pub(super) const ALIGN: u64 = 256;
@@ -157,6 +157,31 @@ impl Most {
     }
 }
 
+fn keep_blocks(busy: usize, held: usize, pressure_level: u8, gtt_tight: bool) -> usize {
+    match pressure_level {
+        2 => busy,
+        1 if gtt_tight => busy + 1,
+        _ => held.max(busy + SPARE),
+    }
+}
+
+/// [`keep_blocks`] with the `make_ahead` floor applied.
+///
+/// The floor (6/7 blocks, see [`Pool::make_ahead`]) keeps the ahead blocks warm while calm
+/// and under VRAM-only Tight pressure, where host staging costs no GTT. It must not veto
+/// the pressure trim: under Drain, or Tight with GTT pressure, `keep_blocks` already
+/// decides how many blocks may stay and the floor would keep ~96-112 MiB of idle staging
+/// allocated exactly when memory is short. So the floor applies only in the non-trimming
+/// branches of `keep_blocks`.
+fn keep_with_floor(busy: usize, held: usize, pressure_level: u8, gtt_tight: bool, floor: usize) -> usize {
+    let keep = keep_blocks(busy, held, pressure_level, gtt_tight);
+    if pressure_level == 2 || (pressure_level == 1 && gtt_tight) {
+        keep
+    } else {
+        keep.max(floor)
+    }
+}
+
 impl<M> State<M> {
     fn fit(&mut self, size: u64, card: bool) -> Option<Fit> {
         if card && let Some(block) = self.card_block {
@@ -167,6 +192,13 @@ impl<M> State<M> {
     }
 
     fn give(&mut self, place: Place) -> Vec<M> {
+        let gtt_tight = crate::d3d12x::accounts::cached_budget_sample().gtt_deficit() != 0;
+        self.give_under(place, crate::pager_vram::pressure_level(), gtt_tight)
+    }
+
+    /// [`Self::give`] with the pressure inputs explicit, for tests: production reads them
+    /// from the pager budget and the cached budget sample in [`Self::give`].
+    fn give_under(&mut self, place: Place, pressure_level: u8, gtt_tight: bool) -> Vec<M> {
         self.ranges.give(place);
         if self.ranges.is_empty(place.block) {
             let block = self.blocks[place.block]
@@ -177,7 +209,9 @@ impl<M> State<M> {
             self.busy -= 1;
         }
         self.most.note(self.busy, Instant::now());
-        let keep = self.most.held().max(self.busy + SPARE).max(self.floor);
+        // THEIRS pressure-aware trimming, with the `make_ahead` floor applied only
+        // outside the trimming branches (see `keep_with_floor`).
+        let keep = keep_with_floor(self.busy, self.most.held(), pressure_level, gtt_tight, self.floor);
         let mut freed = Vec::new();
         for block in (0..self.blocks.len()).rev() {
             if self.live <= keep {
@@ -436,6 +470,72 @@ mod tests {
 
         fn address(memory: &Bytes) -> u64 {
             Self::mapped(memory) as u64
+        }
+    }
+
+    #[test]
+    fn keep_blocks_trims_idle_spares_only_on_drain_or_gtt_pressure() {
+        // Calm: keep recent peak or busy + SPARE.
+        assert_eq!(keep_blocks(2, 10, 0, false), 10);
+        assert_eq!(keep_blocks(2, 1, 0, false), 2 + SPARE);
+        // VRAM-only Tight with free GTT: keep host staging warm (no GTT churn).
+        assert_eq!(keep_blocks(2, 10, 1, false), 10);
+        assert_eq!(keep_blocks(2, 1, 1, false), 2 + SPARE);
+        // GTT pressure during Tight: trim host spares to busy + 1.
+        assert_eq!(keep_blocks(2, 10, 1, true), 3);
+        assert_eq!(keep_blocks(0, 10, 1, true), 1);
+        // Drain: drop all idle spares regardless of GTT pressure.
+        assert_eq!(keep_blocks(2, 10, 2, false), 2);
+        assert_eq!(keep_blocks(0, 10, 2, false), 0);
+        assert_eq!(keep_blocks(2, 10, 2, true), 2);
+    }
+
+    #[test]
+    fn make_ahead_floor_does_not_veto_drain_or_gtt_tight_trim() {
+        // `make_ahead` sets the floor to 6/7; a floor above `keep_blocks` must not keep
+        // those blocks under the trimming pressures.
+        assert_eq!(keep_with_floor(2, 10, 2, false, 7), 2);
+        assert_eq!(keep_with_floor(0, 10, 2, true, 7), 0);
+        assert_eq!(keep_with_floor(2, 10, 1, true, 7), 3);
+        assert_eq!(keep_with_floor(0, 10, 1, true, 6), 1);
+        // Calm and VRAM-only Tight keep the floor (and the held peak above it).
+        assert_eq!(keep_with_floor(0, 0, 0, false, 7), 7);
+        assert_eq!(keep_with_floor(2, 10, 0, false, 7), 10);
+        assert_eq!(keep_with_floor(0, 0, 1, false, 6), 6);
+        assert_eq!(keep_with_floor(2, 10, 1, false, 7), 10);
+    }
+
+    #[test]
+    fn give_under_pressure_trims_past_the_make_ahead_floor() {
+        // Integration of the floor with the trimming loop in `State::give_under`: six
+        // idle blocks (the `make_ahead` count) under a floor of 7. The block memories are
+        // dummies; `Ranges` tracks the logical block size, so no 16 MiB backing is made.
+        fn state_with_taken_range() -> (State<Bytes>, Place) {
+            let mut state = State {
+                ranges: Ranges::new(BLOCK),
+                blocks: Vec::new(),
+                card_block: None,
+                busy: 0,
+                live: 0,
+                floor: 7,
+                most: Most { now: 0, before: 0, since: Instant::now() },
+            };
+            for _ in 0..6 {
+                state.add(Key { memory_type: 0, class: Class::Large }, Bytes(vec![0u8; 8].into_boxed_slice()), false);
+            }
+            let place = state.ranges.take_in(0, 1024, ALIGN).expect("a range in block 0");
+            state.blocks[0].as_mut().expect("a live block").busy = true;
+            state.busy = 1;
+            state.most.note(state.busy, Instant::now());
+            (state, place)
+        }
+
+        // (pressure_level, gtt_tight, live blocks after giving the range back)
+        for (level, gtt_tight, kept) in [(0, false, 6), (1, false, 6), (1, true, 1), (2, false, 0), (2, true, 0)] {
+            let (mut state, place) = state_with_taken_range();
+            let freed = state.give_under(place, level, gtt_tight);
+            assert_eq!(state.live, kept, "level {level} gtt_tight {gtt_tight}");
+            assert_eq!(freed.len(), 6 - kept, "level {level} gtt_tight {gtt_tight}");
         }
     }
 }

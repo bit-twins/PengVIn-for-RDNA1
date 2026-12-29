@@ -112,7 +112,7 @@ static OFF: MenuChoice = MenuChoice::unset();
 /// Rays of the parts in `mask` (bits of [`Part::bit`]) miss from the next dispatch.
 pub fn set_parts_off(mask: u32) {
     OFF.set(mask);
-    crate::d3d12x::rq_null_tlas::write_parts_off(mask);
+    crate::d3d12x::rq_null_tlas::sync_parts_off();
 }
 
 pub fn parts_off() -> u32 {

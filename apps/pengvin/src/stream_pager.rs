@@ -432,7 +432,7 @@ impl<H: Host> StreamPagerOwner<H> {
     /// Decode the retail map, allocate its complete shape, then publish the
     /// destination fields and first-destination header alias together. `in_ram`: its physical
     /// chunks are ones the card never reads from its own memory (an external allocation's, which
-    /// no placement names and so no card copy fills, or a texture dictionary's, placed `host_only`):
+    /// no placement names and so no card copy fills, or a dictionary/BVH store's, placed `host_only`):
     /// they go to CPU blocks, never in card memory, where the card reads the title's bytes.
     pub(crate) fn allocate(
         &mut self,
@@ -1224,5 +1224,53 @@ mod tests {
         assert_eq!(region(tiny_placed, &owner), 2);
         assert_eq!(owner.release_tiny(&mut budget, tiny), Some(true));
         assert_eq!((made.load(Relaxed), owner.census().breaches), (0, 0));
+    }
+    #[test]
+    fn classified_bvh_requests_override_the_card_backed_budgeted_policy() {
+        let (mut owner, _gate, made) = fenced_owner(3);
+        let mut budget = Budget::default();
+        let region = |at: usize, owner: &StreamPagerOwner<Backing>| (at - owner.arena.start) / GRAIN;
+        let shape = [Chunk::new(PAGE as u64, None)];
+        let virt = owner.alloc_map(&mut budget, &shape).unwrap()[0];
+        for (index, expected) in [
+            (0xB001, Some(external::Store::Bvh)),
+            (0xD001, Some(external::Store::Bvh2)),
+            (0x5001, Some(external::Store::External)),
+            (0x7001, Some(external::Store::Txd)),
+            (0x9001, None),
+        ] {
+            let mut map = placed(0, 2 * PAGE);
+            let routed = external::test_route_single_physical(index, &map);
+            assert_eq!(routed, expected);
+            assert!(owner.allocate(&mut budget, &mut map, routed.is_some(), true));
+            let at = usize::from_le_bytes(map[24..32].try_into().unwrap());
+            if expected.is_some() {
+                assert_eq!(region(at, &owner), region(virt, &owner), "host-only chunks use CPU blocks");
+            } else {
+                assert_eq!(region(at, &owner), 2, "unrelated budgeted physical chunks still use card blocks");
+            }
+            let report = owner.release(&mut budget, &map).unwrap();
+            assert_eq!((report.returned, report.refused.len()), (1, 0));
+        }
+        assert_eq!(owner.census().breaches, 0);
+        // Only the unrelated card-backed hand-out may require a fence: the first four did not.
+        assert!(made.load(std::sync::atomic::Ordering::Relaxed) <= 1);
+    }
+
+    #[test]
+    fn placed_chunks_virtual_chunks_and_ranges_never_share_a_2_mib_region() {
+        let (mut owner, ..) = fenced_owner(3);
+        let mut budget = Budget::default();
+        let region = |at: usize, owner: &StreamPagerOwner<Backing>| (at - owner.arena.start) / GRAIN;
+        let placed = physical(&mut owner, &mut budget);
+        let range = owner.allocate_range(&mut budget, PAGE as u64, |_| {}).unwrap();
+        let shape = [Chunk::new(PAGE as u64, None)];
+        let virt = owner.alloc_map(&mut budget, &shape).unwrap()[0];
+        assert_eq!(region(placed, &owner), 2, "placed chunks pack from the top");
+        assert_ne!(region(range, &owner), region(virt, &owner));
+        assert_ne!(region(range, &owner), 2);
+        assert_eq!(owner.census().regions, [1, 1, 1]);
+        // Too late once anything was handed out.
+        assert!(!owner.keep_kinds_apart(Box::new(|| Box::new(|| true))));
     }
 }

@@ -138,13 +138,7 @@ impl CommandList {
                     self.stray();
                     self.ask(CARD, Units::COMPUTE, ANY, EVERYTHING);
                 } else {
-                    barriers::emit(
-                        self.cmd,
-                        backend::VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                        backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
-                        backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                        backend::VK_ACCESS_2_MEMORY_READ_BIT | backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
-                    );
+                    barriers::before_streams(self.cmd, &mut self.dirty_stages);
                 }
                 self.bind_sets(vk, false);
                 compute[STREAM_FIRST_GROUP as usize] = first;
@@ -172,25 +166,43 @@ impl CommandList {
                 }
                 run(shader.shader(), dispatch);
                 self.quiesce();
+                let mut dirty = self.dirty_stages;
+                dirty.mark(barriers::DirtyStages::COMPUTE);
                 self.rest();
                 self.compute_clobbered();
                 if self.planned() {
                     self.seal_stream(dispatch, memory, layout.writes_memory());
                 } else {
-                    barriers::emit(
-                        self.cmd,
-                        backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | attachments,
-                        backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
-                            | backend::VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
-                            | backend::VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                        backend::VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT | attachments,
-                        backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT
-                            | VK_ACCESS_2_INDEX_READ_BIT
-                            | backend::VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT
-                            | backend::VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
-                            | backend::VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT
-                            | backend::VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                    );
+                    let post_src = backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | attachments;
+                    let post_src_access = backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+                        | backend::VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+                        | backend::VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                    // Keep INDEX_INPUT/INDEX_READ (OURS, unlike THEIRS): `draw_from_stream`
+                    // binds the mesh scratch as the index buffer for indexed draws, so
+                    // the compute-written stream is read at the index-input stage.
+                    // With compact prims the indirect draw's `vertexCount` starts at 0 and
+                    // only the compute epilogue's `atomicUMax` (an SSBO write) raises it, so
+                    // that write must be visible to the draw-indirect read as well — the same
+                    // `DRAW_INDIRECT`/`INDIRECT_COMMAND_READ` pair `Streams::post_barrier_masks`
+                    // adds for a compact batch (`has_compact`) and the planned path gets via
+                    // `Units::FRONT` on the dispatch record.
+                    let post_dst = backend::VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
+                        | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT
+                        | if layout.compact_prims() { backend::VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT } else { 0 }
+                        | attachments;
+                    let post_dst_access = backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+                        | VK_ACCESS_2_INDEX_READ_BIT
+                        | if layout.compact_prims() { backend::VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT } else { 0 }
+                        | backend::VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT
+                        | backend::VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+                        | backend::VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT
+                        | backend::VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                    if let Some((ss, sa, ds, da)) =
+                        dirty.prune_and_update(post_src, post_src_access, post_dst, post_dst_access)
+                    {
+                        barriers::emit(self.cmd, ss, sa, ds, da);
+                    }
+                    self.dirty_stages = dirty;
                 }
                 self.draw_from_stream(vk, pso, quad_mask, (topology, set_topology), &raster, draw);
             }

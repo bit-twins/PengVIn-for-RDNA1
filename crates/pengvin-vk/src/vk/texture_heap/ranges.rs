@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const BLOCK: u64 = 16 << 20;
+pub const BLOCK: u64 = 8 << 20;
 
 pub const SMALL_MOST: u64 = 128 << 10;
 
@@ -253,16 +253,43 @@ impl Ranges {
         size: u64,
         align: u64,
     ) -> Option<Place> {
-        self.blocks.iter_mut().enumerate().find_map(|(block, b)| {
-            if b.retired || b.draining || b.key.memory_type != memory_type {
-                return None;
+        self.pack_any_class_max_gap(memory_type, size, align, u64::MAX)
+    }
+
+    pub(super) fn pack_any_class_max_gap(
+        &mut self,
+        memory_type: u32,
+        size: u64,
+        align: u64,
+        max_gap: u64,
+    ) -> Option<Place> {
+        let align = align.max(1);
+        let mut best: Option<(u64, std::cmp::Reverse<u64>, usize, Gap)> = None;
+        for (block, b) in self.blocks.iter().enumerate() {
+            if b.retired || b.draining || b.key.memory_type != memory_type || self.block - b.used < size {
+                continue;
             }
-            let offset = b.take(size, align.max(1))?;
-            Some(Place {
-                block,
-                offset,
-                size,
-            })
+            let Some(gap) = b.gap(size, align) else {
+                continue;
+            };
+            if gap.len > max_gap {
+                continue;
+            }
+            // Best-fit smallest gap waste, breaking ties by fullest block so sparse blocks drain.
+            let rank = (gap.len - size, std::cmp::Reverse(b.used), block);
+            if best.as_ref().is_none_or(|&(waste, used, idx, _)| rank < (waste, used, idx)) {
+                best = Some((rank.0, rank.1, rank.2, gap));
+                if rank.0 == 0 && b.used + size == self.block {
+                    break;
+                }
+            }
+        }
+        let (_, _, block, gap) = best?;
+        let offset = self.blocks[block].occupy(gap, size);
+        Some(Place {
+            block,
+            offset,
+            size,
         })
     }
 
@@ -583,5 +610,37 @@ mod tests {
         for seed in 1..=4 {
             random_sequence(seed, 4 << 20, 1_000);
         }
+    }
+
+    #[test]
+    fn pack_any_class_picks_best_fit_gap_then_fullest_block_and_keeps_key() {
+        let mut r = Ranges::new(16 << 20);
+        let large_key = Key {
+            memory_type: 0,
+            class: Class::Large,
+        };
+        // Block 0: 4 MiB free tail (12 MiB used).
+        let b0 = r.add_block(large_key);
+        let _ = r.take_in(b0, 12 * 1024 * KIB, 4 * KIB).unwrap();
+        // Block 1: 1 MiB free tail (15 MiB used) -> tightest waste.
+        let b1 = r.add_block(large_key);
+        let _ = r.take_in(b1, 15 * 1024 * KIB, 4 * KIB).unwrap();
+        // Block 2: 1 MiB hole in a 10 MiB-used block -> same waste as b1, but less full.
+        let b2 = r.add_block(large_key);
+        let hole = r.take_in(b2, 1024 * KIB, 4 * KIB).unwrap();
+        let _ = r.take_in(b2, 10 * 1024 * KIB, 4 * KIB).unwrap();
+        r.give(hole);
+
+        // Calm tail cap of 512 KiB rejects all three (all gaps >= 1 MiB).
+        assert_eq!(
+            r.pack_any_class_max_gap(0, 64 * KIB, 4 * KIB, 512 * KIB),
+            None
+        );
+        // Tight tail cap of 2 MiB picks block 1 (1 MiB gap, fullest block: 15 MiB > 10 MiB).
+        let p = r
+            .pack_any_class_max_gap(0, 64 * KIB, 4 * KIB, 2 * 1024 * KIB)
+            .unwrap();
+        assert_eq!(p.block, b1);
+        assert_eq!(r.key(b1), large_key, "block key must stay Large");
     }
 }

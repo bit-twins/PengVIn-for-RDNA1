@@ -966,8 +966,8 @@ impl std::hash::Hash for ShaderOptions {
         {
             state.write(b"mesh-stream-v2");
         }
-        if *stage == ShaderStage::Mesh && pixel_reads.0.is_some() && target.compact_mesh_streams() {
-            state.write(b"pengvin-compact-mesh-stream-v1");
+        if *stage == ShaderStage::Mesh && target.compact_mesh_streams() {
+            state.write(mesh_stream::MESH_STREAM_VERSION);
         }
         std::hash::Hash::hash(stage, state);
         std::hash::Hash::hash(compute_derivative_groups, state);
@@ -1195,6 +1195,14 @@ impl std::hash::Hash for ShaderOptions {
         }
         target.hash_rtz_f32(state);
         target.hash_ray_traversal_primitive_culling(state);
+        if *gfx == HostGfx::Gfx10_1 {
+            state.write(b"pengvin-rdna1-lane-elision-v1");
+            state.write(b"pengvin-rdna1-hoist-checked-images-v1");
+            state.write(b"pengvin-rdna1-ray-nodes-v1");
+            if *stage == ShaderStage::Compute {
+                state.write(b"pengvin-rdna1-typed-vsharp-v1");
+            }
+        }
         if target.rdna1_boxes() {
             if target.rdna1_box_keys {
                 state.write(b"pengvin-rdna1-box-keys-v1");

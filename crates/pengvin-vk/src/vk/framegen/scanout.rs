@@ -134,20 +134,31 @@ fn wait_device(device: VkDevice) -> Option<VkResult> {
 
 fn schedule(ctx: &VkContext, sc: VkSwapchainKHR) -> Option<(u64, u64)> {
     let get = ctx.dev.get_past_presentation_timing_ext?;
-    let mut guard = FEEDBACK.lock().unwrap_or_else(|e| e.into_inner());
-    let f = guard.as_mut().filter(|f| f.swapchain == sc)?;
-    if !f.anchor.timing_enabled {
-        return None;
-    }
-    shown::reports(ctx, get, sc, |kind, id, time| {
-        let out = time.and_then(|t| shown::scanout_ns(ctx, sc, &f.domains, kind, id, t));
-        f.anchor.record_scanout(out.unwrap_or_default());
-    });
-    if f.anchor.call_times.len() >= shown::TIMING_QUEUE as usize {
-        return None;
-    }
-    let now = crate::frame::monotonic_ns();
-    Some((f.id, now + f.anchor.compute_nudge_ns(now)))
+    let (domain, deadline, summary) = {
+        let mut guard = FEEDBACK.lock().unwrap_or_else(|e| e.into_inner());
+        let f = guard.as_mut().filter(|f| f.swapchain == sc)?;
+        if !f.anchor.timing_enabled {
+            return None;
+        }
+        shown::reports(ctx, get, sc, |kind, id, time| {
+            let out = time.and_then(|t| shown::scanout_ns(ctx, sc, &f.domains, kind, id, t));
+            f.anchor.record_scanout(out.unwrap_or_default());
+        });
+        let now = crate::frame::monotonic_ns();
+        if f.anchor.call_times.len() >= shown::TIMING_QUEUE as usize {
+            f.anchor.skipped_queue_full += 1;
+            let summary = f.anchor.take_summary(now);
+            drop(guard);
+            log_anchor_summary(summary);
+            return None;
+        }
+        let nudge = f.anchor.compute_nudge_ns(now);
+        f.anchor.record_nudge(nudge);
+        let summary = f.anchor.take_summary(now);
+        (f.id, now + nudge, summary)
+    };
+    log_anchor_summary(summary);
+    Some((domain, deadline))
 }
 
 unsafe fn present(queue: usize, info: *const c_void) -> Option<i32> {
@@ -197,12 +208,58 @@ unsafe fn present(queue: usize, info: *const c_void) -> Option<i32> {
     Some(res)
 }
 
+struct AnchorSummary {
+    presents: u64,
+    timed_ok: u64,
+    scanouts: u64,
+    nudged: u64,
+    nudge_sum_ns: u64,
+    nudge_max_ns: u64,
+    skipped_queue_full: u64,
+    step_ema_ns: f64,
+    p2s_floor_ns: f64,
+    queue_depth: usize,
+    timing_enabled: bool,
+}
+
+fn log_anchor_summary(summary: Option<AnchorSummary>) {
+    if let Some(s) = summary {
+        let avg_nudge_ms = if s.nudged > 0 {
+            s.nudge_sum_ns as f64 / s.nudged as f64 / 1e6
+        } else {
+            0.0
+        };
+        tracing::info!(
+            presents = s.presents,
+            timed_ok = s.timed_ok,
+            scanouts = s.scanouts,
+            nudged = s.nudged,
+            avg_nudge_ms = format!("{avg_nudge_ms:.2}"),
+            max_nudge_ms = format!("{:.2}", s.nudge_max_ns as f64 / 1e6),
+            skipped_queue_full = s.skipped_queue_full,
+            step_ema_ms = format!("{:.2}", s.step_ema_ns / 1e6),
+            p2s_floor_ms = format!("{:.2}", s.p2s_floor_ns / 1e6),
+            queue_depth = s.queue_depth,
+            timing_enabled = s.timing_enabled,
+            "frame generation: 5s scanout anchor summary"
+        );
+    }
+}
+
 struct PresentAnchor {
     timing_enabled: bool,
     last_out_ns: u64,
     step_ema_ns: f64,
     p2s_floor_ns: f64,
     call_times: VecDeque<u64>,
+    win_start_ns: u64,
+    presents: u64,
+    timed_ok: u64,
+    scanouts: u64,
+    nudged: u64,
+    nudge_sum_ns: u64,
+    nudge_max_ns: u64,
+    skipped_queue_full: u64,
 }
 
 impl PresentAnchor {
@@ -211,6 +268,7 @@ impl PresentAnchor {
     const MAX_NUDGE_NS: u64 = 6_000_000;
     const MIN_NUDGE_NS: u64 = 200_000;
     const MAX_FRESH_GAP_NS: u64 = 50_000_000;
+    const SUMMARY_INTERVAL_NS: u64 = 5_000_000_000;
 
     const fn new() -> Self {
         Self {
@@ -219,7 +277,56 @@ impl PresentAnchor {
             step_ema_ns: 0.0,
             p2s_floor_ns: Self::DEFAULT_P2S_FLOOR_NS,
             call_times: VecDeque::new(),
+            win_start_ns: 0,
+            presents: 0,
+            timed_ok: 0,
+            scanouts: 0,
+            nudged: 0,
+            nudge_sum_ns: 0,
+            nudge_max_ns: 0,
+            skipped_queue_full: 0,
         }
+    }
+
+    fn record_nudge(&mut self, nudge_ns: u64) {
+        self.presents += 1;
+        if nudge_ns > 0 {
+            self.nudged += 1;
+            self.nudge_sum_ns = self.nudge_sum_ns.saturating_add(nudge_ns);
+            self.nudge_max_ns = self.nudge_max_ns.max(nudge_ns);
+        }
+    }
+
+    fn take_summary(&mut self, now_ns: u64) -> Option<AnchorSummary> {
+        if self.win_start_ns == 0 {
+            self.win_start_ns = now_ns;
+            return None;
+        }
+        if now_ns.saturating_sub(self.win_start_ns) < Self::SUMMARY_INTERVAL_NS {
+            return None;
+        }
+        self.win_start_ns = now_ns;
+        let summary = AnchorSummary {
+            presents: self.presents,
+            timed_ok: self.timed_ok,
+            scanouts: self.scanouts,
+            nudged: self.nudged,
+            nudge_sum_ns: self.nudge_sum_ns,
+            nudge_max_ns: self.nudge_max_ns,
+            skipped_queue_full: self.skipped_queue_full,
+            step_ema_ns: self.step_ema_ns,
+            p2s_floor_ns: self.p2s_floor_ns,
+            queue_depth: self.call_times.len(),
+            timing_enabled: self.timing_enabled,
+        };
+        self.presents = 0;
+        self.timed_ok = 0;
+        self.scanouts = 0;
+        self.nudged = 0;
+        self.nudge_sum_ns = 0;
+        self.nudge_max_ns = 0;
+        self.skipped_queue_full = 0;
+        Some(summary)
     }
 
     fn record_present(&mut self, call_ns: u64, recorded: bool) {
@@ -229,6 +336,7 @@ impl PresentAnchor {
             self.timing_enabled = false;
             self.call_times.clear();
         } else if self.timing_enabled {
+            self.timed_ok += 1;
             self.call_times.push_back(call_ns);
         }
     }
@@ -241,6 +349,7 @@ impl PresentAnchor {
         if out_ns == 0 || out_ns <= self.last_out_ns {
             return;
         }
+        self.scanouts += 1;
         if let Some(cns) = call_ns
             && out_ns >= cns
             && out_ns - cns < 100_000_000

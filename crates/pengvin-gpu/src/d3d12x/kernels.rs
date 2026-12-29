@@ -126,6 +126,7 @@ pub(crate) struct PredicateArgs {
 /// One draw of a batch: its record as [`RecordArgs`] has it, the `index`th under the count, and the
 /// [`STREAM_RECORD`] written for it.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct RegionArgs {
     pub source: u64,
     pub destination: u64,

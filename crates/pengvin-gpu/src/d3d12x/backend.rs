@@ -979,14 +979,6 @@ impl VkBackend {
         unsafe { (self.ctx.dev.cmd_write_timestamp2)(cmd, stage, pool, query) };
     }
 
-    #[cfg(test)]
-    pub(crate) fn query_results<const N: usize>(&self, pool: VkQueryPool, first: u32) -> Option<[u64; N]> {
-        let get = self.ctx.dev.get_query_pool_results;
-        let mut out = [0u64; N];
-        let res = unsafe { get(self.device, pool, first, N as u32, size_of_val(&out), out.as_mut_ptr().cast(), 8, VK_QUERY_RESULT_64_BIT) };
-        (res == VK_SUCCESS).then_some(out)
-    }
-
     pub(crate) fn no_target_area(&self) -> (u32, u32) {
         let limits = &self.ctx.properties.limits;
         (limits.max_framebuffer_width.clamp(4096, 16384), limits.max_framebuffer_height.clamp(4096, 16384))
@@ -1297,22 +1289,9 @@ impl VkBackend {
                 waits,
                 first.signals,
             );
-            if let Some(release) = ready {
-                let release = [release];
-                let copy = SubmitBatch::new(prologue_cmds, &merged_waits, &release, card_waits);
-                let mut main = SmallVec::<[SubmitBatch; 4]>::with_capacity(segments.len());
-                main.push(SubmitBatch::new(first.cmds, &[], &merged_signals, &[]));
-                for seg in &segments[1..] {
-                    main.push(SubmitBatch::new(seg.cmds, &[], seg.signals, &[]));
-                }
-                let timing = title.then(|| TitleBatch {
-                    suffix_cmds: around.behind,
-                    ..TitleBatch::new(true, segments.len(), completion, mark)
-                });
-                return self
-                    .send_segments_inner(lane, Some(&copy), &main, ordered_completion, timing, true, around.fence)
-                    .map(|_| true);
-            }
+            // Keep inline prologues merged into a single batch (even when `ready`
+            // is Some) and return `Ok(false)` so `clocks.readable_at` is not published early.
+            let _ = ready;
             let mut main = SmallVec::<[SubmitBatch; 4]>::with_capacity(segments.len());
             main.push(SubmitBatch::new(&merged_cmds, &merged_waits, &merged_signals, card_waits));
             for seg in &segments[1..] {
@@ -1387,7 +1366,10 @@ impl VkBackend {
         fence: VkFence,
     ) -> Result<(), VkResult> {
         let ordered_completion = ordered_completion && !crate::vk::in_order::joins();
-        let (last_batch, head) = segments.split_last().ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
+        let (last_batch, head) = segments.split_last().ok_or_else(|| {
+            super::submit_witness::rejected(lane, crate::vk::ffi::VK_ERROR_INITIALIZATION_FAILED);
+            VK_ERROR_INITIALIZATION_FAILED
+        })?;
         let [last, after] = Self::split_completion(last_batch.view(), ordered_completion)?;
         let mut batches = SmallVec::<[Submission<'_>; 6]>::with_capacity(
             usize::from(prologue.is_some()) + segments.len() + usize::from(ordered_completion),
@@ -1502,6 +1484,7 @@ impl VkBackend {
         fence: VkFence,
     ) -> Result<(), VkResult> {
         let Some(queue_handle) = self.ctx.lanes().get(lane) else {
+            super::submit_witness::rejected(lane,crate::vk::ffi::VK_ERROR_INITIALIZATION_FAILED);
             return Err(crate::vk::ffi::VK_ERROR_INITIALIZATION_FAILED);
         };
         let queue = queue_handle.lock();
@@ -1564,8 +1547,35 @@ impl VkBackend {
         } else {
             submission
         };
+        // Witness the backend pre-deliver slice, including existing prologue/marker
+        // commands. The frame pacer may append its own commands inside `deliver`;
+        // do not claim those are represented here.
+        let pacer = lane == super::sync::GRAPHICS && crate::vk::anti_lag::pacer_active();
+        // Only the lane's known timeline gives a completion point.
+        let witness = if super::submit_witness::enabled() {
+            let sem = super::sync::witness_clock(lane).map(|(sem, _)| sem);
+            let mut point = 0;
+            let mut total = 0u64;
+            for batch in submission {
+                total = total.saturating_add(batch.cmds.len() as u64);
+                for signal in batch.signals {
+                    if Some(signal.semaphore) == sem {
+                        point = point.max(signal.value);
+                    }
+                }
+            }
+            let cmds = submission.iter().enumerate().flat_map(|(batch_index, batch)| {
+                batch.cmds.iter().map(move |info| super::submit_witness::command(info.commandBuffer, batch_index))
+            });
+            super::submit_witness::begin(lane, point, submission.len(), pacer, total, cmds)
+        } else {
+            None
+        };
         let _named = if inline { super::sends::naming_uploads() } else { None };
         let res = queue_handle.deliver(self.ctx, &queue, submission, fence, graphics.then_some(false));
+        if let Some(ticket) = witness {
+            super::submit_witness::finish(ticket, res);
+        }
         if res == VK_SUCCESS {
             if let Some(commands) = super::command_stats::read(self.ctx, batches) {
                 commands.sent();
@@ -1661,18 +1671,13 @@ impl VkBackend {
     }
 
     pub(crate) fn variable_compute(&self) -> Option<StageSubgroups> {
-        if self.host_gfx.gfx10()
-            || !self.shader_target.native_lanes()
-            || self.shader_target.nvidia_shapes
-            || self.subgroup_size_for_stage(VK_SHADER_STAGE_COMPUTE_BIT, false) != Some(32)
-            || self.subgroup_size_for_stage(VK_SHADER_STAGE_COMPUTE_BIT, true) != Some(64)
-        {
-            return None;
-        }
-        Some(StageSubgroups {
-            required_size: None,
-            flags: crate::vk::ffi::VK_SHADER_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT_EXT,
-        })
+        variable_compute_for(
+            self.host_gfx,
+            self.shader_target.native_lanes(),
+            self.shader_target.nvidia_shapes,
+            self.subgroup_size_for_stage(VK_SHADER_STAGE_COMPUTE_BIT, false),
+            self.subgroup_size_for_stage(VK_SHADER_STAGE_COMPUTE_BIT, true),
+        )
     }
 
     pub(crate) fn shader_object_subgroups(&self, stage_bit: u32, wave64: bool) -> StageSubgroups {
@@ -2220,10 +2225,13 @@ impl VkBackend {
         retired: &mut Vec<Arc<crate::vk::NativeImage>>,
         lead: Option<&mut dyn crate::vk::in_order::Lead>,
     ) -> Option<bool> {
-        if planes.is_empty() && timing.is_none() {
+        if super::lost().is_some() || (planes.is_empty() && timing.is_none()) {
             return None;
         }
         let mut guard = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if super::lost().is_some() {
+            return None;
+        }
         let mut attempt = timing.and_then(|(call, hold_ns)| call.begin(hold_ns));
         if planes.is_empty() {
             return None;
@@ -2259,7 +2267,13 @@ impl VkBackend {
                     guard.bound = Some(key);
                 }
                 Err(why) => {
-                    guard.bind_failed(key, &why);
+                    let Some(mut kept) = release_present_on_device_loss(&why, guard, super::claim_failure, |claim| {
+                        super::finish_failure(claim, "VK_ERROR_DEVICE_LOST creating swapchain presenter", true);
+                    }) else {
+                        return None;
+                    };
+                    kept.bind_failed(key, &why);
+                    guard = kept;
                     tracing::warn!(backend = kind, %why, "SwapchainPresenter creation failed");
                 }
             }
@@ -2268,7 +2282,8 @@ impl VkBackend {
             if let Some((w, h)) = pengvin_win32::window::client_size() {
                 presenter.resize(w, h);
             }
-            return match presenter.present_sampled(frame, planes, output, title_frame, &mut attempt, retired, lead) {
+            let result = presenter.present_sampled(frame, planes, output, title_frame, &mut attempt, retired, lead);
+            return match result {
                 Ok(true) => {
                     if let Some(at) = presenter.start_refreshes() {
                         refresh::schedule(at);
@@ -2277,14 +2292,18 @@ impl VkBackend {
                 }
                 Ok(false) => None,
                 Err(why) => {
-                    tracing::warn!(%why, "SwapchainPresenter::present failed");
-                    if surface_lost(&why) {
-                        guard.current = None;
+                    if let Some(mut kept) = release_present_on_device_loss(&why, guard, super::claim_failure, |claim| {
+                        super::finish_failure(claim, "VK_ERROR_DEVICE_LOST presenting swapchain", true);
+                    }) {
+                        tracing::warn!(%why, "SwapchainPresenter::present failed");
+                        if surface_lost(&why) {
+                            kept.current = None;
+                        }
                     }
                     None
                 }
             };
-        }
+                    }
         None
     }
 }
@@ -2294,6 +2313,28 @@ pub(super) enum Program {
     Corrected(Vec<u8>),
     Native(super::native::Module),
 }
+
+// VK_ERROR_DEVICE_LOST is terminal, unlike an ordinary WSI failure. Publish
+// loss while holding the presenter lock so a waiting presentation observes it,
+// then release that lock before invoking the first claimant's diagnostics.
+fn release_present_on_device_loss<G, C>(
+    why: &crate::vk::VkError,
+    guard: G,
+    claim: impl FnOnce() -> Option<C>,
+    report: impl FnOnce(C),
+) -> Option<G> {
+    if matches!(why, crate::vk::VkError::Vulkan(_, crate::vk::ffi::VK_ERROR_DEVICE_LOST)) {
+        let first = claim();
+        drop(guard);
+        if let Some(first) = first {
+            report(first);
+        }
+        None
+    } else {
+        Some(guard)
+    }
+}
+
 
 pub(super) struct Recipe<'a> {
     pub code: std::borrow::Cow<'a, [u8]>,
@@ -2435,6 +2476,27 @@ fn patch_literal_samplers(
             bound(literal, slot);
         }
     }
+}
+
+const fn variable_compute_for(
+    gfx: pengvin_shader::HostGfx,
+    native_lanes: bool,
+    nvidia_shapes: bool,
+    req32: Option<u32>,
+    req64: Option<u32>,
+) -> Option<StageSubgroups> {
+    if matches!(gfx, pengvin_shader::HostGfx::Gfx10_3)
+        || !native_lanes
+        || nvidia_shapes
+        || !matches!(req32, Some(32))
+        || !matches!(req64, Some(64))
+    {
+        return None;
+    }
+    Some(StageSubgroups {
+        required_size: None,
+        flags: crate::vk::ffi::VK_SHADER_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT_EXT,
+    })
 }
 
 const fn compute_stage_flags(
@@ -2735,6 +2797,11 @@ pub(super) fn present_planes(
 ) -> bool {
     use crate::vk::in_order::{self, Lead};
 
+    // A concurrent failing presentation may be collecting diagnostics before
+    // exit_now. Do not start another title presentation during that interval.
+    if super::lost().is_some() {
+        return false;
+    }
     let _presenting = pengvin_probe::span!("present: composed and handed over");
     let _doing = crate::vk::sent::idle::doing(crate::vk::sent::idle::What::Present);
     let _named = super::sends::naming(super::sends::Kind::Present);
@@ -2755,6 +2822,9 @@ pub(super) fn present_planes(
     if let Some(vk) = get() {
         if !in_order::carries() {
             lead.alone();
+        }
+        if super::lost().is_some() {
+            return false;
         }
         clock.mark("submit");
         let mut shown: Vec<_> = planes
@@ -2796,6 +2866,12 @@ pub(super) fn present_planes(
         }
         let ready = lead.ready();
         crate::splash::keep_retired(retired);
+        // present_native reports a lost device before returning. In the time
+        // before the fail-stop callback exits, never probe, screenshot, grab,
+        // or submit the otherwise normal empty retirement batch.
+        if super::lost().is_some() {
+            return false;
+        }
         presented = present_opaque.is_some();
         clock.mark("present");
         if let Ok(point) = ready
@@ -3278,7 +3354,63 @@ const fn should_query_bound_target_requirements(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+#[test]
+    fn presentation_device_loss_publishes_before_unlock_and_reports_once() {
+        use std::cell::Cell;
+        use std::sync::{Mutex, mpsc, atomic::{AtomicI32, AtomicBool, Ordering}};
+        use super::release_present_on_device_loss;
+        use crate::{d3d12x::claim_failure_state, vk::{VkError, ffi::VK_ERROR_DEVICE_LOST}};
+
+        let presenter = Mutex::new(());
+        let lost = AtomicI32::new(0);
+        let guarded = AtomicBool::new(false);
+        let reported = Cell::new(0);
+        let loss = VkError::Vulkan("vkQueuePresentKHR", VK_ERROR_DEVICE_LOST);
+
+        std::thread::scope(|scope| {
+            let locked = presenter.lock().unwrap();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (seen_tx, seen_rx) = mpsc::channel();
+            let presenter_ref = &presenter;
+            let lost_ref = &lost;
+            let guarded_ref = &guarded;
+            scope.spawn(move || {
+                ready_tx.send(()).unwrap();
+                let _guard = presenter_ref.lock().unwrap();
+                seen_tx.send((lost_ref.load(Ordering::Acquire), guarded_ref.load(Ordering::Acquire))).unwrap();
+            });
+            ready_rx.recv().unwrap();
+            let continued = release_present_on_device_loss(&loss, locked, || {
+                assert!(presenter.try_lock().is_err(), "publish while holding presenter lock");
+                claim_failure_state(&lost, &guarded).then_some(())
+            }, |()| {
+                let (hr, guarded) = seen_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+                assert_ne!(hr, 0, "waiting presenter must see terminal state");
+                assert!(guarded, "waiting presenter must see title guard");
+                reported.set(reported.get() + 1);
+            });
+            assert!(continued.is_none());
+        });
+        assert_eq!(reported.get(), 1);
+
+        let duplicate = release_present_on_device_loss(&loss, presenter.lock().unwrap(),
+            || claim_failure_state(&lost, &guarded).then_some(()),
+            |()| panic!("duplicate loss must not run diagnostics"));
+        assert!(duplicate.is_none());
+
+        let ordinary = VkError::Vulkan("vkQueuePresentKHR", -1000001004);
+        let kept = release_present_on_device_loss(
+            &ordinary, presenter.lock().unwrap(),
+            || -> Option<()> { panic!("ordinary WSI errors are not device loss") },
+            |()| panic!("ordinary WSI errors are not device loss"),
+        );
+        assert!(kept.is_some());
+        assert!(presenter.try_lock().is_err(), "ordinary error retains guard");
+        drop(kept);
+        assert!(presenter.try_lock().is_ok());
+    }
+
+        use super::*;
     use crate::vk::host::wave_lanes;
     use pengvin_shader::spirv::Wave64;
 
@@ -3300,6 +3432,24 @@ mod tests {
         assert_eq!(native.required(compute, wave_lanes(false, Wave64::Native)), Some(32));
         assert_eq!(native.required(mesh, 32), None);
         assert_eq!(Subgroups { control: false, ..native }.required(compute, 32), None);
+    }
+
+    #[test]
+    fn variable_compute_allows_gfx10_1_when_subgroups_and_lanes_match() {
+        use crate::vk::ffi::VK_SHADER_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT_EXT;
+        use pengvin_shader::HostGfx::{Gfx10_1, Gfx10_3, Gfx11, Gfx12};
+        let varying = Some(StageSubgroups {
+            required_size: None,
+            flags: VK_SHADER_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT_EXT,
+        });
+        assert_eq!(variable_compute_for(Gfx10_1, true, false, Some(32), Some(64)), varying);
+        assert_eq!(variable_compute_for(Gfx11, true, false, Some(32), Some(64)), varying);
+        assert_eq!(variable_compute_for(Gfx12, true, false, Some(32), Some(64)), varying);
+        assert_eq!(variable_compute_for(Gfx10_3, true, false, Some(32), Some(64)), None);
+        assert_eq!(variable_compute_for(Gfx10_1, false, false, Some(32), Some(64)), None);
+        assert_eq!(variable_compute_for(Gfx10_1, true, true, Some(32), Some(64)), None);
+        assert_eq!(variable_compute_for(Gfx10_1, true, false, Some(32), None), None);
+        assert_eq!(variable_compute_for(Gfx10_1, true, false, None, Some(64)), None);
     }
 
     #[test]

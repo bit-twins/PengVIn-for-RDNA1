@@ -861,6 +861,12 @@ impl<V: Views> ProviderBacking<V> {
     }
 
     pub(crate) fn reclaim_vram(&mut self, now: Instant, most: usize, pressure: Pressure) -> usize {
+        // While VRAM is comfortably Open, keep empty GPU-placed blocks bound in HBM2 instead of
+        // unbinding them after `VRAM_IDLE` (which strands returning `live > 0` blocks in PCIe GTT).
+        // `OnDemand`, `Tight`, and `Drain` still reclaim unused/idle blocks normally.
+        if pressure == Pressure::Open {
+            return 0;
+        }
         let idle: Vec<usize> = self
             .blocks
             .iter()
@@ -2380,6 +2386,110 @@ mod tests {
         assert_eq!(host.map_pages(block(2), 8 * PAGE, true), 8);
         assert_eq!(host.views.vram_calls.len(), 1);
         assert_eq!(host.blocks[&2].kind, Kind::Range);
+    }
+
+    #[test]
+    fn vram_reclaim_unbinds_never_used_at_once_and_emptied_after_idle_and_a_commit_binds_again() {
+        let mut host = vram_backing(Fake::default());
+        let (b1, b2, b3) = (B + GRAIN, B + 2 * GRAIN, B + 3 * GRAIN);
+        assert!(host.commit(block(1), PAGE, Kind::Gpu));
+        assert!(host.commit(block(2), PAGE, Kind::Gpu));
+        assert!(host.decommit(block(1), PAGE));
+        let emptied = Instant::now();
+        // Grown ahead, never used (`used == false`): bound here, on our thread, so loading binds
+        // nothing more there.
+        assert!(host.pregrow(Kind::Gpu));
+        let grown = host.views.vram_calls.len();
+        assert_eq!(grown, 3);
+        // Open never unbinds warm HBM2 blocks, even past VRAM_IDLE (keeps them off the GTT pin trap).
+        assert_eq!(host.reclaim_vram(emptied, 16, Pressure::Open), 0);
+        let later = emptied + VRAM_IDLE + std::time::Duration::from_secs(1);
+        assert_eq!(host.reclaim_vram(later, 16, Pressure::Open), 0);
+        assert!(host.views.bound.contains(&b1), "Open retains empty block in HBM2");
+        assert!(host.views.bound.contains(&b2), "the live block keeps its card memory");
+        assert!(host.views.bound.contains(&b3), "Open retains even the never-used grown block");
+        // Under Tight/OnDemand a never-used block (`!used`) goes at once, with no VRAM_IDLE
+        // wait: block 3 goes now, while block 1 (used, just emptied) is not idle long enough yet.
+        assert_eq!(host.reclaim_vram(emptied, 16, Pressure::OnDemand), 1);
+        assert_eq!(host.views.vram_calls[grown..], [(false, b3)]);
+        assert!(host.views.bound.contains(&b1), "a just-emptied used block waits out VRAM_IDLE");
+        assert!(!host.views.bound.contains(&b3), "the never-used block was reclaimed at once");
+        // Past VRAM_IDLE the emptied used block goes too; the live one never does.
+        assert_eq!(host.reclaim_vram(later, 16, Pressure::OnDemand), 1);
+        assert_eq!(host.views.vram_calls[grown..], [(false, b3), (false, b1)]);
+        assert!(host.views.bound.contains(&b2), "the live block keeps its card memory");
+        assert!(host.views.shows(block(1), GRAIN), "the card reads the block's RAM again");
+        assert_eq!(host.reclaim_vram(later, 16, Pressure::OnDemand), 0, "once");
+        // A placed chunk back there binds it again before its placement's copy.
+        assert!(host.commit(block(1), PAGE, Kind::Gpu));
+        assert_eq!(host.views.vram_calls[grown..], [(false, b3), (false, b1), (true, b1)]);
+        let counts = host.counts();
+        // Block 3 (never used) and block 1 (emptied past VRAM_IDLE) were reclaimed; only block 1
+        // was bound again.
+        assert_eq!((counts.vram_reclaimed, counts.vram_rebound), (2, 1));
+        // `most` caps one pass. Block 3 is already unbound above, so only blocks 1 and 2 remain.
+        assert!(host.decommit(block(1), PAGE));
+        assert!(host.decommit(block(2), PAGE));
+        let later = Instant::now() + VRAM_IDLE + std::time::Duration::from_secs(1);
+        assert_eq!(host.reclaim_vram(later, 1, Pressure::Tight), 1);
+        assert_eq!(host.reclaim_vram(later, 1, Pressure::Tight), 1);
+        assert_eq!(host.reclaim_vram(later, 1, Pressure::Tight), 0);
+        // A block whose card memory would not go is stuck, never tried again.
+        let mut host = vram_backing(Fake { refuse_unbind: true, ..Fake::default() });
+        assert!(host.commit(block(1), PAGE, Kind::Gpu));
+        assert!(host.decommit(block(1), PAGE));
+        let later = Instant::now() + VRAM_IDLE + std::time::Duration::from_secs(1);
+        assert_eq!(host.reclaim_vram(later, 16, Pressure::Tight), 0);
+        assert_eq!(host.counts().vram_unbind_failed, 1);
+        assert_eq!(host.reclaim_vram(later, 16, Pressure::Tight), 0);
+        assert_eq!(host.counts().vram_unbind_failed, 1);
+    }
+
+    #[test]
+    fn vram_reclaim_under_drain_evacuates_live_blocks_of_draining_slab_and_leaves_them_in_ram_until_empty() {
+        let mut host = vram_backing(Fake::default());
+        let (b1, b2, b3) = (B + GRAIN, B + 2 * GRAIN, B + 3 * GRAIN);
+        assert!(host.commit(block(1), PAGE, Kind::Gpu));
+        assert!(host.commit(block(2), PAGE, Kind::Gpu));
+        assert!(host.commit(block(3), PAGE, Kind::Gpu));
+        host.views.drain_blocks = vec![b1, b2];
+
+        let now = Instant::now();
+        // Open and Tight never evict live blocks.
+        assert_eq!(host.reclaim_vram(now, 16, Pressure::Open), 0);
+        assert_eq!(host.reclaim_vram(now, 16, Pressure::Tight), 0);
+
+        // Drain evacuates the draining slab's live blocks, respecting `most`.
+        assert_eq!(host.reclaim_vram(now, 1, Pressure::Drain), 1);
+        assert!(!host.views.bound.contains(&b1));
+        assert!(host.views.bound.contains(&b2));
+        assert_eq!(host.reclaim_vram(now, 16, Pressure::Drain), 1);
+        assert!(!host.views.bound.contains(&b2));
+        assert!(host.views.bound.contains(&b3), "unrelated live block stays in VRAM");
+
+        // Another commit into a live evacuated block stays in RAM (does not rebind while live > 0).
+        assert!(host.commit(block(1) + PAGE, PAGE, Kind::Gpu));
+        assert!(!host.views.bound.contains(&b1));
+
+        // Once all live pages in that block are gone, a fresh commit rebinds it to VRAM.
+        assert!(host.decommit(block(1), PAGE));
+        assert!(host.decommit(block(1) + PAGE, PAGE));
+        assert!(host.commit(block(1), PAGE, Kind::Gpu));
+        assert!(host.views.bound.contains(&b1));
+        assert_eq!(host.counts().vram_rebound, 1);
+    }
+
+    #[test]
+    fn vram_switch_off_binds_nothing_and_shows_only_the_commit() {
+        let mut host = backing(B, WINDOW, Fake::default());
+        assert!(host.commit(block(3) + PAGE, PAGE, Kind::Gpu));
+        assert!(host.pregrow(Kind::Gpu));
+        assert!(host.views.vram_calls.is_empty());
+        assert_eq!(host.views.shown.get(&(B + 3 * GRAIN + PAGE)), Some(&(1, PAGE)));
+        assert_eq!(host.counts().vram_blocks, 0);
+        // Card memory is chosen before any block, and never for one shared window.
+        assert!(!host.place_in_vram());
+        assert!(!backing(A, WINDOW, Fake::default()).place_in_vram());
     }
 
     #[test]

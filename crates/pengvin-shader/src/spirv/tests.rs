@@ -404,6 +404,7 @@ impl crate::gfx10::exec::Host for Bytes<'_> {
 mod denormals;
 mod memory_forms;
 mod merged_seeded;
+mod mesh_stream;
 mod ray_nodes;
 pub(super) mod simt;
 mod typed_norm_loads;
@@ -1128,4 +1129,334 @@ fn regression_computed_slot_non_image_words_give_a_null_t_sharp() {
         }
     }
     assert!(not_null.is_empty(), "{} rows kept the loaded words: {not_null:#?}", not_null.len());
+}
+
+#[test]
+fn rdna1_lane_elision_cache_key_marker_only_keys_gfx10_1() {
+    use std::hash::{Hash, Hasher};
+    #[derive(Default)]
+    struct Bytes(Vec<u8>);
+    impl Hasher for Bytes {
+        fn finish(&self) -> u64 {
+            0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.extend_from_slice(bytes);
+        }
+    }
+    let marker = b"pengvin-rdna1-lane-elision-v1";
+    for gfx in [HostGfx::Gfx10_1, HostGfx::Gfx10_3, HostGfx::Gfx11, HostGfx::Gfx12] {
+        let opts = ShaderOptions {
+            target: Target { gfx, ..Target::default() },
+            ..ShaderOptions::default()
+        };
+        let mut out = Bytes::default();
+        opts.hash(&mut out);
+        assert_eq!(
+            out.0.windows(marker.len()).any(|w| w == marker),
+            gfx == HostGfx::Gfx10_1,
+            "{gfx:?}"
+        );
+    }
+}
+
+#[test]
+fn rdna1_full_compute_waves_init_exec_skips_entry_ballot() {
+    const OUT: u64 = 0x2000_0000;
+    let a = |name: &str, dst: Option<Arg>, src: &[Arg]| {
+        assemble(name, dst, src, Mods::default()).unwrap()
+    };
+    for wave64 in [false, true] {
+        let mut words = Vec::new();
+        words.extend(a("v_mov_b32", Some(Arg::V(1)), &[Arg::Code(126)]));
+        words.extend(a("v_lshlrev_b32", Some(Arg::V(4)), &[Arg::Code(130), Arg::V(0)]));
+        words.extend(a("v_add_nc_u32", Some(Arg::V(4)), &[Arg::Lit(OUT as u32), Arg::V(4)]));
+        words.extend(a("v_mov_b32", Some(Arg::V(5)), &[Arg::Lit((OUT >> 32) as u32)]));
+        words.extend([0xDC70_8000, 0x007D_0000 | (1 << 8) | 4]);
+        words.push(S_ENDPGM);
+        let code = words_to_bytes(&words);
+        let opts = ShaderOptions {
+            stage: ShaderStage::Compute,
+            wave64,
+            vgprs: 16,
+            workgroup_size: [64, 1, 1],
+            target: Target { gfx: HostGfx::Gfx10_1, ..Target::default() },
+            strip_custom_ext_for_validation: true,
+            ..ShaderOptions::default()
+        };
+        let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
+        assert_spirv_valid(&compiled.as_bytes());
+        assert_eq!(
+            count_op(&compiled.words, OP_GROUP_NON_UNIFORM_BALLOT),
+            0,
+            "wave64={wave64}: full_compute_waves init_exec must skip entry ballot on Gfx10_1"
+        );
+        let mut mem = HashMap::new();
+        simt::run_workgroup(&compiled.words, 64, &mut mem);
+        for lane in 0..64u32 {
+            assert_eq!(mem[&(OUT + 4 * u64::from(lane))], u32::MAX, "wave64={wave64} lane={lane}");
+        }
+    }
+}
+
+#[test]
+fn rdna1_mbcnt_lo_hi_collapses_and_matches_gfx10_3() {
+    const OUT: u64 = 0x2000_0000;
+    let a = |name: &str, dst: Option<Arg>, src: &[Arg]| {
+        assemble(name, dst, src, Mods::default()).unwrap()
+    };
+    let mut words = Vec::new();
+    words.extend(a("v_mbcnt_lo_u32_b32", Some(Arg::V(1)), &[Arg::Code(193), Arg::Lit(7)]));
+    words.extend(a("v_mbcnt_hi_u32_b32", Some(Arg::V(1)), &[Arg::Code(193), Arg::V(1)]));
+    words.extend(a("v_lshlrev_b32", Some(Arg::V(4)), &[Arg::Code(130), Arg::V(0)]));
+    words.extend(a("v_add_nc_u32", Some(Arg::V(4)), &[Arg::Lit(OUT as u32), Arg::V(4)]));
+    words.extend(a("v_mov_b32", Some(Arg::V(5)), &[Arg::Lit((OUT >> 32) as u32)]));
+    words.extend([0xDC70_8000, 0x007D_0000 | (1 << 8) | 4]);
+    words.push(S_ENDPGM);
+    let code = words_to_bytes(&words);
+    for wave64 in [false, true] {
+        let opts_for = |gfx: HostGfx| ShaderOptions {
+            stage: ShaderStage::Compute,
+            wave64,
+            vgprs: 16,
+            workgroup_size: [64, 1, 1],
+            target: Target { gfx, ..Target::default() },
+            strip_custom_ext_for_validation: true,
+            ..ShaderOptions::default()
+        };
+        let r1 = translate_gfx10_to_spirv(&code, &opts_for(HostGfx::Gfx10_1)).unwrap();
+        let r2 = translate_gfx10_to_spirv(&code, &opts_for(HostGfx::Gfx10_3)).unwrap();
+        assert_spirv_valid(&r1.as_bytes());
+        assert!(
+            !glsl_ops(&r1.words).contains(&GLSL_U_MIN),
+            "wave64={wave64}: mbcnt_lo+hi must collapse without UMin on Gfx10_1"
+        );
+        assert!(
+            glsl_ops(&r2.words).iter().filter(|&&op| op == GLSL_U_MIN).count() <= usize::from(!wave64),
+            "wave64={wave64}: unexpected UMin on Gfx10_3 control: {:?}",
+            glsl_ops(&r2.words)
+        );
+        let mut mem = HashMap::new();
+        simt::run_workgroup(&r1.words, if wave64 { 64 } else { 32 }, &mut mem);
+        let lanes = if wave64 { 64u32 } else { 32u32 };
+        for lane in 0..lanes {
+            // `simt::run_workgroup` executes 32-lane subgroups, so `SubgroupLocalInvocationId` wraps at 32.
+            assert_eq!(
+                mem[&(OUT + 4 * u64::from(lane))],
+                7 + (lane % 32),
+                "wave64={wave64} lane={lane}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rdna1_wave64_bit_search_uses_ballot_find() {
+    let a = |name: &str, dst: Option<Arg>, src: &[Arg]| {
+        assemble(name, dst, src, Mods::default()).unwrap()
+    };
+    for name in ["s_ff1_i32_b64", "s_ff0_i32_b64", "s_flbit_i32_b64"] {
+        let mut words = a(name, Some(Arg::S(4)), &[Arg::S(2)]);
+        words.push(S_ENDPGM);
+        let code = words_to_bytes(&words);
+        let opts = ShaderOptions {
+            stage: ShaderStage::Compute,
+            wave64: true,
+            workgroup_size: [64, 1, 1],
+            target: Target { gfx: HostGfx::Gfx10_1, wave64: super::Wave64::Native, ..Target::default() },
+            strip_custom_ext_for_validation: true,
+            ..ShaderOptions::default()
+        };
+        let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
+        assert_spirv_valid(&compiled.as_bytes());
+        let finds = spirv_insts(&compiled.words)
+            .iter()
+            .filter(|(op, _)| {
+                matches!(
+                    *op,
+                    OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB | OP_GROUP_NON_UNIFORM_BALLOT_FIND_MSB
+                )
+            })
+            .count();
+        assert_eq!(finds, 1, "{name}");
+    }
+}
+
+#[test]
+fn rdna1_native_readfirstlane_uses_broadcast_first() {
+    let a = |name: &str, dst: Option<Arg>, src: &[Arg]| {
+        assemble(name, dst, src, Mods::default()).unwrap()
+    };
+    let mut words = a("v_readfirstlane_b32", Some(Arg::S(4)), &[Arg::V(0)]);
+    words.push(S_ENDPGM);
+    let code = words_to_bytes(&words);
+    let opts = ShaderOptions {
+        stage: ShaderStage::Compute,
+        wave64: false,
+        vgprs: 8,
+        workgroup_size: [64, 1, 1],
+        target: Target { gfx: HostGfx::Gfx10_1, ..Target::default() },
+        strip_custom_ext_for_validation: true,
+        ..ShaderOptions::default()
+    };
+    let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
+    assert_spirv_valid(&compiled.as_bytes());
+    assert_eq!(
+        count_op(&compiled.words, OP_GROUP_NON_UNIFORM_BROADCAST_FIRST),
+        1,
+        "Gfx10_1 Wave32 exec_all v_readfirstlane_b32 should emit BroadcastFirst"
+    );
+}
+
+#[test]
+fn rdna1_amd_lane_elision_matches_gfx10_3() {
+    let a = |name: &str, dst: Option<Arg>, src: &[Arg]| {
+        assemble(name, dst, src, Mods::default()).unwrap()
+    };
+    // Divergent v_cmp followed by SALU mask op should behave identically on Gfx10_1 and Gfx10_3.
+    let mut words = Vec::new();
+    words.extend(a("v_cmp_gt_u32", None, &[Arg::Code(129), Arg::V(0)]));
+    words.extend(a("s_and_saveexec_b32", Some(Arg::S(4)), &[Arg::S(106)]));
+    words.extend(a("v_mov_b32", Some(Arg::V(1)), &[Arg::Code(129)]));
+    words.extend(a("s_mov_b32", Some(Arg::S(126)), &[Arg::S(4)]));
+    words.push(S_ENDPGM);
+    let code = words_to_bytes(&words);
+    let opts_for = |gfx: HostGfx| ShaderOptions {
+        stage: ShaderStage::Compute,
+        wave64: false,
+        vgprs: 8,
+        workgroup_size: [64, 1, 1],
+        target: Target { gfx, ..Target::default() },
+        strip_custom_ext_for_validation: true,
+        ..ShaderOptions::default()
+    };
+    let r1 = translate_gfx10_to_spirv(&code, &opts_for(HostGfx::Gfx10_1)).unwrap();
+    let r2 = translate_gfx10_to_spirv(&code, &opts_for(HostGfx::Gfx10_3)).unwrap();
+    assert_spirv_valid(&r1.as_bytes());
+    let b1 = count_op(&r1.words, OP_GROUP_NON_UNIFORM_BALLOT);
+    let b2 = count_op(&r2.words, OP_GROUP_NON_UNIFORM_BALLOT);
+    assert_eq!(b1, 1, "Gfx10_1 elides entry ballot under full_compute_waves (vcc ballot kept)");
+    assert_eq!(b2, 2, "control: Gfx10_3 pays entry ballot + vcc ballot (b1={b1}, b2={b2})");
+}
+
+#[test]
+fn rdna1_typed_vsharp_cache_key_marker_only_keys_gfx10_1_compute() {
+    use std::hash::{Hash, Hasher};
+    #[derive(Default)]
+    struct Bytes(Vec<u8>);
+    impl Hasher for Bytes {
+        fn finish(&self) -> u64 {
+            0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.extend_from_slice(bytes);
+        }
+    }
+    let marker = b"pengvin-rdna1-typed-vsharp-v1";
+    for gfx in [HostGfx::Gfx10_1, HostGfx::Gfx10_3] {
+        for stage in [ShaderStage::Compute, ShaderStage::Pixel] {
+            let opts = ShaderOptions {
+                stage,
+                target: Target { gfx, ..Target::default() },
+                ..ShaderOptions::default()
+            };
+            let mut out = Bytes::default();
+            opts.hash(&mut out);
+            assert_eq!(
+                out.0.windows(marker.len()).any(|w| w == marker),
+                gfx == HostGfx::Gfx10_1 && stage == ShaderStage::Compute,
+                "{gfx:?} {stage:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rdna1_selector_table_matches_gfx10_3_for_dynamic_typed_load() {
+    let mut words = vec![
+        0xE800_1000, // tbuffer_load_format_x v1, v0, s[0:3], 0 idxen
+        0x8000_0100,
+        S_ENDPGM,
+    ];
+    let code = words_to_bytes(&words);
+    let opts_for = |gfx: HostGfx| ShaderOptions {
+        stage: ShaderStage::Compute,
+        wave64: false,
+        vgprs: 8,
+        user_sgpr_count: 4,
+        workgroup_size: [64, 1, 1],
+        target: Target { gfx, ..Target::default() },
+        strip_custom_ext_for_validation: true,
+        ..ShaderOptions::default()
+    };
+    let r1 = translate_gfx10_to_spirv(&code, &opts_for(HostGfx::Gfx10_1)).unwrap();
+    let r2 = translate_gfx10_to_spirv(&code, &opts_for(HostGfx::Gfx10_3)).unwrap();
+    assert_spirv_valid(&r1.as_bytes());
+    let _ = &mut words;
+    // With selector_table enabled on Gfx10_1, non-full-wave/raw-descriptor counts match Gfx10_3.
+    let selects = |w: &[u32]| count_op(w, 169); // OP_SELECT
+    assert_eq!(selects(&r1.words), selects(&r2.words), "selector_table OpSelect count");
+}
+
+#[test]
+fn rdna1_hoist_checked_images_checks_once_and_keys_gfx10_1() {
+    use std::hash::{Hash, Hasher};
+    #[derive(Default)]
+    struct Bytes(Vec<u8>);
+    impl Hasher for Bytes {
+        fn finish(&self) -> u64 {
+            0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.extend_from_slice(bytes);
+        }
+    }
+    let marker = b"pengvin-rdna1-hoist-checked-images-v1";
+    for gfx in [HostGfx::Gfx10_1, HostGfx::Gfx10_3] {
+        let opts = ShaderOptions {
+            target: Target { gfx, ..Target::default() },
+            ..ShaderOptions::default()
+        };
+        let mut out = Bytes::default();
+        opts.hash(&mut out);
+        assert_eq!(
+            out.0.windows(marker.len()).any(|w| w == marker),
+            gfx == HostGfx::Gfx10_1,
+            "{gfx:?}"
+        );
+    }
+
+    // One runtime `s_load_dwordx8 s[16:23]` feeding 3 `image_sample` ops across blocks must emit
+    // the null-T# check (`OP_U_GREATER_THAN_EQUAL` + 8x `OP_SELECT`) only once (at the load).
+    let code_words = [
+        slot_load(8, 2, 0),
+        vec![SLOT_WAIT, 0xBF82_0000],
+        slot_image(16),
+        vec![0xBF82_0000],
+        slot_image(16),
+        slot_image(16),
+        vec![S_ENDPGM],
+    ]
+    .concat();
+    let code = words_to_bytes(&code_words);
+    let opts = ShaderOptions {
+        stage: ShaderStage::Pixel,
+        wave64: false,
+        vgprs: 16,
+        user_sgpr_count: 16,
+        target: Target { gfx: HostGfx::Gfx10_1, ..Target::default() },
+        strip_custom_ext_for_validation: true,
+        ..ShaderOptions::default()
+    };
+    let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
+    assert_spirv_valid(&compiled.as_bytes());
+    assert_eq!(count_op(&compiled.words, OP_U_GREATER_THAN_EQUAL), 1, "expected 1 OP_U_GREATER_THAN_EQUAL (hoisted)");
+    assert_eq!(count_op(&compiled.words, OP_SELECT), 8, "expected 8 OP_SELECT (hoisted once, not 24)");
+
+    // Runtime check: non-image T# still zeroes all 8 words, valid image T# passes through intact.
+    for (seed, ty, expect_null) in [(61, 3, true), (62, 12, false)] {
+        let w = computed_slot_words(seed, ty);
+        let (got, _) = computed_slot_flow(HostGfx::Gfx10_1, &code_words, 5, 0, &w, &[]);
+        assert_eq!(got, if expect_null { [0; 8] } else { w }, "seed={seed} ty={ty}");
+    }
 }

@@ -595,6 +595,20 @@ fn record_zeros(vk: &backend::VkBackend, cmd: VkCommandBuffer, inits: &[ImageIni
     }
 }
 
+/// Metadata-only access for the optional submit witness; never waits for OPEN.
+pub(super) fn witness_recording(cmd: VkCommandBuffer) -> Option<(u64, u64)> {
+    let shard = LISTS[list_shard_index(cmd)].0.try_lock().ok()?;
+    let o = shard.get(&cmd).filter(|o| o.turn != 0 && o.closed != RECORDING)?;
+    Some((o.turn, o.closed))
+}
+
+/// Existing cached timeline only. Does not initialize clocks or query Vulkan.
+pub(super) fn witness_clock(lane: usize) -> Option<(VkSemaphore, u64)> {
+    let vk = backend::initialized()?;
+    let clock = vk.clocks.lanes.get(lane)?;
+    Some((clock.sem, clock.completed.load(Ordering::Acquire)))
+}
+
 pub(crate) fn opened(cmd: VkCommandBuffer) -> u64 {
     opened_in(cmd, None)
 }
@@ -1885,6 +1899,27 @@ fn image_barriers(inits: &[ImageInit]) -> Vec<VkImageMemoryBarrier2> {
         .collect()
 }
 
+/// A suspend marker inspects accepted points in already initialized clocks.
+/// Present uses the graphics lane; DMA can submit a dependent retile to the
+/// prologue lane. Urgent retiles have a separate accepted clock. Never
+/// initialize Vulkan or read a merely claimed point while holding ORDER.
+pub(crate) fn existing_suspend_points(lane: usize) -> Option<[(VkSemaphore, u64); 4]> {
+    // OURS has no standalone `CLOCKS` static: the clocks live in the backend.
+    // `initialized()` only reads the cached backend, unlike `backend::get()`
+    // (via `clocks()`), so this never initializes Vulkan under ORDER.
+    let vk = backend::initialized()?;
+    let clocks = &vk.clocks;
+    let clock = clocks.lanes.get(lane)?;
+    let graphics = clocks.lanes.get(GRAPHICS)?;
+    let urgent = vk.kept_lane().and_then(|l| Some((clocks.lanes.get(l)?.sem, LAST[l].load(Ordering::Acquire))));
+    Some([
+        (clock.sem, LAST[lane].load(Ordering::Acquire)),
+        (graphics.sem, LAST[GRAPHICS].load(Ordering::Acquire)),
+        (clocks.prologue_sem, PROLOGUE_LAST.load(Ordering::Acquire)),
+        urgent.unwrap_or((0, 0)),
+    ])
+}
+
 pub(crate) fn last_point(lane: usize) -> Option<(VkSemaphore, u64)> {
     let clocks = clocks()?;
     let l = clocks.lanes.get(lane)?;
@@ -2231,6 +2266,10 @@ fn record_prologue_body(
         super::pass_time::inner(cmd, super::pass_time::Inner::Retiles);
         crate::d3d12x::textures::record_compactions(cmd, &mut compacts);
     }
+    // OURS closing barrier (retiles -> compacts -> ALL_COMMANDS): the THEIRS
+    // stage-scoped `emit_prologue_src` optimization is not ported here because
+    // OURS records through `RetileHold`/`time_retiles`/`record_compactions`
+    // with generic `memory_barrier`s, and no `dirty_*` state is tracked.
     memory_barrier(cmd);
     let mut commits = None;
     match tail {
@@ -3136,7 +3175,7 @@ pub(crate) fn submit_tracked_signal(
     signal: (VkSemaphore, u64),
 ) -> Result<Option<(VkSemaphore, u64)>, VkResult> {
     let seg = [SignalSegment { cmd_end: 0, signals: std::slice::from_ref(&signal) }];
-    submit_inner(lane, Batch::default(), waits, &seg, true, Vec::new(), false, None, false, None, None, None)
+    submit_inner(lane, Batch::default(), waits, &seg, true, Vec::new(), false, None, false, None, None, None, None)
 }
 
 pub(super) fn submit_empty() -> Result<Option<(VkSemaphore, u64)>, VkResult> {
@@ -3145,12 +3184,28 @@ pub(super) fn submit_empty() -> Result<Option<(VkSemaphore, u64)>, VkResult> {
 
 pub(super) fn submit_empty_on(lane: usize) -> Result<Option<(VkSemaphore, u64)>, VkResult> {
     let seg = [SignalSegment { cmd_end: 0, signals: &[] }];
-    submit_inner(lane, Batch::default(), &[], &seg, false, Vec::new(), false, None, false, None, None, None)
+    submit_inner(lane, Batch::default(), &[], &seg, false, Vec::new(), false, None, false, None, None, None, None)
 }
 
 pub(super) fn lane_semaphore(lane: usize) -> Option<VkSemaphore> {
     let clocks = clocks()?;
     Some(clocks.lanes[lane.min(clocks.lanes.len() - 1)].sem)
+}
+
+/// Distinguish a definitely-unaccepted, historically recoverable failure
+/// from a fatal refusal/lost device and an accepted send followed by an error.
+/// Never synthesize a rider signal for fatal or already accepted work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TitleSubmitDisposition {
+    RecoverableUnaccepted,
+    Terminal,
+    Accepted,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TitleSubmitError {
+    pub(crate) result: VkResult,
+    pub(crate) disposition: TitleSubmitDisposition,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3164,9 +3219,18 @@ pub(super) fn submit_retaining_fences(
     mark: Option<crate::frame::PresentMark>,
     feed: QueuedFeed,
     tail: Option<Tailing<'_>>,
-) -> Result<Option<(VkSemaphore, u64)>, VkResult> {
+) -> Result<Option<(VkSemaphore, u64)>, TitleSubmitError> {
     let ordered = !fences.is_empty() || segments.iter().any(|s| !s.signals.is_empty());
-    submit_inner(lane, cmds, waits, segments, ordered, fences, false, staged, true, mark, Some(feed), tail)
+    let mut disposition = TitleSubmitDisposition::RecoverableUnaccepted;
+    submit_inner(lane, cmds, waits, segments, ordered, fences, false, staged, true, mark, Some(feed), tail, Some(&mut disposition))
+        .map_err(|result| {
+            // Includes device loss in pre-submit work. An accepted send stays
+            // accepted even if a later DMA retile flush reports device loss.
+            if result == crate::vk::ffi::VK_ERROR_DEVICE_LOST && disposition != TitleSubmitDisposition::Accepted {
+                disposition = TitleSubmitDisposition::Terminal;
+            }
+            TitleSubmitError { result, disposition }
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -3183,7 +3247,7 @@ pub(super) fn submit_present(
     tail: Option<Tailing<'_>>,
 ) -> Result<Option<(VkSemaphore, u64)>, VkResult> {
     let seg = [SignalSegment { cmd_end: 0, signals: &[] }];
-    submit_inner(lane, Batch::default(), waits, &seg, !fences.is_empty(), fences, true, None, false, None, Some(feed), tail)
+    submit_inner(lane, Batch::default(), waits, &seg, !fences.is_empty(), fences, true, None, false, None, Some(feed), tail, None)
 }
 
 fn can_inline_prologue(
@@ -3196,6 +3260,22 @@ fn can_inline_prologue(
     !lane_is_dma
         && ((must_graphics && lane == GRAPHICS)
             || (!must_graphics && (lane_idle || inline_always)))
+}
+
+/// Offloading a graphics prologue to a spare compute lane is only for title
+/// work on a busy graphics lane with no waits to honour inline, no card waits
+/// running, and a host that supports the offload (`gfx11_0` or RDNA1).
+#[allow(clippy::too_many_arguments)]
+fn should_offload_prologue(
+    title: bool,
+    lane: usize,
+    lane_idle: bool,
+    must_graphics: bool,
+    waits_empty: bool,
+    card_waits: bool,
+    host_supported: bool,
+) -> bool {
+    title && lane == GRAPHICS && !lane_idle && !must_graphics && waits_empty && !card_waits && host_supported
 }
 
 struct Uploads {
@@ -3244,8 +3324,17 @@ fn submit_inner(
     mark: Option<crate::frame::PresentMark>,
     feed: Option<QueuedFeed>,
     tail: Option<Tailing<'_>>,
+    mut title_disposition: Option<&mut TitleSubmitDisposition>,
 ) -> Result<Option<(VkSemaphore, u64)>, VkResult> {
     let Some(vk) = backend::get() else {
+        if title {
+            // Guest title work was never accepted: a terminal refusal, not a
+            // recoverable empty submission the caller may signal over.
+            if let Some(d) = title_disposition.as_deref_mut() {
+                *d = TitleSubmitDisposition::Terminal;
+            }
+            return Err(crate::vk::ffi::VK_ERROR_INITIALIZATION_FAILED);
+        }
         return Ok(None);
     };
     let cmds = batch.cmds.as_slice();
@@ -3303,13 +3392,15 @@ fn submit_inner(
         ) && !(lane == GRAPHICS + 1 && vk.ctx.host().title_compute_lanes() == 1 && crate::vk::labels::prologue_apart());
         let standalone = if !can_inline {
             Some(if must_graphics { GRAPHICS } else { work_lane(clocks, &done, lane) })
-        } else if title
-            && lane == GRAPHICS
-            && !lane_idle
-            && !must_graphics
-            && waits.is_empty()
-            && vk.ctx.host().gfx11_0()
-        {
+        } else if should_offload_prologue(
+            title,
+            lane,
+            lane_idle,
+            must_graphics,
+            waits.is_empty(),
+            super::queue::card_waits_running(),
+            vk.ctx.host().gfx11_0() || vk.rdna1(),
+        ) {
             let compute = work_lane(clocks, &done, lane);
             (compute != GRAPHICS && done[compute] >= clocks.lanes[compute].claimed.load(Ordering::Acquire))
                 .then_some(compute)
@@ -3322,7 +3413,15 @@ fn submit_inner(
         let work = match record_prologue_cmd(vk, p, target, done[target], work, compacts, Tail::Prologue(urgent), #[cfg(feature = "frame-work")] mark) {
             Ok(work) => work,
             Err(res) if recorded_again(clocks, res, &mut pauses) => continue,
-            Err(res) => return Err(res),
+            Err(res) => {
+                // Work was consumed while preparing this prologue. Never submit
+                // its dependent commands or synthesize a rider signal for them.
+                if let Some(d) = title_disposition.as_deref_mut() {
+                    *d = TitleSubmitDisposition::Terminal;
+                }
+                super::report_failure("required queue prologue recording failed", false);
+                return Err(res);
+            }
         };
         if standalone.is_some() {
             standalone_streamed = Some(submit_standalone_prologue(clocks, vk, target, work, None, mark)?);
@@ -3550,6 +3649,9 @@ fn submit_inner(
         streamed_submitted(streamed);
     }
     sent_res?;
+    if let Some(d) = title_disposition.as_deref_mut() {
+        *d = TitleSubmitDisposition::Accepted;
+    }
     if let Some(work) = transient {
         let mut points = [0; LANES];
         points[lane] = value;
@@ -3604,6 +3706,18 @@ mod tests {
         assert!(!prologue_wait_needed(5, &cached, || read(5)));
         assert_eq!((cached.load(Ordering::Acquire), reads.get()), (5, 2));
         assert!(!prologue_wait_needed(5, &cached, || panic!("cached 5 must not read")));
+    }
+
+    #[test]
+    fn should_offload_prologue_allows_rdna1_only_when_safe_and_graphics_busy() {
+        assert!(should_offload_prologue(true, GRAPHICS, false, false, true, false, true));
+        assert!(!should_offload_prologue(false, GRAPHICS, false, false, true, false, true));
+        assert!(!should_offload_prologue(true, 1, false, false, true, false, true));
+        assert!(!should_offload_prologue(true, GRAPHICS, true, false, true, false, true));
+        assert!(!should_offload_prologue(true, GRAPHICS, false, true, true, false, true));
+        assert!(!should_offload_prologue(true, GRAPHICS, false, false, false, false, true));
+        assert!(!should_offload_prologue(true, GRAPHICS, false, false, true, true, true));
+        assert!(!should_offload_prologue(true, GRAPHICS, false, false, true, false, false));
     }
 
     #[test]

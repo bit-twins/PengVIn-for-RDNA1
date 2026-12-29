@@ -389,6 +389,29 @@ impl DirtyStages {
             sa &= !(VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
         }
 
+        // Pruning one shader class can leave another class marked dirty even though
+        // the surviving scope has no shader stage. Do not emit unsupported accesses
+        // on a transfer/attachment stage or lose a pending shader writeback by
+        // clearing an empty source. Restore only shader stages named by the input
+        // dependency, never a different class or ALL_COMMANDS.
+        let shader_stages = PRE_RASTERIZATION
+            | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+            | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+            | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+        let strict_shader_access = VK_ACCESS_2_UNIFORM_READ_BIT
+            | VK_ACCESS_2_SHADER_WRITE_BIT
+            | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+            | VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+            | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        // Generic SHADER_READ also permits acceleration-structure build; the
+        // other shader accesses do not.
+        let needs_shader_stage = sa & strict_shader_access != 0
+            || (sa & VK_ACCESS_2_SHADER_READ_BIT != 0
+                && ss & VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR == 0);
+        if needs_shader_stage && ss & shader_stages == 0 {
+            ss |= src_stage & shader_stages;
+        }
+
         if ss == VK_PIPELINE_STAGE_2_NONE {
             sa = VK_ACCESS_2_NONE;
             if dst_access == VK_ACCESS_2_NONE && dst_stage & PFP_DST_STAGES == 0 {
@@ -546,6 +569,46 @@ fn before_records_masks(dirty: &mut DirtyStages) -> Option<Masks> {
     dirty.update_after_emit(masks.0, masks.1);
     Some(masks)
 }
+
+const STREAM_DST_ACCESS: VkAccessFlags2 = VK_ACCESS_2_SHADER_READ_BIT
+    | VK_ACCESS_2_SHADER_WRITE_BIT
+    | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+    | VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+    | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+    | VK_ACCESS_2_UNIFORM_READ_BIT;
+
+/// Computes the narrowed barrier before batched or fallback mesh-stream compute dispatches.
+/// Prior `draw_from_stream` draws only create a WAR hazard on `mesh_scratch` / stream records
+/// (`DRAW_INDIRECT | PRE_RASTERIZATION -> COMPUTE`, execution dependency only). Writes feeding
+/// `batch.records` or mesh shaders come from shader UAVs or transfers, never color/depth
+/// attachments, so CB/DB flushes stay deferred while `COLOR_ATT`/`DEPTH_ATT` remain dirty.
+fn before_streams_masks(dirty: &mut DirtyStages) -> Masks {
+    let pruned = dirty.prune_and_update(
+        RECORD_SRC_STAGES,
+        RECORD_SRC_WRITES,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        STREAM_DST_ACCESS,
+    );
+    match pruned {
+        Some((mut ss, sa, ds, da)) => {
+            ss |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | PRE_RASTERIZATION;
+            (ss, sa, ds, da)
+        }
+        None => (
+            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | PRE_RASTERIZATION,
+            VK_ACCESS_2_NONE,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_NONE,
+        ),
+    }
+}
+
+pub(crate) fn before_streams(cmd: VkCommandBuffer, dirty: &mut DirtyStages) {
+    let (ss, sa, ds, da) = before_streams_masks(dirty);
+    emit(cmd, ss, sa, ds, da);
+}
+
+pub(crate) const PRE_RASTERIZATION_STAGE: VkPipelineStageFlags2 = PRE_RASTERIZATION;
 
 pub(crate) fn before_records(cmd: VkCommandBuffer, dirty: &mut DirtyStages) {
     if exact() {
@@ -847,6 +910,21 @@ fn widen(queue: QueueKind, stage: u64, access: u64, fallback_access: u64, rt: bo
     let stage_widened = stage != VK_PIPELINE_STAGE_2_NONE && masked_stage == VK_PIPELINE_STAGE_2_NONE;
     if stage_widened {
         masked_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    } else if matches!(queue, QueueKind::Compute) {
+        const STRICT_SHADER_ACCESS: VkAccessFlags2 = VK_ACCESS_2_UNIFORM_READ_BIT
+            | VK_ACCESS_2_SHADER_WRITE_BIT
+            | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+            | VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+            | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        let needs_compute_stage = masked_access & STRICT_SHADER_ACCESS != 0
+            || (masked_access & VK_ACCESS_2_SHADER_READ_BIT != 0
+                && masked_stage & VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR == 0);
+        if masked_stage != VK_PIPELINE_STAGE_2_NONE
+            && masked_stage & (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) == 0
+            && needs_compute_stage
+        {
+            masked_stage |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        }
     }
     let stripped_access = access & !masked_access;
     if fallback_access == VK_ACCESS_2_MEMORY_WRITE_BIT {
@@ -903,7 +981,11 @@ pub(super) fn record_resource_barriers(
             if gathered.has_buffer_scope() && (transition || b.ty == 2) && title_buffer(b.transition.resource) {
                 gathered.buffer((ss, sa, ds, da));
             } else if transition {
-                gathered.texture(b.transition.resource, (ss, sa, ds, da));
+                gathered.texture(
+                    b.transition.resource,
+                    (ss, sa, ds, da),
+                    legacy_texture_subresources(b.transition.subresource),
+                );
             } else {
                 gathered.global((ss, sa, ds, da));
             }
@@ -1007,6 +1089,7 @@ struct Texture {
     range: VkImageSubresourceRange,
     allow_uav: bool,
     shared_shadow: bool,
+    subresource_match: bool,
 }
 
 const TEX_CACHE_SLOTS: usize = 64;
@@ -1021,17 +1104,63 @@ fn texture_from_native(made: &crate::resource::Made, found: Option<(backend::Nat
     if native.image == 0 {
         return None;
     }
+    let level_count = native.mip_levels.max(1);
     let layer_count = if made.desc.dimension == 4 { 1 } else { native.array_layers.max(1) };
+    let subresource_match = backend::VkBackend::native_image_desc(&made.desc)
+        .is_some_and(|title| (level_count, layer_count) == (title.mip_levels, title.array_layers));
     Some(Texture {
         image: native.image,
         range: VkImageSubresourceRange::whole(
             backend::vk_format_aspect(native.format),
-            native.mip_levels.max(1),
+            level_count,
             layer_count,
         ),
         allow_uav: made.desc.flags & 0x4 != 0,
         shared_shadow,
+        subresource_match,
     })
+}
+
+fn legacy_texture_subresources(subresource: u32) -> [u32; 6] {
+    [subresource, 0, 0, 0, 0, 0]
+}
+
+fn subresource_range_key(range: VkImageSubresourceRange) -> (u32, u32, u32, u32, u32) {
+    (
+        range.aspectMask,
+        range.baseMipLevel,
+        range.levelCount,
+        range.baseArrayLayer,
+        range.layerCount,
+    )
+}
+
+/// Resolves a D3D12 subresource range against the full Vulkan image range, falling back to `full`
+/// whenever layout dimensions differ or a slice/plane lies outside single-plane bounds.
+fn resolve_texture_subresources(
+    full: VkImageSubresourceRange,
+    words: [u32; 6],
+    subresource_match: bool,
+) -> VkImageSubresourceRange {
+    if !subresource_match {
+        return full;
+    }
+    let [_, num_mips, _, num_layers, _, _] = words;
+    if num_mips > 0 && num_layers == 0 {
+        return full;
+    }
+    let Some((base_mip_level, level_count, base_array_layer, layer_count)) =
+        barrier_subresources(words, full.levelCount, full.layerCount)
+    else {
+        return full;
+    };
+    VkImageSubresourceRange {
+        aspectMask: full.aspectMask,
+        baseMipLevel: base_mip_level,
+        levelCount: level_count,
+        baseArrayLayer: base_array_layer,
+        layerCount: layer_count,
+    }
 }
 
 fn title_buffer(res: This) -> bool {
@@ -1080,7 +1209,7 @@ fn image_blind((_, src_access, _, dst_access): Masks) -> bool {
 
 struct Scratch {
     images: Vec<VkImageMemoryBarrier2>,
-    textures: Vec<(usize, Option<Texture>, Option<usize>)>,
+    textures: Vec<(usize, Option<Texture>, Option<(VkImageSubresourceRange, usize)>)>,
 }
 
 thread_local! {
@@ -1100,7 +1229,7 @@ struct Gather<'a> {
     buffer_scope_dep: Option<backend::BufferScopeDep>,
     img_ss: VkPipelineStageFlags2,
     images: &'a mut Vec<VkImageMemoryBarrier2>,
-    textures: &'a mut Vec<(usize, Option<Texture>, Option<usize>)>,
+    textures: &'a mut Vec<(usize, Option<Texture>, Option<(VkImageSubresourceRange, usize)>)>,
 }
 
 fn merge_masks(slot: &mut Option<Masks>, (ss, sa, ds, da): Masks) {
@@ -1255,7 +1384,7 @@ impl Gather<'_> {
         }
     }
 
-    fn texture(&mut self, res: This, masks: Masks) {
+    fn texture(&mut self, res: This, masks: Masks, subresources: [u32; 6]) {
         self.buffer_scope = None;
         if self.cmd == 0 || res.is_null() || exact() || (self.unlooked && image_blind(masks)) {
             self.global(masks);
@@ -1270,7 +1399,7 @@ impl Gather<'_> {
             }
             None => None,
         };
-        let (found, into) = match slot {
+        let (found, last) = match slot {
             Some(k) => (self.textures[k].1, self.textures[k].2),
             None => (texture(res), None),
         };
@@ -1278,9 +1407,13 @@ impl Gather<'_> {
             texture_image_barrier_eligible(masks.1, masks.3, t.range.aspectMask, t.allow_uav, t.shared_shadow)
         }) {
             Some(t) => {
-                let at = self.image(masks, t.image, t.range, into);
+                let range = resolve_texture_subresources(t.range, subresources, t.subresource_match);
+                let into = last
+                    .filter(|(prev, _)| subresource_range_key(*prev) == subresource_range_key(range))
+                    .map(|(_, at)| at);
+                let at = self.image(masks, t.image, range, into);
                 if let (Some(k), Some(at)) = (slot, at) {
-                    self.textures[k].2 = Some(at);
+                    self.textures[k].2 = Some((range, at));
                 }
             }
             None => self.global(masks),
@@ -1716,23 +1849,73 @@ fn close_zeroing(cmd: VkCommandBuffer, dirty: &mut DirtyStages, wrote_buffer: bo
 
 #[inline]
 pub(super) fn enhanced_scope(queue: QueueKind, rt: bool, masks: [u32; 4]) -> Option<[u64; 4]> {
-    let [ss, ds, sa, da] = masks;
-    if ss == 0 || ds == 0 {
+    let [sync_before, sync_after, access_before, access_after] = masks;
+    if sync_before == 0 && sync_after == 0 {
         return None;
     }
-    let (bs, mut ba) = restrict(queue, enhanced_stages(ss, sa)?, enhanced_access(sa)?, rt);
-    let (ds, mut da) = restrict(queue, enhanced_stages(ds, da)?, enhanced_access(da)?, rt);
+    // A NONE scope paired with NO_ACCESS on one side only keeps D3D12's
+    // ExecuteCommandLists-boundary ordering on that side (conservatively, narrowly),
+    // instead of failing the whole group to a full barrier.
+    let (raw_bs, raw_ba) = if sync_before == 0 {
+        if access_before != ACCESS_NO_ACCESS {
+            return None;
+        }
+        (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT)
+    } else {
+        (enhanced_stages(sync_before, access_before)?, enhanced_access(access_before)?)
+    };
+    let (raw_ds, raw_da) = if sync_after == 0 {
+        if access_after != ACCESS_NO_ACCESS {
+            return None;
+        }
+        (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT)
+    } else {
+        (enhanced_stages(sync_after, access_after)?, enhanced_access(access_after)?)
+    };
+    let legalize = |stages: VkPipelineStageFlags2, access: VkAccessFlags2| {
+        // Compute lists may carry mixed graphics/copy scopes: when graphics-only stages are
+        // removed, a surviving transfer stage does not support retained shader access. Add
+        // the legal compute scope rather than emitting an invalid dependency.
+        let shader_access = VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+        if matches!(queue, QueueKind::Compute)
+            && stages != VK_PIPELINE_STAGE_2_NONE
+            && stages & (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) == 0
+            && access & shader_access != 0
+        {
+            stages | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+        } else {
+            stages
+        }
+    };
+    let (bs, mut ba) = restrict(queue, raw_bs, raw_ba, rt);
+    let (ds, mut da) = restrict(queue, raw_ds, raw_da, rt);
+    let (bs, ds) = (legalize(bs, ba), legalize(ds, da));
     if bs == VK_PIPELINE_STAGE_2_NONE || ds == VK_PIPELINE_STAGE_2_NONE {
         return None;
     }
-    if !exact() && sa != ACCESS_NO_ACCESS && ba != VK_ACCESS_2_NONE && (ba & write_access_bits_for(rt)) == 0 {
+    if !exact() && sync_before != 0 && access_before != ACCESS_NO_ACCESS && ba != VK_ACCESS_2_NONE && (ba & write_access_bits_for(rt)) == 0 {
         ba = VK_ACCESS_2_NONE;
         da &= !THROUGH_L2_ACCESS;
     }
     Some([bs, ba, ds, da])
 }
 
-pub(super) fn record_barrier_groups(
+/// Translates a single Enhanced Barrier entry into queue-masked Vulkan masks; see
+/// [`enhanced_scope`] for the single-sided NONE handling. Production records
+/// via [`enhanced_scope`] directly; this wrapper is kept for its unit test.
+#[cfg(test)]
+fn enhanced_entry_masks(
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+    queue: QueueKind,
+) -> Option<Masks> {
+    enhanced_scope(queue, crate::host_rt::active(), [sync_before, sync_after, access_before, access_after])
+        .map(|m| (m[0], m[1], m[2], m[3]))
+}
+
+pub(crate) fn record_barrier_groups(
     cmd: VkCommandBuffer,
     groups: &[D3d12BarrierGroup],
     queue: QueueKind,
@@ -1789,7 +1972,10 @@ pub(super) fn record_barrier_groups(
                         gathered.reset((bs, ba, ds, da), d.image, d.range);
                     } else if g.ty == 1 {
                         let res = unsafe { entry_ptr.add(TEXTURE_BARRIER_RESOURCE).cast::<This>().read_unaligned() };
-                        gathered.texture(res, (bs, ba, ds, da));
+                        let words: [u32; 6] = std::array::from_fn(|i| unsafe {
+                            entry_ptr.add(TEXTURE_BARRIER_SUBRESOURCES + 4 * i).cast::<u32>().read_unaligned()
+                        });
+                        gathered.texture(res, (bs, ba, ds, da), words);
                     } else if g.ty == 2 && gathered.has_buffer_scope()
                         && title_buffer(unsafe { entry_ptr.add(BUFFER_BARRIER_RESOURCE).cast::<This>().read_unaligned() })
                     {
@@ -2423,6 +2609,37 @@ fn enhanced_access(access: u32) -> Option<VkAccessFlags2> {
     Some(flags)
 }
 
+/// Compute lists may carry mixed graphics/copy scopes. When graphics-only stages are
+/// removed, a surviving transfer stage does not support retained shader access. Keep
+/// the surviving stages and add the legal compute scope, rather than emitting an
+/// invalid Vulkan dependency. An empty stage still goes to the existing full barrier.
+#[cfg(test)]
+fn enhanced_queue_masks(
+    queue: QueueKind, stages: VkPipelineStageFlags2, access: VkAccessFlags2,
+) -> (VkPipelineStageFlags2, VkAccessFlags2) {
+    match queue {
+        QueueKind::Graphics => (stages, access),
+        QueueKind::Compute => {
+            let mut stages = stages & !GRAPHICS_ONLY_STAGES;
+            let access = access & !GRAPHICS_ONLY_ACCESS;
+            let shader_access = VK_ACCESS_2_UNIFORM_READ_BIT
+                | VK_ACCESS_2_SHADER_READ_BIT
+                | VK_ACCESS_2_SHADER_WRITE_BIT;
+            if stages != VK_PIPELINE_STAGE_2_NONE
+                && stages & (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) == 0
+                && access & shader_access != 0
+            {
+                stages |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            }
+            (stages, access)
+        }
+        QueueKind::Transfer => (
+            stages & !(GRAPHICS_ONLY_STAGES | COMPUTE_STAGES),
+            access & !(GRAPHICS_ONLY_ACCESS | compute_access()),
+        ),
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn enhanced_dependency(
     words: &[[u32; 7]],
@@ -2440,14 +2657,6 @@ pub(crate) fn enhanced_dependency(
         VK_ACCESS_2_NONE,
     );
     let mut had_no_access_before = false;
-    let mask_queue = |stages: VkPipelineStageFlags2, access: VkAccessFlags2| match queue {
-        QueueKind::Graphics => (stages, access),
-        QueueKind::Compute => (stages & !GRAPHICS_ONLY_STAGES, access & !GRAPHICS_ONLY_ACCESS),
-        QueueKind::Transfer => (
-            stages & !(GRAPHICS_ONLY_STAGES | COMPUTE_STAGES),
-            access & !(GRAPHICS_ONLY_ACCESS | compute_access()),
-        ),
-    };
     for &[ty, sync_before, sync_after, access_before, access_after, ..] in words {
         if ty > 2 || sync_before == 0 || sync_after == 0 {
             return None;
@@ -2458,9 +2667,9 @@ pub(crate) fn enhanced_dependency(
         let raw_before_access = enhanced_access(access_before)?;
         let raw_after_access = enhanced_access(access_after)?;
         let (before_stage, before_access) =
-            mask_queue(enhanced_stages(sync_before, access_before)?, raw_before_access);
+            enhanced_queue_masks(queue, enhanced_stages(sync_before, access_before)?, raw_before_access);
         let (after_stage, after_access) =
-            mask_queue(enhanced_stages(sync_after, access_after)?, raw_after_access);
+            enhanced_queue_masks(queue, enhanced_stages(sync_after, access_after)?, raw_after_access);
         if before_stage == VK_PIPELINE_STAGE_2_NONE || after_stage == VK_PIPELINE_STAGE_2_NONE {
             return None;
         }
@@ -2514,6 +2723,80 @@ mod tests {
     }
 
     #[test]
+    fn uav_pre_clear_masks_order_shader_and_transfer_before_clear() {
+        let (ss, sa, ds, da) = uav_pre_clear_masks(QueueKind::Graphics);
+        assert_eq!(
+            ss,
+            PRE_RASTERIZATION
+                | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
+        );
+        assert_ne!(sa & VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, 0);
+        assert_eq!(ds, VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT);
+        assert_eq!(da, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+
+        let (ss, _, ds, da) = uav_pre_clear_masks(QueueKind::Compute);
+        assert_eq!(ss, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
+        assert_eq!(ds, VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT);
+        assert_eq!(da, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    }
+
+    #[test]
+    fn a_compute_list_keeps_its_compute_stages() {
+        let c = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        assert_eq!(
+            enhanced_dependency(&[[2, 0x1000, 0x1000, 0x10, 0x10, 0, 0]], QueueKind::Compute),
+            Some((c, UAV, c, UAV))
+        );
+        assert_eq!(
+            enhanced_dependency(&[[2, 0x10, 0x80, 0x80, 0x10, 0, 0]], QueueKind::Compute),
+            None,
+            "pixel shading on a compute list: no stage for its access"
+        );
+        assert_eq!(
+            enhanced_dependency(&[[2, 0x80, 0x10, 0x10, 0x80, 0, 0]], QueueKind::Compute),
+            None,
+            "a later scope left with no stage"
+        );
+    }
+
+    #[test]
+    fn mixed_compute_scopes_keep_a_legal_stage_for_shader_access() {
+        let t = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        let c = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        let p = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        let read = VK_ACCESS_2_SHADER_READ_BIT;
+        // Guest global barrier: PIXEL_SHADING | COPY, SHADER_RESOURCE.
+        let row = [[0, 0x80, 0x210, 0x10, 0x80, 0, 0]];
+        assert_eq!(enhanced_dependency(&row, QueueKind::Compute), Some((c, UAV, t | c, read)));
+        assert_eq!(enhanced_dependency(&row, QueueKind::Graphics), Some((c, UAV, t | p, read)));
+        // Source-side mixed scope must retain the same legal shader stage.
+        assert_eq!(enhanced_dependency(&[[0, 0x210, 0x80, 0x10, 0x10, 0, 0]], QueueKind::Compute),
+            Some((t | c, UAV, c, UAV)));
+        // Ordinary compute and transfer scopes, and NO_ACCESS, do not gain stages.
+        assert_eq!(enhanced_dependency(&[[0, 0x80, 0x80, 0x10, 0x80, 0, 0]], QueueKind::Compute),
+            Some((c, UAV, c, read)));
+        assert_eq!(enhanced_dependency(&[[0, 0x200, 0x200, 0x400, 0x800, 0, 0]], QueueKind::Transfer),
+            Some((t, VK_ACCESS_2_TRANSFER_WRITE_BIT, t, VK_ACCESS_2_TRANSFER_READ_BIT)));
+        assert_eq!(enhanced_dependency(&[[0, 0x80, 0x210, 0x10, ACCESS_NO_ACCESS, 0, 0]], QueueKind::Compute),
+            Some((c, UAV, t, VK_ACCESS_2_NONE)));
+        // Still no stage: let the existing full barrier path handle it.
+        assert_eq!(enhanced_dependency(&[[0, 0x80, 0x10, 0x10, 0x80, 0, 0]], QueueKind::Compute), None);
+    }
+
+    #[test]
+    fn vertex_shading_names_the_pre_rasterization_stages_alone() {
+        let (src, _, dst, _) =
+            enhanced_dependency(&[[2, 0x8, 0x8, 0x10, 0x10, 0, 0]], QueueKind::Graphics).unwrap();
+        assert_eq!((src, dst), (PRE_RASTERIZATION, PRE_RASTERIZATION));
+        let (_, _, dst, da) =
+            enhanced_dependency(&[[0, 0x8, 0x8, 0x10, 0x1, 0, 0]], QueueKind::Graphics).unwrap();
+        assert_eq!(dst, PRE_RASTERIZATION | VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT);
+        assert_eq!(da, VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT);
+    }
+
+    #[test]
     fn non_shader_enhanced_scopes_translate_precisely() {
         assert_eq!(
             enhanced_dependency(&[[2, 0x1000, 0x800, 0x10, 0x200, 0, 0]], QueueKind::Graphics),
@@ -2553,6 +2836,109 @@ mod tests {
                 VK_ACCESS_2_SHADER_READ_BIT
             ))
         );
+    }
+
+    #[test]
+    fn read_only_src_access_drops_through_l2_dst_access_but_keeps_non_l2_clients() {
+        assert_eq!(
+            enhanced_dependency(&[[1, 0x1000, 0x1000, 0x80, 0x10, 6, 3]], QueueKind::Graphics),
+            Some((SHADING, VK_ACCESS_2_NONE, SHADING, VK_ACCESS_2_NONE))
+        );
+        assert_eq!(
+            enhanced_dependency(&[[1, 0x1000, 0x40, 0x80, 0x8, 6, 2]], QueueKind::Graphics),
+            Some((
+                SHADING,
+                VK_ACCESS_2_NONE,
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_2_NONE
+            ))
+        );
+        assert_eq!(
+            enhanced_dependency(&[[2, 0x1000, 0x800, 0x80, 0x200, 0, 0]], QueueKind::Graphics),
+            Some((
+                SHADING,
+                VK_ACCESS_2_NONE,
+                VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT
+            ))
+        );
+    }
+
+    #[test]
+    fn a_none_scope_keeps_the_full_barrier() {
+        // D3D12 leaves what a NONE scope does not order to the ExecuteCommandLists boundary, and our submissions do not wait on each other.
+        assert_eq!(enhanced_dependency(&[[1, 0, 0x1000, 0x8000_0000, 0x10, 0xffff_ffff, 3]], QueueKind::Graphics), None, "first use: SyncBefore NONE");
+        assert_eq!(enhanced_dependency(&[[1, 0x1000, 0, 0x80, 0x8000_0000, 6, 0xffff_ffff]], QueueKind::Graphics), None, "last use: SyncAfter NONE");
+        assert_eq!(enhanced_dependency(&[[1, 0, 0, 0x8000_0000, 0x8000_0000, 0, 0]], QueueKind::Graphics), None, "nothing at all");
+        assert_eq!(
+            enhanced_dependency(&[[1, 0x1000, 0x1000, 0x80, 0x10, 6, 3], [1, 0, 0x1000, 0x8000_0000, 0x10, 0xffff_ffff, 3]], QueueKind::Graphics),
+            None,
+            "a NONE scope after a precise barrier of the group"
+        );
+        assert_eq!(enhanced_dependency(&[[1, 0, 0x80, 0x8000_0000, 0x10, 0xffff_ffff, 3]], QueueKind::Compute), None, "compute list: SyncBefore NONE");
+        assert_eq!(enhanced_dependency(&[[2, 0x8, 0x80, 0x8000_0000, 0x10, 0, 0]], QueueKind::Compute), None, "compute list: a before scope with no compute stage");
+        assert_eq!(enhanced_dependency(&[[2, 0, 0x1000, 0x10, 0x10, 0, 0]], QueueKind::Graphics), None, "an access before with no stage before");
+        assert_eq!(enhanced_dependency(&[[2, 0x1000, 0, 0x10, 0x10, 0, 0]], QueueKind::Graphics), None, "an access after with no stage after");
+    }
+
+    #[test]
+    fn unmodeled_scopes_stay_on_the_full_barrier() {
+        for (words, why) in [
+            ([2, 0x1000, 0x1000, 0, 0x10, 0, 0], "COMMON access"),
+            ([2, 0x1, 0x1000, 0x10, 0x10, 0, 0], "SYNC_ALL"),
+            ([3, 0x1000, 0x1000, 0x10, 0x10, 0, 0], "a group type we do not know"),
+            ([2, 0x8000_1000, 0x1000, 0x10, 0x10, 0, 0], "a split barrier"),
+            ([2, 0x100, 0x1000, 0x10, 0x10, 0, 0], "raytracing sync"),
+        ] {
+            assert_eq!(
+                enhanced_dependency(&[[2, 0x1000, 0x1000, 0x10, 0x10, 0, 0], words], QueueKind::Graphics),
+                None,
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
+    fn dirty_stages_keeps_source_shader_scope_when_other_class_is_dirty() {
+        let c = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        let t = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        let p = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        let src_access = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        let dst_access = VK_ACCESS_2_TRANSFER_READ_BIT;
+        // A compute dispatch can retire by execution dependency without making
+        // its shader writes visible. A different dirty class must not make
+        // the later shader-write dependency lose the stage that owns its writes.
+        let mut d = DirtyStages::ALL;
+        assert_eq!(d.prune_and_update(c, VK_ACCESS_2_NONE, c, VK_ACCESS_2_NONE),
+            Some((c, VK_ACCESS_2_NONE, c, VK_ACCESS_2_NONE)));
+        assert_ne!(d.0 & DirtyStages::SHADER_WRITE, 0);
+        assert_eq!(d.0 & DirtyStages::CS_EXEC, 0);
+        assert_ne!(d.0 & DirtyStages::GFX_EXEC, 0);
+        // A merged shader-write + copy-write dependency retains both accesses.
+        assert_eq!(d.prune(c | t, src_access, t, dst_access),
+            Some((c | t, src_access, t, dst_access)));
+        assert_eq!(d.prune(c, VK_ACCESS_2_SHADER_WRITE_BIT, t, dst_access),
+            Some((c, VK_ACCESS_2_SHADER_WRITE_BIT, t, dst_access)));
+        // Per-image barriers use the same pruning helper and must also be legal.
+        assert_eq!(d.prune_image(c | t, src_access, t, dst_access),
+            Some((c | t, src_access, t, dst_access)));
+
+        // Conversely a graphics-only shader scope must not turn into transfer
+        // access by accident just because compute remains dirty.
+        let mut d = DirtyStages::ALL;
+        let graphics = PRE_RASTERIZATION | p;
+        d.prune_and_update(graphics, VK_ACCESS_2_NONE, c, VK_ACCESS_2_NONE).unwrap();
+        assert_eq!(d.0 & DirtyStages::GFX_EXEC, 0);
+        assert_ne!(d.0 & DirtyStages::CS_EXEC, 0);
+        assert_eq!(d.prune(p | t, src_access, t, dst_access),
+            Some((p | t, src_access, t, dst_access)));
+
+        // A normal copy has no shader scope to restore; fully drained work
+        // remains pruned. No unrelated graphics stage is invented.
+        assert_eq!(d.prune(t, VK_ACCESS_2_TRANSFER_WRITE_BIT, t, dst_access),
+            Some((t, VK_ACCESS_2_TRANSFER_WRITE_BIT, t, dst_access)));
+        assert_eq!(DirtyStages::NONE.prune(c | t, src_access, t, dst_access),
+            Some((VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, t, dst_access)));
     }
 
     #[test]
@@ -2805,5 +3191,115 @@ mod tests {
         ];
         dedup_and_subsume_images(&mut imgs, None);
         assert_eq!(imgs.len(), 4, "overlapping ranges and UNDEFINED->GENERAL resets stay separate");
+    }
+
+    #[test]
+    fn legacy_mask_for_queue_keeps_legal_stage_for_compute_shader_access() {
+        let (raw_s, raw_a, _) = state_to_vk_for(STATE_PIXEL_SHADER_RESOURCE | STATE_COPY_SOURCE, false);
+        let (s, a) = mask_for_queue(QueueKind::Compute, raw_s, raw_a, VK_ACCESS_2_MEMORY_READ_BIT);
+        assert_ne!(
+            a & (VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
+            0
+        );
+        assert_ne!(
+            s & (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT),
+            0,
+            "compute queue barrier with shader read access must include a legal shader stage, got stage={s:#x} access={a:#x}"
+        );
+
+        let (raw_s2, raw_a2, _) = state_to_vk_for(STATE_PIXEL_SHADER_RESOURCE | STATE_INDIRECT_ARGUMENT, false);
+        let (s2, a2) = mask_for_queue(QueueKind::Compute, raw_s2, raw_a2, VK_ACCESS_2_MEMORY_READ_BIT);
+        assert_ne!(
+            s2 & (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT),
+            0,
+            "compute queue indirect+psr barrier must include a legal shader stage, got stage={s2:#x} access={a2:#x}"
+        );
+    }
+
+    #[test]
+    fn before_streams_masks_avoids_all_commands_and_keeps_war_order() {
+        let mut cs_only = DirtyStages::NONE;
+        cs_only.mark(DirtyStages::COMPUTE | DirtyStages::COLOR_ATT | DirtyStages::DEPTH_ATT);
+        let (ss, sa, ds, da) = before_streams_masks(&mut cs_only);
+        assert_eq!(ss & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
+        assert_eq!(ss & VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, 0);
+        assert_eq!(ss & VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0);
+        assert_eq!(ss & (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT), 0);
+        assert_ne!(ss & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, 0);
+        assert_ne!(ss & PRE_RASTERIZATION, 0);
+        assert_ne!(ss & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0);
+        assert_eq!(sa & VK_ACCESS_2_TRANSFER_WRITE_BIT, 0);
+        assert_eq!(sa & (VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT), 0);
+        assert_eq!(ds, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        assert_eq!(da & (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT), 0);
+        assert_ne!(cs_only.0 & DirtyStages::COLOR_ATT, 0);
+        assert_ne!(cs_only.0 & DirtyStages::DEPTH_ATT, 0);
+
+        let mut clean = DirtyStages::NONE;
+        let (ss, sa, ds, da) = before_streams_masks(&mut clean);
+        assert_eq!(ss, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | PRE_RASTERIZATION);
+        assert_eq!(sa, VK_ACCESS_2_NONE);
+        assert_eq!(ds, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        assert_eq!(da, STREAM_DST_ACCESS);
+
+        let mut xfer = DirtyStages::NONE;
+        xfer.mark(DirtyStages::TRANSFER | DirtyStages::COLOR_ATT);
+        let (ss, sa, _, _) = before_streams_masks(&mut xfer);
+        assert_ne!(ss & VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, 0);
+        assert_ne!(sa & VK_ACCESS_2_TRANSFER_WRITE_BIT, 0);
+        assert_eq!(xfer.0 & DirtyStages::TRANSFER, 0);
+        assert_ne!(xfer.0 & DirtyStages::COLOR_ATT, 0);
+    }
+
+    #[test]
+    fn resolve_texture_subresources_handles_single_mip_slices_and_all() {
+        let full = VkImageSubresourceRange {
+            aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
+            baseMipLevel: 0,
+            levelCount: 8,
+            baseArrayLayer: 0,
+            layerCount: 4,
+        };
+        let ds_full = VkImageSubresourceRange {
+            aspectMask: backend::VK_IMAGE_ASPECT_DEPTH_BIT | backend::VK_IMAGE_ASPECT_STENCIL_BIT,
+            ..full
+        };
+        let mip0 = resolve_texture_subresources(full, legacy_texture_subresources(0), true);
+        assert_eq!(subresource_range_key(mip0), (VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1));
+        let mip2_s1 = resolve_texture_subresources(full, legacy_texture_subresources(10), true);
+        assert_eq!(subresource_range_key(mip2_s1), (VK_IMAGE_ASPECT_COLOR_BIT, 2, 1, 1, 1));
+        let all = resolve_texture_subresources(full, legacy_texture_subresources(ALL_SUBRESOURCES), true);
+        assert_eq!(subresource_range_key(all), subresource_range_key(full));
+        let plane1 = resolve_texture_subresources(ds_full, legacy_texture_subresources(32), true);
+        assert_eq!(subresource_range_key(plane1), subresource_range_key(ds_full));
+        let enh = resolve_texture_subresources(full, [0, 1, 2, 2, 0, 1], true);
+        assert_eq!(subresource_range_key(enh), (VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 2, 2));
+        let enh_plane1 = resolve_texture_subresources(ds_full, [0, 1, 0, 1, 1, 1], true);
+        assert_eq!(subresource_range_key(enh_plane1), subresource_range_key(ds_full));
+        let enh_zero_layers = resolve_texture_subresources(full, [0, 1, 0, 0, 0, 1], true);
+        assert_eq!(subresource_range_key(enh_zero_layers), subresource_range_key(full));
+        let mismatch = resolve_texture_subresources(full, legacy_texture_subresources(0), false);
+        assert_eq!(subresource_range_key(mismatch), subresource_range_key(full));
+    }
+
+    #[test]
+    fn enhanced_entry_masks_handles_single_sided_sync_none_conservatively() {
+        let (bs, ba, ds, da) = enhanced_entry_masks(0, 0x1000, ACCESS_NO_ACCESS, 0x10, QueueKind::Graphics)
+            .expect("single-sided SyncBefore=NONE should not blow up whole group");
+        assert_eq!(bs, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+        assert_eq!(ba, VK_ACCESS_2_MEMORY_WRITE_BIT);
+        assert_eq!(ds & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
+        assert_ne!(da, 0);
+
+        let (bs2, ba2, ds2, da2) = enhanced_entry_masks(0x1000, 0, 0x10, ACCESS_NO_ACCESS, QueueKind::Graphics)
+            .expect("single-sided SyncAfter=NONE should not blow up whole group");
+        assert_eq!(bs2 & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
+        assert_ne!(ba2, 0);
+        assert_eq!(ds2, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+        assert_eq!(da2, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+
+        assert!(enhanced_entry_masks(0, 0, ACCESS_NO_ACCESS, ACCESS_NO_ACCESS, QueueKind::Graphics).is_none());
+        assert!(enhanced_entry_masks(0, 0x1000, 0x10, 0x10, QueueKind::Graphics).is_none());
+        assert!(enhanced_entry_masks(0x1000, 0, 0x10, 0x10, QueueKind::Graphics).is_none());
     }
 }

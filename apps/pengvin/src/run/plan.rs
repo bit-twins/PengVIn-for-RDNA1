@@ -66,11 +66,14 @@ fn listed(layout: &str) -> Vec<String> {
             let group = &rest[..rest.find('>')?];
             let folder = value(group, "DestinationPath")?;
             let name = value(group, "Include")?;
-            if name.contains(['*', '?']) {
+            if name.contains(['*', '?']) || name.is_empty() {
                 return None;
             }
             let path = format!("{folder}/{name}");
-            let parts: Vec<&str> = path.split(['\\', '/']).filter(|part| !part.is_empty()).collect();
+            let parts: Vec<&str> = path.split(['\\', '/']).filter(|part| !part.is_empty() && *part != ".").collect();
+            if parts.is_empty() || parts.iter().any(|part| *part == ".." || part.contains([':', '\0', '*', '?'])) {
+                return None;
+            }
             Some(parts.join("/"))
         })
         .collect()
@@ -152,6 +155,7 @@ impl GameDir {
     }
 
     fn archives(&self) -> Result<Vec<String>, Failure> {
+        const MAX_LAYOUT: u64 = 8 << 20;
         let mut layouts = std::fs::read_dir(&self.0)
             .into_iter()
             .flatten()
@@ -160,7 +164,13 @@ impl GameDir {
                 let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
                 name.starts_with("layout_") && name.ends_with(".xml")
             })
-            .filter_map(|entry| std::fs::read(entry.path()).ok())
+            // A layout past the cap (or unreadable) yields nothing here, like no layout at all:
+            // the startup packs are then checked as below and no content is reported lacking.
+            .filter_map(|entry| {
+                let mut bytes = Vec::new();
+                std::fs::File::open(entry.path()).ok()?.take(MAX_LAYOUT + 1).read_to_end(&mut bytes).ok()?;
+                (bytes.len() as u64 <= MAX_LAYOUT).then_some(bytes)
+            })
             .map(|bytes| listed(&text(&bytes)));
         let Some(mut names) = layouts.next() else {
             STARTUP_PACKS.into_iter().try_for_each(|name| check_pack(&self.0, name))?;
@@ -832,5 +842,85 @@ impl Plan {
             settings: self.settings.clone(),
             decided: self.decided.clone(),
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::{GameDir, TITLE_DLLS};
+
+    #[test]
+    fn the_required_dll_must_be_a_file_not_just_a_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        for dll in TITLE_DLLS {
+            std::fs::write(temp.path().join(dll.to_ascii_uppercase()), []).unwrap();
+        }
+        // The startup packs `archives` also checks when no layout lists them.
+        for pack in [
+            "appdata0.rpf",
+            "packs.rpf",
+            "pack/core_bvh4/core_bvh4.rpf",
+            "pack/core_licenses/core_licenses_data.rpf",
+        ] {
+            let path = temp.path().join(pack);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"9FPRxxxxxxxxxxxx").unwrap();
+        }
+        assert!(GameDir(temp.path().to_owned()).runnable().is_ok());
+        let one = temp.path().join(TITLE_DLLS[0].to_ascii_uppercase());
+        std::fs::remove_file(&one).unwrap();
+        std::fs::create_dir(&one).unwrap();
+        assert!(GameDir(temp.path().to_owned()).runnable().is_err());
+    }
+
+    #[test]
+    fn reports_only_common_explicit_missing_content_without_requiring_layouts() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = GameDir(temp.path().to_owned());
+        // No layout: only the startup packs are checked, and they are absent here, so
+        // `archives` refuses; reporting lacking content never requires a layout.
+        assert!(game.archives().is_err());
+        std::fs::create_dir(temp.path().join("Content")).unwrap();
+        std::fs::write(temp.path().join("Content/PRESENT.RPF"), []).unwrap();
+        std::fs::create_dir(temp.path().join("Content/dir.rpf")).unwrap();
+        let common = r#"<FileGroup DestinationPath="content" Include="present.rpf" />
+                          <FileGroup DestinationPath="content" Include="dir.rpf" />
+                          <FileGroup DestinationPath="content" Include="common.ttpf" />
+                          <FileGroup DestinationPath="../outside" Include="bad.rpf" />
+                          <FileGroup DestinationPath="content" Include="" />
+                          <FileGroup DestinationPath="" Include="bare.rpf" />
+                          <FileGroup DestinationPath="" Include="" />
+                          <FileGroup DestinationPath="content" Include="*.rpf" />"#;
+        let a = format!(r#"{common}<FileGroup DestinationPath="content" Include="optional-a.rpf" />"#);
+        let b = format!(r#"{common}<FileGroup DestinationPath="content" Include="optional-b.rpf" />"#);
+        std::fs::write(temp.path().join("layout_a.xml"), a).unwrap();
+        let wide: Vec<_> = [0xff, 0xfe].into_iter().chain(b.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        std::fs::write(temp.path().join("layout_b.xml"), wide).unwrap();
+        // An empty Include lists nothing; an empty DestinationPath lists the bare name.
+        assert_eq!(
+            game.archives().unwrap(),
+            ["bare.rpf", "content/common.ttpf", "content/dir.rpf"]
+        );
+    }
+
+    #[test]
+    fn a_layout_past_the_size_cap_falls_back_to_checking_the_startup_packs() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = GameDir(temp.path().to_owned());
+        // One byte past the cap the layout is dropped whole, as if there were none: with the
+        // startup packs absent that is the mandatory check, so it refuses.
+        std::fs::write(temp.path().join("layout_big.xml"), vec![b'x'; (8 << 20) + 1]).unwrap();
+        assert!(game.archives().is_err());
+        // With the startup packs in place the same fallback reports nothing lacking.
+        for pack in [
+            "appdata0.rpf",
+            "packs.rpf",
+            "pack/core_bvh4/core_bvh4.rpf",
+            "pack/core_licenses/core_licenses_data.rpf",
+        ] {
+            let path = temp.path().join(pack);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"9FPRxxxxxxxxxxxx").unwrap();
+        }
+        assert!(game.archives().unwrap().is_empty());
     }
 }

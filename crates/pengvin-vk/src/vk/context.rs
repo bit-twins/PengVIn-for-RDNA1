@@ -2120,6 +2120,7 @@ impl VkContext {
             compute_lanes = lanes.iter().filter(|q| q.family() == compute_queue.family() && q.family() != graphics_queue.family()).count(),
             kept_lane = ?kept_lane,
             urgent_lane = ?urgent_lane,
+            urgent_retile_enabled = crate::settings::settings().urgent_retile,
             framegen_present = framegen_present.is_some(),
             framegen_acquire = ?framegen_acquire.as_ref().map(|q| (q.family(), q.index())),
             present_overlay = ?present_overlay_layer,
@@ -2323,7 +2324,7 @@ impl VkContext {
     }
 
     pub fn urgent_lane(&self) -> Option<usize> {
-        self.urgent_lane.filter(|_| {
+        admitted_urgent_lane(self.urgent_lane, crate::settings::settings().urgent_retile).filter(|_| {
             !super::framegen::holds_queue()
                 && !(self.framegen_present.is_some() && super::dlssg::mode().is_some())
         })
@@ -3413,6 +3414,11 @@ fn kept_lane_of(
     lanes.iter().position(|&q| q == (compute_family, URGENT_QUEUE_INDEX))
 }
 
+/// This only changes *new* urgent admission; the separate kept-lane clock and queue plan remain intact.
+fn admitted_urgent_lane(kept: Option<usize>, enabled: bool) -> Option<usize> {
+    if enabled { kept } else { None }
+}
+
 pub(crate) fn buffer_create_info(size: u64, usage: VkFlags, families: &[u32], next: *const c_void) -> VkBufferCreateInfo {
     VkBufferCreateInfo {
         sType: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -3945,12 +3951,48 @@ mod title_submission_tests {
 
 #[cfg(test)]
 mod lane_plan_tests {
-    use super::{URGENT_QUEUE_INDEX, shared_queue};
+    use super::{QueuePlan, URGENT_QUEUE_INDEX, admitted_urgent_lane, kept_lane_of, lane_queues, shared_queue};
 
 
     use std::sync::{Arc, Mutex};
 
+    const GFX: u32 = 0;
     const COMPUTE: u32 = 1;
+    const TRANSFER: u32 = 2;
+
+    fn plan(compute_queues: u32, transfer_queues: u32) -> QueuePlan {
+        let mut family_counts = vec![(GFX, 1), (COMPUTE, compute_queues)];
+        if transfer_queues > 0 {
+            family_counts.push((TRANSFER, transfer_queues));
+        }
+        QueuePlan {
+            family_counts,
+            graphics: (GFX, 0),
+            compute: (COMPUTE, 0),
+            transfer: if transfer_queues > 0 { (TRANSFER, 0) } else { (COMPUTE, 0) },
+            graphics_sparse: false,
+            spare: None,
+            arena: None,
+        }
+    }
+
+    #[test]
+    fn disabling_urgent_retile_only_disables_new_admission() {
+        let p = plan(4, 2);
+        let lanes = lane_queues(&p);
+        let kept = kept_lane_of(&lanes, GFX, COMPUTE, false, false);
+        assert_eq!(kept.map(|i| lanes[i]), Some((COMPUTE, URGENT_QUEUE_INDEX)));
+        assert!(crate::settings::Settings::for_tools().urgent_retile);
+        assert_eq!(admitted_urgent_lane(kept, true), kept);
+        assert_eq!(admitted_urgent_lane(kept, false), None);
+        assert_eq!(admitted_urgent_lane(None, true), None);
+        assert_eq!(admitted_urgent_lane(None, false), None);
+        // The ordinary SRV path is selected when no urgent lane is admitted.
+        assert_eq!(p.compute, (COMPUTE, 0));
+        assert_eq!(lane_queues(&p), lanes);
+        assert_eq!(kept_lane_of(&lanes, GFX, COMPUTE, false, false), kept);
+        assert_eq!(lanes.iter().filter(|&&(f, _)| f == COMPUTE).count(), 4);
+    }
 
     #[test]
     fn roles_naming_one_physical_queue_share_its_mutex() {

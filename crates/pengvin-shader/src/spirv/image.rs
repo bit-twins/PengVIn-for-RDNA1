@@ -23,7 +23,10 @@ impl<'a> LoweringCtx<'a> {
         let lo = self.read_sgpr(126);
         let mask = if self.wave64
             && self.opts.stage == super::ShaderStage::Pixel
-            && matches!(self.opts.target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx12)
+            && matches!(
+                self.opts.target.gfx,
+                HostGfx::Gfx10_1 | HostGfx::Gfx10_3 | HostGfx::Gfx12
+            )
             && self.opts.probe.is_none()
             && self.opts.card_check.is_none()
             && self.opts.card_range.is_none()
@@ -460,11 +463,13 @@ impl<'a> LoweringCtx<'a> {
             _ => self.title_tsharp_to_host(t8),
         };
         // A computed heap slot may hold no image; hand the sampler a null T# then.
-        let host8 = if self.checked_images.contains(&inst.offset) {
-            let (shift, eight, bool_ty) = (self.b.const_u32(28), self.b.const_u32(8), self.b.ty_bool());
-            let top = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[host8[3], shift]);
-            let is_image = self.b.emit_res(OP_U_GREATER_THAN_EQUAL, bool_ty, &[top, eight]);
-            host8.map(|w| self.b.select(u32_ty, is_image, w, zero_u))
+        // Hoist to the reaching `s_load_dwordx8/x16` when proven unmodified and non-overlapping;
+        // otherwise cache per-block by exact SSA IDs so repeated reads don't re-emit selects.
+        let host8 = if let Some(&first) = self.checked_images_hoisted.get(&inst.offset) {
+            let vars = self.checked_tsharp_vars(first);
+            vars.map(|var| self.b.load(u32_ty, var))
+        } else if self.checked_images.contains(&inst.offset) {
+            self.check_image_tsharp(host8, zero_u)
         } else {
             host8
         };
@@ -605,6 +610,60 @@ impl<'a> LoweringCtx<'a> {
         let ty = self.b.ty_u32();
         let var = self.kept_word_var(code);
         self.b.load(ty, var)
+    }
+
+    pub(super) fn checked_tsharp_vars(&mut self, first: u8) -> [u32; 8] {
+        let slot = usize::from(first);
+        if let Some(vars) = self.checked_tsharp_vars[slot] {
+            return vars;
+        }
+        let u32_ty = self.b.ty_u32();
+        let zero = self.b.const_u32(0);
+        let vars = std::array::from_fn(|_| self.b.local_var_init(u32_ty, zero));
+        self.checked_tsharp_vars[slot] = Some(vars);
+        vars
+    }
+
+    pub(super) fn check_image_tsharp(&mut self, host8: [u32; 8], zero_u: u32) -> [u32; 8] {
+        if let Some(&cached) = self.checked_image_cache.get(&host8) {
+            return cached;
+        }
+        let u32_ty = self.b.ty_u32();
+        let is_image = match self.checked_image_is_img.get(&host8[3]).copied() {
+            Some(b) => b,
+            None => {
+                let (shift, eight, bool_ty) = (self.b.const_u32(28), self.b.const_u32(8), self.b.ty_bool());
+                let top = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[host8[3], shift]);
+                let b = self.b.emit_res(OP_U_GREATER_THAN_EQUAL, bool_ty, &[top, eight]);
+                self.checked_image_is_img.insert(host8[3], b);
+                b
+            }
+        };
+        let checked = host8.map(|w| self.b.select(u32_ty, is_image, w, zero_u));
+        self.checked_image_cache.insert(host8, checked);
+        checked
+    }
+
+    pub(super) fn store_checked_tsharps(&mut self, offset: usize, dst: u8, words: &[u32]) {
+        if self.opts.target.gfx != HostGfx::Gfx10_1 {
+            return;
+        }
+        let Some(halves) = self.checked_image_loads.get(&offset).cloned() else {
+            return;
+        };
+        let zero_u = self.b.const_u32(0);
+        for half in halves {
+            let start = usize::from(half);
+            if start + 8 > words.len() {
+                continue;
+            }
+            let raw: [u32; 8] = std::array::from_fn(|k| words[start + k]);
+            let checked = self.check_image_tsharp(raw, zero_u);
+            let vars = self.checked_tsharp_vars(dst.saturating_add(half));
+            for (var, val) in vars.into_iter().zip(checked) {
+                self.b.store(var, val);
+            }
+        }
     }
 
     /// The words of a scalar load as the console would have loaded them. A slot holds its T# in the card's layout, so

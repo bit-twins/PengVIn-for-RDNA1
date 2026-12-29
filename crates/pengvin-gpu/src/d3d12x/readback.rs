@@ -26,20 +26,62 @@ use super::buffer_pool::{Pool, Pooled, Usage};
 mod kept;
 use kept::{COPY_CHANGED_ROWS, Kept};
 
-#[derive(Clone)]
-struct RegisteredTarget {
+struct RegisteredTarget<I = NativeImage> {
     seq: u64,
     va: u64,
     format: u32,
     flags: u32,
     layout: ConsoleLinearLayout,
-    image: Weak<NativeImage>,
+    image: Weak<I>,
     direct: bool,
     audited: u64,
     missed: bool,
     kept: Option<Arc<Kept>>,
-    /// See [`set_retired`].
+    /// See [`set_retired`]. A retired generation remains valid for lists that
+    /// already marked it, but is no longer discoverable through raw VA or global UAV scans.
     retired: bool,
+}
+
+impl<I> Clone for RegisteredTarget<I> {
+    fn clone(&self) -> Self {
+        Self {
+            seq: self.seq, va: self.va, format: self.format, flags: self.flags,
+            layout: self.layout, image: self.image.clone(),
+            direct: self.direct, audited: self.audited, missed: self.missed,
+            kept: self.kept.clone(), retired: self.retired,
+        }
+    }
+}
+
+impl<I> RegisteredTarget<I> {
+    fn discoverable(&self) -> bool {
+        !self.retired && self.image.strong_count() > 0
+    }
+
+    // Explicit marks predate retirement; an earlier list must still copy them.
+    fn marked(&self) -> Option<(Self, Arc<I>)> {
+        self.image.upgrade().map(|image| (self.clone(), image))
+    }
+}
+
+fn set_retired_in<I>(targets: &mut HashMap<VkImage, RegisteredTarget<I>>, image: VkImage, retired: bool) {
+    if let Some(target) = targets.get_mut(&image) {
+        target.retired = retired;
+    }
+}
+
+fn image_at_va_in<I>(targets: &HashMap<VkImage, RegisteredTarget<I>>, va: u64) -> Option<VkImage> {
+    targets.iter()
+        .filter(|(_, t)| t.va == va && t.discoverable())
+        .max_by_key(|(_, t)| t.seq)
+        .map(|(&img, _)| img)
+}
+
+fn uav_targets_in<I>(targets: &HashMap<VkImage, RegisteredTarget<I>>) -> Vec<VkImage> {
+    targets.iter()
+        .filter(|(_, t)| (t.flags & 0x4) != 0 && t.discoverable())
+        .map(|(&img, _)| img)
+        .collect()
 }
 
 /// The title memory a readback lands in.
@@ -518,9 +560,8 @@ pub(crate) fn set_retired(image: VkImage, retired: bool) {
     if image == 0 || TARGET_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    if let Some(target) = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&image) {
-        target.retired = retired;
-    }
+    let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    set_retired_in(&mut targets, image, retired);
 }
 
 pub(crate) fn retired(image: VkImage) {
@@ -554,11 +595,7 @@ pub(crate) fn image_at_va(va: u64) -> Option<VkImage> {
         return None;
     }
     let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
-    targets
-        .iter()
-        .filter(|(_, t)| t.va == va && !t.retired && t.image.strong_count() > 0)
-        .max_by_key(|(_, t)| t.seq)
-        .map(|(&img, _)| img)
+    image_at_va_in(&targets, va)
 }
 
 pub(crate) fn uav_targets() -> Vec<VkImage> {
@@ -566,11 +603,7 @@ pub(crate) fn uav_targets() -> Vec<VkImage> {
         return Vec::new();
     }
     let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
-    targets
-        .iter()
-        .filter(|(_, t)| (t.flags & 0x4) != 0 && !t.retired && t.image.strong_count() > 0)
-        .map(|(&img, _)| img)
-        .collect()
+    uav_targets_in(&targets)
 }
 
 /// Whether the card may write a target's rows to the title's memory itself. Not where something else has to hear of the
@@ -683,6 +716,7 @@ pub(crate) fn record_copies_marked_for_cmd(
     let mut resolved: Vec<(RegisteredTarget, Arc<NativeImage>, bool)> = Vec::new();
     let mut audits = Vec::new();
     let mut seen: Vec<VkImage> = Vec::with_capacity(images.len());
+    let mut stale: Vec<VkImage> = Vec::new();
     {
         let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
         for &(img, dispatch_only) in images {
@@ -690,13 +724,16 @@ pub(crate) fn record_copies_marked_for_cmd(
                 continue;
             }
             seen.push(img);
-            match targets.get(&img).map(|t| (t.clone(), t.image.upgrade())) {
-                Some((t, Some(arc))) => resolved.push((t, arc, dispatch_only)),
-                Some((_, None)) => {
-                    targets.remove(&img);
+            if let Some(t) = targets.get(&img) {
+                if let Some((target, arc)) = t.marked() {
+                    resolved.push((target, arc, dispatch_only));
+                } else {
+                    stale.push(img);
                 }
-                None => {}
             }
+        }
+        for &img in &stale {
+            targets.remove(&img);
         }
         if audit {
             audits = audited(&mut targets, &seen);
@@ -1418,6 +1455,201 @@ mod tests {
         staged.in_flight.store(1, Ordering::Relaxed);
         of.in_flight.lock().unwrap_or_else(|e| e.into_inner()).push_back(InFlight { sem, point, staged, _image: None });
         of.in_flight_count.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn linear_desc(width: u64, height: u32, format: u32, flags: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width,
+            height,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 1,
+            flags,
+        }
+    }
+
+    fn generation(seq: u64, va: u64, image: &Arc<u64>, flags: u32) -> RegisteredTarget<u64> {
+        RegisteredTarget {
+            seq, va, flags, format: 41,
+            layout: ConsoleLinearLayout {
+                width: 1, height: 1, element_bytes: 4, pitch_texels: 1,
+                pitch_bytes: 4, copy_bytes: 4, buffer_bytes: 16,
+            },
+            image: Arc::downgrade(image),
+            direct: false,
+            audited: 0,
+            missed: false,
+            kept: None,
+            retired: false,
+        }
+    }
+
+    #[test]
+    fn retired_generation_hidden_from_raw_scans_but_earlier_mark_survives() {
+        let old = Arc::new(10);
+        let new = Arc::new(20);
+        let other = Arc::new(30);
+        let va = 0x10000;
+        let mut targets = HashMap::from([
+            (1, generation(1, va, &old, 4)),
+            (3, generation(3, 0x20000, &other, 0)),
+        ]);
+        assert_eq!(image_at_va_in(&targets, va), Some(1));
+        assert_eq!(uav_targets_in(&targets), [1]);
+        let (earlier, held) = targets[&1].marked().unwrap();
+        set_retired_in(&mut targets, 1, true);
+        assert_eq!(image_at_va_in(&targets, va), None);
+        assert!(uav_targets_in(&targets).is_empty());
+        targets.insert(2, generation(2, va, &new, 4));
+        assert_eq!(image_at_va_in(&targets, va), Some(2));
+        assert_eq!(uav_targets_in(&targets), [2]);
+        assert!(Arc::ptr_eq(&held, &old));
+        assert_eq!(earlier.va, va);
+        // Even a list that reaches Close after release may name the exact old generation.
+        assert!(Arc::ptr_eq(&targets[&1].marked().unwrap().1, &old));
+        set_retired_in(&mut targets, 2, true);
+        assert_eq!(image_at_va_in(&targets, va), None);
+        assert!(uav_targets_in(&targets).is_empty());
+        // Adopt only the exact original image, not other generations at the same VA.
+        set_retired_in(&mut targets, 1, false);
+        assert_eq!(image_at_va_in(&targets, va), Some(1));
+        assert_eq!(uav_targets_in(&targets), [1]);
+        assert!(targets[&2].retired);
+        assert_eq!(image_at_va_in(&targets, 0x20000), Some(3));
+        drop(earlier);
+        drop(held);
+        drop(old);
+        assert_eq!(image_at_va_in(&targets, va), None);
+        assert!(targets[&1].marked().is_none());
+    }
+
+    #[test]
+    fn retire_unknown_is_noop_and_newest_live_generation_wins() {
+        let old = Arc::new(10);
+        let new = Arc::new(20);
+        let mut targets = HashMap::from([
+            (1, generation(1, 0x10000, &old, 4)),
+            (2, generation(2, 0x10000, &new, 4)),
+        ]);
+        set_retired_in(&mut targets, 99, true);
+        assert_eq!(image_at_va_in(&targets, 0x10000), Some(2));
+        set_retired_in(&mut targets, 2, true);
+        assert_eq!(image_at_va_in(&targets, 0x10000), Some(1));
+        drop(old);
+        assert_eq!(image_at_va_in(&targets, 0x10000), None);
+    }
+
+    #[test]
+    fn console_linear_layout_computes_tight_and_padded_pitch() {
+        let ocean = linear_desc(256, 256, 41, 0x5);
+        let l = crate::resource::console_linear_layout(&ocean).expect("256x256 R32_FLOAT linear");
+        assert_eq!(l.width, 256);
+        assert_eq!(l.height, 256);
+        assert_eq!(l.element_bytes, 4);
+        assert_eq!(l.pitch_texels, 256);
+        assert_eq!(l.pitch_bytes, 1024);
+        assert_eq!(l.copy_bytes, 256 * 1024);
+        assert_eq!(l.buffer_bytes, 256 * 1024);
+
+        let narrow = linear_desc(17, 8, 41, 0x1);
+        let l2 = crate::resource::console_linear_layout(&narrow).expect("17x8 R32_FLOAT linear");
+        assert_eq!(l2.width, 17);
+        assert_eq!(l2.height, 8);
+        assert_eq!(l2.element_bytes, 4);
+        assert!(l2.pitch_bytes >= 17 * 4);
+        assert_eq!(l2.pitch_bytes, u64::from(l2.pitch_texels) * 4);
+        assert_eq!(l2.copy_bytes, 7 * l2.pitch_bytes + 17 * 4);
+        assert_eq!(l2.buffer_bytes, 8 * l2.pitch_bytes);
+
+        assert!(crate::resource::console_linear_layout(&linear_desc(256, 256, 41, 0x2)).is_none());
+        assert!(crate::resource::console_linear_layout(&linear_desc(256, 256, 41, 0x0)).is_none());
+    }
+
+    #[test]
+    #[ignore = "kernel: needs userfaultfd asynchronous and SIGBUS write protection"]
+    fn repeated_readback_only_dirties_identical_bytes_for_the_titles_own_watch() {
+        use pengvin_linux::mem::{PAGE, dirty};
+        use pengvin_win32::winmem as mem;
+
+        let layout = crate::resource::console_linear_layout(&linear_desc(256, 4, 41, 5)).unwrap();
+        for (kind, watch) in [
+            (0, Some(dirty::Faults::Afforded)),
+            (0, Some(dirty::Faults::Every)),
+            (mem::MEM_WRITE_WATCH, None),
+        ] {
+            // SAFETY: ask for a new read-write page at an address chosen by the allocator.
+            let ptr = unsafe {
+                mem::VirtualAlloc(
+                    std::ptr::null(),
+                    PAGE,
+                    mem::MEM_RESERVE | mem::MEM_COMMIT | kind,
+                    mem::PAGE_READWRITE,
+                )
+            };
+            assert!(!ptr.is_null());
+            let at = ptr as usize;
+            if let Some(faults) = watch {
+                dirty::watch(at, faults).unwrap();
+            }
+            let written = || dirty::written(at, PAGE, true, 1).unwrap().pages;
+            // SAFETY: this test owns the full page until VirtualFree.
+            let last_byte = || unsafe { *ptr.cast::<u8>().add(PAGE - 1) };
+            written();
+            let mut pixels = vec![0; PAGE];
+            pixels[PAGE - 1] = 7;
+            assert!(write_to_title_ram(at as u64, layout, &pixels));
+            assert_eq!(written(), [at]);
+            assert_eq!(last_byte(), 7);
+
+            assert!(write_to_title_ram(at as u64, layout, &pixels));
+            assert_eq!(written().is_empty(), kind == 0, "kind = {kind:#x} watch = {watch:?}");
+
+            pixels[PAGE - 1] = 8;
+            assert!(write_to_title_ram(at as u64, layout, &pixels));
+            assert_eq!(last_byte(), 8);
+            assert_eq!(written(), [at]);
+            // SAFETY: no users remain.
+            unsafe { mem::VirtualFree(ptr, 0, mem::MEM_RELEASE) };
+        }
+    }
+
+    #[test]
+    fn copy_linear_rows_respects_padded_pitch_and_leaves_padding_intact() {
+        let layout = ConsoleLinearLayout {
+            width: 3,
+            height: 2,
+            element_bytes: 4,
+            pitch_texels: 8,
+            pitch_bytes: 32,
+            copy_bytes: 32 + 12,
+            buffer_bytes: 64,
+        };
+        let mut src = vec![0u8; 64];
+        for y in 0..2usize {
+            for x in 0..3usize {
+                let v = ((y as u32 + 1) * 100 + x as u32).to_le_bytes();
+                src[y * 32 + x * 4..y * 32 + x * 4 + 4].copy_from_slice(&v);
+            }
+        }
+        let mut dst = vec![0xAAu8; layout.copy_bytes as usize];
+        copy_linear_rows(&src, &mut dst, layout);
+
+        for y in 0..2usize {
+            for x in 0..3usize {
+                let got =
+                    u32::from_le_bytes(dst[y * 32 + x * 4..y * 32 + x * 4 + 4].try_into().unwrap());
+                assert_eq!(got, (y as u32 + 1) * 100 + x as u32);
+            }
+        }
+        assert!(
+            dst[12..32].iter().all(|&b| b == 0xAA),
+            "row-0 padding past width*element_bytes must stay untouched"
+        );
     }
 
     #[test]

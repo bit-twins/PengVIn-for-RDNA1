@@ -542,6 +542,7 @@ static RAY_TRACING: parts::MenuChoice = parts::MenuChoice::unset();
 /// Rays see the whole scene (on) or what stands near the camera (off) from the next TLAS build.
 pub fn set_ray_tracing(on: bool) {
     RAY_TRACING.set(u32::from(on));
+    crate::d3d12x::rq_null_tlas::sync_parts_off();
 }
 
 /// `display.load_ray_tracing` at launch: off, rehydrations are skipped and rays stay off whatever the menu says.

@@ -95,7 +95,7 @@ void main() {
     if (i == 0u && pc.rows != 0u) placeDraws(Stats(row.stats));
     barrier();
     if (i >= pc.rows) return;
-    stream(row.destination, count[i], row.vertices, place[i], row.groupBytes);
+    stream(row.destination, count[i], row.vertices, place[i], row.groupBytes, row.pad != 0u);
 #ifndef QUEUED
     if (pc.steps != 0ul) {
         Result to = Result(pc.steps + STEP_RECORD * i);

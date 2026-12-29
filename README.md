@@ -16,7 +16,7 @@
 [![Graphics](https://img.shields.io/badge/Stack-Vulkan%20%7C%20Patched%20RADV-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](#quick-start)
 [![License](https://img.shields.io/badge/License-GPL--3.0--or--later-0A66C2?style=for-the-badge)](#credits--license)
 
-**Playable, crash-free PengVIn on 8 GB AMD RDNA 1 cards (`Radeon Pro V540`, `V520`, `BC-160`, `RX 5700`, `RX 5700 XT`) — with `mesh_stream`, `pager_vram` VRAM placement, and upstream RDNA 2–4 support kept intact.**
+**PengVIn for supported AMD RDNA 1 cards on Linux (see [Hardware Compatibility](#hardware-compatibility)) — with `mesh_stream`, `pager_vram` VRAM placement, and upstream RDNA 2–4 support kept intact.**
 
 [Benchmarks](#benchmarks) · [Supported GPUs](#hardware-compatibility) · [What Changed](#what-changed) · [Quick Start](#quick-start) · [Community Benchmarks](#community-benchmarks)
 
@@ -55,7 +55,19 @@ Measured on an **AMD Radeon Pro V540** *(single Navi 12 die — identical silico
 
 *Same-session comparison; a separate locked 1080p baseline run measured 24.79 FPS mean (24.7975/24.7886, 1% low 17.82, peak 6,312 MiB). All runs: 0 faults, 0 errors, 0 lost frames, 0 frames >100 ms, junction ≤65 °C. 1440p Performance 50% reuses the same 1280×720 render at 1440p output, so its +0.18% is noise. 1440p Quality 67% renders 1706×960 (1.78× pixels) and costs 22.2% FPS; its measured run was clean, but its benchmark warm-up needed 11 attempts near ~19 FPS. Keep 1080p Quality as default; 1440p Performance 50% is the safe optional 1440p mode; 1440p Quality 67% is heavy/optional.*
 
-*These are the verified RDNA 1 fork baselines from the 0.3.0-rdna1 series; numbers for the upstream 0.3.3 rebase will be added once re-measured.*
+
+**Latest stable revision — v0.3.0-rdna1.5, official warm 150 s Rush Hour (1080p FSR4 Lite Quality, FG off, Navi 12 at 1900/1200 MHz, 156 W, 8c/16t CPU affinity):**
+
+| Pacing | Mean FPS | 1% low | p99 | Frames >100 ms |
+| :--- | ---: | ---: | ---: | ---: |
+| Anti-Lag | **25.27** | 16.89 | 55.85 ms | 0 |
+| GPU-Timed (completed retry) | **25.58** | 17.41 | 54.05 ms | 0 |
+
+*Initial GPU-Timed attempt ended early; completed earlier comparison was 25.98 FPS, so this release does not demonstrate an FPS gain. Earlier CPU3 paired results were mixed. These figures are a different workload/configuration from the historical spin, tour and TAAU measurements above.*
+
+*These rdna1.5 figures predate the upstream 0.3.3 rebase; re-measured numbers for the rebase will be added once available.*
+
+---
 
 ## Hardware Compatibility
 
@@ -65,9 +77,9 @@ Measured on an **AMD Radeon Pro V540** *(single Navi 12 die — identical silico
 | **AMD Radeon Pro V520** | Navi 12 | `gfx1011` | 8 GB HBM2 (2048-bit) | ✅ **Supported (Verified)** |
 | **AMD BC-160** | Navi 12 | `gfx1011` | 8 GB HBM2 (2048-bit) | ✅ **Supported (Verified)** |
 | **RX 5700 / RX 5700 XT** | Navi 10 | `gfx1010` | 8 GB GDDR6 (256-bit) | ✅ **Supported** |
-| **RX 5600 XT** | Navi 10 | `gfx1010` | 6 GB GDDR6 (192-bit) | 🧪 **Experimental** *(6 GB VRAM)* |
-| **RX 5500 / RX 5500 XT** *(8 GB)* | Navi 14 | `gfx1012` | 8 GB GDDR6 (128-bit, PCIe x8) | 🧪 **Experimental** |
-| **RX 5500 / RX 5500 XT** *(4 GB)* | Navi 14 | `gfx1012` | 4 GB GDDR6 (128-bit, PCIe x8) | ⚠️ **VRAM-Limited** |
+| **RX 5600 XT** | Navi 10 | `gfx1010` | 6 GB GDDR6 (192-bit) | ✅ **Supported (community-confirmed)** *(6 GB VRAM; FG off)* |
+| **RX 5500 XT** *(8 GB)* | Navi 14 | `gfx1012` | 8 GB GDDR6 (128-bit, PCIe x8) | ✅ **Supported** *(no canonical card-specific benchmark yet)* |
+| **RX 5500 / RX 5500 XT** *(4 GB)* | Navi 14 | `gfx1012` | 4 GB GDDR6 (128-bit, PCIe x8) | ❌ **Unsupported** *(4 GB VRAM)* |
 | **RDNA 2 / 3 / 4** *(RX 6000 / 7000 / 9000)* | Navi 2x–4x | `gfx103x`–`gfx12xx` | 8–24 GB | ✅ **Upstream Parity** |
 
 > **Navi 12 Note:** The V520, BC-160, and each die of the dual-die V540 use identical 36-CU / 8 GB HBM2 Navi 12 silicon (PCI IDs `1002:7360` and `1002:7362`). Multi-die scaling on the V540 is not supported.
@@ -90,7 +102,7 @@ This fork fixes the fault without disabling `mesh_stream` or local VRAM placemen
 * **OS:** Linux *(tested on Ubuntu 24.04.4 LTS)*
 * **GPU:** AMD RDNA 1 GPU (`gfx1010` / `gfx1011` / `gfx1012`, 8 GB VRAM recommended) with `amdgpu` + patched RADV
 * **BIOS / PCIe:** **Above 4G Decoding** and **Resizable BAR (ReBAR / SAM)** strongly recommended
-* **CPU & RAM:** x86_64 CPU with AVX2; **16 GB RAM minimum** *(close heavy background apps; see GTT note below)*, **32 GB recommended**
+* **CPU & RAM:** x86_64 CPU with AVX2; Ryzen 1000/2000-series and older AVX2 Xeons may have CPU-limited frame pacing, so no fixed frame-rate guarantee applies. **16 GB RAM minimum** *(close heavy background apps; see GTT note below)*, **32 GB recommended**
 * **Storage:** NVMe SSD
 * **Build Toolchain:** Rust `1.100.1` (pinned via `rust-toolchain.toml`), plus standard Mesa build tools (`git`, `python3`, `python3-venv`, `gcc`/`g++`, `pkg-config`, `ninja`, `glslangValidator`, `make`, `flex`, `bison`, and XCB/Wayland dev headers)
 
@@ -174,7 +186,7 @@ PengVIn-RDNA1 can serve a user-supplied FidelityFX Vulkan upscaler DLL instead o
 
    You can also pass `--set paths.custom_fsr4_dll=/path/to/amd_fidelityfx_upscaler_vk.dll` for one launch. Select `display.upscaler = "fsr4"`. If the configured file is missing or unreadable, PengVIn stops with a clear configuration error before launch. Remove the key to return to the pinned stock upscaler.
 
-Canonical Navi 12 result with a user-supplied HelixSR `HLX FSR 4` 3.4.1 DLL (`1900 MHz`, 1280×720 → 1920×1080 Quality 67%, frame generation off): **32.4 FPS native**, with provider `HLX FSR 4 (4.1.2)` tier 3. With 2× FG, the same configuration measured **61.1 FPS presented** in spins and **45.3 FPS presented** in the paced built-in benchmark. On 8 GB cards this is a strict VRAM floor: roughly **320–400 MiB free VRAM** at worst. Third-party DLLs are user-supplied and not supported by PengVIn's authors; check their source and license yourself.
+Canonical Navi 12 result with a user-supplied HelixSR `HLX FSR 4` 3.4.1 DLL (`1900 MHz`, 1280×720 → 1920×1080 Quality 67%, frame generation off): **32.4 FPS native**, with provider `HLX FSR 4 (4.1.2)` tier 3. With 2× FG, the same configuration measured **61.1 FPS presented** in spins and **45.3 FPS presented** in the paced built-in benchmark. On the tested 8 GB card this configuration left roughly **320–400 MiB free VRAM** at worst. Third-party DLLs are user-supplied and not supported by PengVIn's authors; check their source and license yourself.
 
 ## Community Benchmarks
 
@@ -182,12 +194,35 @@ Community-submitted reports for other RDNA 1 systems are kept in [docs/community
 
 ## Troubleshooting
 
+### RDNA 1: Ray tracing `"off"` is Minimal, the lowest fallback
+
+On RX 5700 / RDNA 1 there is no lower ray-tracing mode than Minimal.
+`ray_tracing = "off"` is saved as Minimal: it keeps minimal lighting/reflection
+fallback rays while disabling ray-traced shadows, and title global illumination
+remains off. A report of dark interiors and glaring metallic reflections on
+RX 5700 is tracked in [issue #22](https://github.com/bit-twins/PengVIn-for-RDNA1/issues/22).
+Minimal can make rooms very dark, so treat it as an optional workaround in a
+separate profile, not a confirmed fix for every scene.
+
+If desired, try it with a restart and unchanged graphics/upscaler settings:
+
+```toml
+[display]
+ray_tracing = "off"
+```
+
+For finer control, `ray_tracing = "custom"` picks reflections, lighting and
+shadows individually (parts-off); Custom with every part off runs as Minimal.
+
+Keep the previous profile for rollback. The original visual-parity defect
+remains open until comparable scenes are qualified.
+
 <details>
 <summary><strong>Common Setup & Runtime Notes</strong></summary>
 
 * **16 GB RAM systems (Linux GTT cap):** On 8 GB GPUs, PengVIn uses ~7 GiB of GTT (~9.3 GiB total system RAM). Linux caps `amdgpu` GTT at ~50% of system RAM (~8 GiB on a 16 GB host) by default—close browsers before launching and keep swap/zram enabled. If longer sessions hit allocation pressure, raise `ttm.pages_limit` (e.g., to 10–12 GiB via `amd-ttm` or kernel parameters).
 * **Patched RADV required:** Stock system Mesa lacks `VK_PENGVIN`. Run `pengvin setup mesa` or verify your active ICD with `pengvin run --dry-run`.
-* **Check ReBAR:** Severe stutter or low FPS usually means ReBAR / Above 4G Decoding is disabled in BIOS (`dmesg | grep -i bar` / `lspci -vv`).
+* **Check ReBAR:** Check whether ReBAR / Above 4G Decoding is enabled in BIOS if you experience severe stutter or low FPS; these settings are not a diagnosis or a guaranteed fix (`dmesg | grep -i bar` / `lspci -vv`).
 * **Shader cache:** Delete `paths.cache` to rebuild cleanly, or run `pengvin shaders compile` ahead of time.
 * **Controllers:** Run `pengvin input` to verify `/dev/input/event*` and `/dev/uinput` permissions.
 * **CPU governor:** Switch to the `performance` governor (`sudo cpupower frequency-set -g performance`) if frame times stutter or GPU usage sits below ~95% — `powersave` can significantly bottleneck CPU submission and frame pacing.

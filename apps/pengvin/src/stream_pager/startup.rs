@@ -793,7 +793,7 @@ extern "win64" fn init(window_size: u64, pool_size: u64) -> u64 {
 extern "win64" fn alloc_map(_commands: usize, map: *mut u8) -> u64 {
     let len = unsafe { resource_map_len(map) };
     let bytes = unsafe { std::slice::from_raw_parts_mut(map, len) };
-    // The chunk an external request's or a texture dictionary's allocation announced on this
+    // The chunk an external, dictionary or BVH request announced on this
     // thread: the card never reads it from its own memory, so it goes to a CPU block.
     let ram = if super::external::on() { super::external::takes_map(bytes) } else { None };
     let in_ram = ram.is_some();
@@ -1039,7 +1039,7 @@ extern "win64" fn allocate_tiny(slab: *mut u8, size: u64, _alignment: usize) -> 
     assert!(!slab.is_null(), "NV05 received a null slab");
     let class = unsafe { slab.add(0x30).read() };
     assert!(class <= 1, "NV05 received an unknown slab class");
-    // An external request's or a texture dictionary's tiny chunk, announced on this thread: in a
+    // An external, dictionary or BVH tiny chunk announced on this thread: in a
     // CPU block, as its larger ones are (`alloc_map`).
     let ram = if super::external::on() { super::external::takes_tiny(size, class != 0) } else { None };
     let in_ram = ram.is_some();
@@ -1545,7 +1545,21 @@ mod tests {
             (0x501_420B, super::super::external::entry(), 0xF_7BD0, 0x764_A920)
         );
         assert_eq!(e.txd - base, 0xAB4_2E88, "the texture dictionary store");
-        assert_eq!(e.bvh.map(|b| b - base), [0x842_08C0, 0x842_0980], "the ray-tracing structure stores");
+        assert_eq!(e.bvh.map(|b| b - base), [0x842_08C0, 0x842_0980], "both verified BVH stores");
+        let hooks = pengvin_game::hooks::for_build(pengvin_game::RETAIL_BLAKE3, &image).unwrap();
+        let place = hooks.place_count.as_ref().unwrap();
+        let sites = [
+            place.bvh_store.init,
+            place.bvh_store.vtable() + 0x18,
+            place.bvh_store2.init,
+            place.bvh_store2.vtable() + 0x18,
+        ];
+        for at in sites {
+            image.0[at] ^= 1;
+            assert!(build.verify(&image).is_err(), "a changed BVH store byte must refuse startup");
+            image.0[at] ^= 1;
+        }
+        assert!(plan(build.verify(&image).unwrap(), &image, base).is_ok(), "the original verified bytes still plan successfully");
         // The image as `replace_all` leaves it, each call pointing elsewhere: checked only now, the
         // table refuses it (the launch stopped so before the check moved ahead of the writes).
         for c in &planned.calls {

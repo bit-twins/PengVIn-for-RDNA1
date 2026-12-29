@@ -639,11 +639,23 @@ pub(crate) fn presenting<R>(shown: &Shown<'_>, present: impl FnOnce() -> R) -> R
 }
 
 /// Views of AMD's images the frames are shown in, made once each, until its swapchain is made again or destroyed.
-static VIEWS: Mutex<Vec<(VkImage, VkImageView)>> = Mutex::new(Vec::new());
+static VIEWS: Mutex<Vec<(VkImage, VkFormat, VkImageView)>> = Mutex::new(Vec::new());
+/// Views of AMD's source frame images (real backbuffers or effect interpolation outputs), drained on
+/// both swapchain teardown and effect destruction so recycled `VkImage` handles never alias stale views.
+static FRAME_VIEWS: Mutex<Vec<(VkImage, VkFormat, VkImageView)>> = Mutex::new(Vec::new());
 
-fn output_view(ctx: &VkContext, image: VkImage, format: VkFormat) -> Option<VkImageView> {
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&(_, view)) = views.iter().find(|(i, _)| *i == image) {
+const USAGE_DEPTHTARGET: u32 = 1 << 2;
+const USAGE_STENCILTARGET: u32 = 1 << 5;
+const TEXTURE_2D_DESC: u32 = 2;
+
+fn cached_view(
+    cache: &Mutex<Vec<(VkImage, VkFormat, VkImageView)>>,
+    ctx: &VkContext,
+    image: VkImage,
+    format: VkFormat,
+) -> Option<VkImageView> {
+    let mut views = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, _, view)) = views.iter().find(|(i, f, _)| *i == image && *f == format) {
         return Some(view);
     }
     let info = VkImageViewCreateInfo {
@@ -657,21 +669,39 @@ fn output_view(ctx: &VkContext, image: VkImage, format: VkFormat) -> Option<VkIm
         subresourceRange: VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, 1, 1),
     };
     let mut view = VK_NULL_HANDLE;
-    // SAFETY: a view of an image AMD's swapchain holds until it is made again or destroyed, which drop `VIEWS`.
+    // SAFETY: a view of an image AMD's swapchain or effect context holds until teardown drains the cache.
     let res = unsafe { (ctx.dev.create_image_view)(ctx.device, &info, null(), &mut view) };
     if res != VK_SUCCESS {
         once!(warn, res, "frame generation: no view of AMD's image; its frames are shown without the planes over the scene");
         return None;
     }
-    views.push((image, view));
+    views.push((image, format, view));
     Some(view)
 }
 
-fn drop_views(ctx: &VkContext) {
-    for (_, view) in VIEWS.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
-        // SAFETY: AMD's frames that used it were shown: its swapchain waited for them before it was made again or destroyed.
+fn output_view(ctx: &VkContext, image: VkImage, format: VkFormat) -> Option<VkImageView> {
+    cached_view(&VIEWS, ctx, image, format)
+}
+
+fn can_sample_frame(frame: &Resource, output: &Resource) -> bool {
+    !frame.resource.is_null()
+        && frame.resource != output.resource
+        && frame.description[0] == TEXTURE_2D_DESC
+        && frame.description[1] == output.description[1]
+        && frame.description[2..4] == output.description[2..4]
+        && frame.description[7] & (USAGE_DEPTHTARGET | USAGE_STENCILTARGET) == 0
+}
+
+fn drain_views(cache: &Mutex<Vec<(VkImage, VkFormat, VkImageView)>>, ctx: &VkContext) {
+    for (_, _, view) in cache.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+        // SAFETY: AMD's frames that used it are complete (swapchain waited or effect retired).
         unsafe { (ctx.dev.destroy_image_view)(ctx.device, view, null()) };
     }
+}
+
+fn drop_views(ctx: &VkContext) {
+    drain_views(&VIEWS, ctx);
+    drain_views(&FRAME_VIEWS, ctx);
 }
 
 /// AMD's present callback: each frame it shows, generated or rendered, gets the planes over the title's scene,
@@ -716,12 +746,34 @@ unsafe extern "win64" fn show_frame(description: *mut Header, _: *mut c_void) ->
                 plane: hud.plane,
                 query: hud.query,
             });
-            once!(info, generated = shown_frame.generated, "frame generation: the first frame shown with the planes over the title's scene drawn after generation");
-            composer.record_shown(cmd, source, (image, view, layout), extent, over, mod_overlay, controls, layered, &overlays, shown_frame.generated);
+            let frame_view = can_sample_frame(frame, output)
+                .then(|| cached_view(&FRAME_VIEWS, ctx, source.0, composer.format()))
+                .flatten();
+            once!(
+                info,
+                generated = shown_frame.generated,
+                sampled = frame_view.is_some(),
+                frame_desc = ?frame.description,
+                frame_state = frame.state,
+                output_desc = ?output.description,
+                output_state = output.state,
+                "frame generation: the first frame shown with the planes over the title's scene drawn after generation"
+            );
+            composer.record_shown_sampled(
+                cmd,
+                (source.0, source.1, frame_view),
+                (image, view, layout),
+                extent,
+                over,
+                mod_overlay,
+                controls,
+                layered,
+                &overlays,
+                shown_frame.generated,
+            );
         }
         _ => {
-            let shown = (layout, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);
-            super::compose::copy_shown(ctx, cmd, source, (image, shown), extent);
+            super::compose::copy_shown(ctx, cmd, source, (image, super::compose::shown_dst(layout)), extent);
         }
     }
     if let Some(shown) = shown {
@@ -849,6 +901,9 @@ impl Drop for Effect {
         drop(provider);
         // SAFETY: the effect's context, which nothing else calls while `DISPATCH` is held.
         unsafe { (fns.destroy)(&mut self.context, null()) };
+        if let Some(ctx) = CTX.get() {
+            drain_views(&FRAME_VIEWS, ctx);
+        }
         tracing::info!(display = ?self.display, "frame generation: a retired effect's context is destroyed");
     }
 }
@@ -1325,6 +1380,7 @@ impl Swapchain {
         if skipped > 1 {
             once!(info, skipped, "frame generation: more than one preparation between two presents");
         }
+        record_present_summary(skipped, self.shows_over, enabled, prepared);
         let frame = if enabled || menu { prepared } else { self.configured };
         // The preparation configured its frame before it was prepared, as AMD asks.
         let configured = (enabled && CONFIGURED.load(Ordering::Relaxed) == frame)
@@ -1366,10 +1422,129 @@ impl Swapchain {
     }
 }
 
+#[derive(Default)]
+struct PresentSummary {
+    window_start_ns: u64,
+    presents: u64,
+    empty_presents: u64,
+    skipped_events: u64,
+    skipped_total: u64,
+    skipped_max: u64,
+}
+
+impl PresentSummary {
+    fn record(&mut self, skipped: u64, enabled: bool) {
+        self.presents += 1;
+        if !enabled {
+            self.empty_presents += 1;
+        }
+        if skipped > 1 {
+            self.skipped_events += 1;
+            self.skipped_total += skipped - 1;
+            self.skipped_max = self.skipped_max.max(skipped);
+        }
+    }
+
+    fn take_if_due(&mut self, now_ns: u64) -> Option<PresentSummary> {
+        if self.window_start_ns == 0 {
+            self.window_start_ns = now_ns;
+            return None;
+        }
+        if now_ns.saturating_sub(self.window_start_ns) < 5_000_000_000 {
+            return None;
+        }
+        let snap = std::mem::replace(
+            self,
+            Self { window_start_ns: now_ns, ..Self::default() },
+        );
+        Some(snap)
+    }
+}
+
+fn record_present_summary(skipped: u64, shows_over: bool, enabled: bool, prepared: u64) {
+    static SUMMARY: Mutex<PresentSummary> = Mutex::new(PresentSummary {
+        window_start_ns: 0,
+        presents: 0,
+        empty_presents: 0,
+        skipped_events: 0,
+        skipped_total: 0,
+        skipped_max: 0,
+    });
+    let now = crate::frame::monotonic_ns();
+    let due = {
+        let mut s = SUMMARY.lock().unwrap_or_else(|e| e.into_inner());
+        s.record(skipped, enabled);
+        s.take_if_due(now)
+    };
+    if let Some(s) = due {
+        tracing::info!(
+            presents = s.presents,
+            empty_presents = s.empty_presents,
+            skipped_events = s.skipped_events,
+            skipped_total = s.skipped_total,
+            skipped_max = s.skipped_max,
+            prepared,
+            configured = CONFIGURED.load(Ordering::Relaxed),
+            generated = COUNTS.generated.load(Ordering::Relaxed),
+            shows_over,
+            shown_elsewhere = SHOWN_ELSEWHERE.load(Ordering::Relaxed),
+            "frame generation: 5s present summary"
+        );
+    }
+}
+
 pub mod mfg;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn present_summary_accumulates_gaps_and_resets_after_interval() {
+        let mut s = PresentSummary::default();
+        assert!(s.take_if_due(1_000_000_000).is_none());
+        s.record(1, true);
+        s.record(3, true);
+        s.record(0, false);
+        assert!(s.take_if_due(5_999_999_999).is_none());
+        let snap = s.take_if_due(6_000_000_000).expect("5s window elapsed");
+        assert_eq!(snap.presents, 3);
+        assert_eq!(snap.empty_presents, 1);
+        assert_eq!(snap.skipped_events, 1);
+        assert_eq!(snap.skipped_total, 2);
+        assert_eq!(snap.skipped_max, 3);
+        assert_eq!(s.presents, 0);
+        assert_eq!(s.skipped_total, 0);
+    }
+
+    #[test]
+    fn can_sample_frame_checks_kind_format_extent_aliasing_and_depth_usage() {
+        let desc = [TEXTURE_2D_DESC, SURFACE_B8G8R8A8_UNORM, 1400, 1050, 1, 1, 0, 0];
+        let f_ptr = 1usize as *mut c_void;
+        let o_ptr = 2usize as *mut c_void;
+        let frame = Resource { resource: f_ptr, description: desc, state: STATE_SHADER_READ };
+        let output = Resource { resource: o_ptr, description: desc, state: STATE_PRESENT };
+        assert!(can_sample_frame(&frame, &output));
+        assert!(!can_sample_frame(&Resource { resource: o_ptr, ..frame }, &output));
+        assert!(!can_sample_frame(&Resource { resource: null_mut(), ..frame }, &output));
+        let mut bad = frame;
+        bad.description[0] = 1;
+        assert!(!can_sample_frame(&bad, &output));
+        bad = frame;
+        bad.description[1] = SURFACE_R8G8B8A8_UNORM;
+        assert!(!can_sample_frame(&bad, &output));
+        bad = frame;
+        bad.description[2] = 1280;
+        assert!(!can_sample_frame(&bad, &output));
+        bad = frame;
+        bad.description[7] = USAGE_DEPTHTARGET;
+        assert!(!can_sample_frame(&bad, &output));
+        bad = frame;
+        bad.description[7] = USAGE_STENCILTARGET;
+        assert!(!can_sample_frame(&bad, &output));
+        bad = frame;
+        bad.description[7] = 1 | 2;
+        assert!(can_sample_frame(&bad, &output));
+    }
+
     #[test]
     fn input_trace_stops_at_its_budget() {
         let events = super::AtomicU64::new(super::INPUT_EVENT_LIMIT - 1);

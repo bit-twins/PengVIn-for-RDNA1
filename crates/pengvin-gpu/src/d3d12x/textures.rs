@@ -414,6 +414,7 @@ impl TrackedTexture {
         let twins = self.twin.iter().chain(&self.stencil_twin).map(|(_, image)| image);
         for image in self.vk_image.iter().chain(twins) {
             image.set_returning(on);
+            super::readback::set_retired(image.image, on);
         }
     }
 
@@ -2913,6 +2914,10 @@ fn ensure_reaching_urgent(
     e.mark_unsynced();
     e.twin = twin;
     e.stencil_twin = stencil_twin;
+    if e.released {
+        images_of(&e.vk_image, &e.twin, &e.stencil_twin)
+            .into_iter().for_each(super::readback::retired);
+    }
     e.shared_shadow = shared_shadow;
     if let Some(depth) = &paired_depth {
         sync::init_image(depth.image.clone());
@@ -5628,7 +5633,7 @@ fn refused(k: usize, at: usize, len: usize, why: &dyn std::fmt::Display) {
     match k {
         0 => tracing::warn!(%at, len, %why, times, "a read of title memory that is not readable: refused"),
         1 => tracing::warn!(%at, len, %why, times, "a write into title memory that is not mapped writable: refused"),
-        _ => tracing::warn!(%at, len, times, "a write into memory the table does not hold, outside the title's space: written unpinned"),
+        _ => tracing::warn!(%at, len, %why, times, "a checked write outside the title reservation failed"),
     }
 }
 
@@ -5649,27 +5654,62 @@ pub fn write(at: u64, src: &[u8]) -> bool {
     if at == 0 {
         return true;
     }
-    fill(at, src.len(), |to| {
+    fill_with(at, src.len(), Some(src), |to| {
         to.copy_from_slice(src);
         Ok::<(), std::convert::Infallible>(())
     })
     .is_some()
 }
 
-/// Has `produce` write `len` bytes of title memory in place, a system call's writes included. `None` where the memory
-/// is not the title's to write, with nothing run. The memory stays mapped until `produce` returns, and what watches it
-/// is told whether or not it failed, as a failed one may have written some.
+/// Runs the producer in place on pinned title pages. For caller-owned host buffers,
+/// stage the full result and commit with a checked copy. A short copy fails the request.
+/// A producer must initialize the full output on success.
 pub fn fill<E>(at: u64, len: usize, produce: impl FnOnce(&mut [u8]) -> Result<(), E>) -> Option<Result<(), E>> {
+    fill_with(at, len, None, produce)
+}
+
+fn fill_with<E>(
+    at: u64,
+    len: usize,
+    ready: Option<&[u8]>,
+    produce: impl FnOnce(&mut [u8]) -> Result<(), E>,
+) -> Option<Result<(), E>> {
     use pengvin_linux::mem::{Access, Refused, SPACE, dirty, pin};
     if len == 0 || at == 0 {
         return Some(produce(&mut []));
     }
     let to = at as usize;
     let pinned = match pin(to, len, Access::ReadWrite) {
-        Ok(pinned) => Some(pinned),
-        Err(Refused::NotReserved) if to.saturating_add(len) <= SPACE.start || to >= SPACE.end => {
-            refused(2, to, len, &Refused::NotReserved);
-            None
+        Ok(pinned) => pinned,
+        Err(Refused::NotReserved) if to.checked_add(len).is_some_and(|end| end <= SPACE.start || to >= SPACE.end) => {
+            // No Rust slice may borrow a destination the table cannot hold.
+            let mut stage = Vec::new();
+            let bytes = if let Some(src) = ready {
+                src
+            } else {
+                if let Err(why) = stage.try_reserve_exact(len) {
+                    refused(2, to, len, &why);
+                    return None;
+                }
+                stage.resize(len, 0);
+                if let Err(e) = produce(&mut stage) {
+                    return Some(Err(e));
+                }
+                &stage
+            };
+            let opened = dirty::open(to, len);
+            // SAFETY: the request hands over exclusive storage for these bytes.
+            // copy_to checks accessibility and can return a short count.
+            let copied = unsafe { pengvin_linux::mem::copy_to(to, bytes) };
+            drop(opened);
+            if copied != 0 {
+                notify_mapped(at, copied as u64);
+            }
+            if copied != len {
+                refused(2, to, len, &format_args!("copied {copied} bytes"));
+                return None;
+            }
+            return Some(Ok(()));
         }
         Err(why) => {
             refused(1, to, len, &why);
@@ -5677,7 +5717,7 @@ pub fn fill<E>(at: u64, len: usize, produce: impl FnOnce(&mut [u8]) -> Result<()
         }
     };
     let opened = dirty::open(to, len);
-    // SAFETY: pinned above, or memory outside the title's space that the caller owns; the title hands the range over
+    // SAFETY: the table pin holds these pages and the title hands the range over
     // for the write.
     let done = produce(unsafe { std::slice::from_raw_parts_mut(to as *mut u8, len) });
     drop(opened);

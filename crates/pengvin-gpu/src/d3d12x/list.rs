@@ -761,11 +761,9 @@ fn absorb_pending_clears(
         return (color_clears, depth_clear);
     }
     let color_count = rtvs.len().min(8);
-    let mut remaining = Vec::new();
-    for pc in pending.drain(..) {
+    pending.retain(|pc| {
         if pc.att.width != w || pc.att.height != h || pc.layers() != layers {
-            remaining.push(pc);
-            continue;
+            return true;
         }
         if !pc.depth {
             let mut matched = None;
@@ -786,18 +784,17 @@ fn absorb_pending_clears(
                 && color_clears[idx].is_none()
             {
                 color_clears[idx] = Some(pc.value);
-                continue;
+                return false;
             }
         } else if let Some(bound) = dsv
             && bound.view == pc.att.view
             && depth_clear.is_none()
         {
             depth_clear = Some((pc.aspect, pc.value));
-            continue;
+            return false;
         }
-        remaining.push(pc);
-    }
-    *pending = remaining;
+        true
+    });
     (color_clears, depth_clear)
 }
 
@@ -2466,7 +2463,13 @@ impl CommandList {
         if self.pending_clears.is_empty() {
             return;
         }
-        let clears = std::mem::take(&mut self.pending_clears);
+        let mut clears = std::mem::take(&mut self.pending_clears);
+        self.record_clears(&clears);
+        clears.clear();
+        self.pending_clears = clears;
+    }
+
+    fn record_clears(&mut self, mut rest: &[PendingClear]) {
         if self.cmd == 0 {
             return;
         }
@@ -2474,7 +2477,6 @@ impl CommandList {
             return;
         };
         self.stray();
-        let mut rest = &clears[..];
         while !rest.is_empty() {
             let (pass, after) = rest.split_at(clears_in_one_pass(rest));
             rest = after;
@@ -3563,6 +3565,11 @@ impl CommandList {
         if let Some(log) = &mut self.work { log.add(self.cmd, Input::Resume); }
         if changed {
             self.binds.bound(true, self.draws_recorded, ids);
+            if super::submit_witness::enabled()
+                && let Some(&(_, turn)) = self.opened.iter().rev().find(|&&(cmd, _)| cmd == self.cmd)
+            {
+                super::submit_witness::bound(self.cmd, turn, ids);
+            }
             if self.graphics.bound.is_none() {
                 self.bind_sets(vk, true);
             }
@@ -4466,7 +4473,13 @@ impl CommandList {
             let variant = bound.variant();
             let other = changed || variant != self.compute_variant;
             if other {
-                self.binds.bound(false, self.draws_recorded, bound.programs());
+                let witness_ids = bound.programs();
+                self.binds.bound(false, self.draws_recorded, witness_ids);
+                if super::submit_witness::enabled()
+                    && let Some(&(_, turn)) = self.opened.iter().rev().find(|&&(cmd, _)| cmd == self.cmd)
+                {
+                    super::submit_witness::bound(self.cmd, turn, witness_ids);
+                }
                 if variant != self.compute_variant {
                     self.cmd_pushed_pso = 0;
                 }
@@ -4885,7 +4898,10 @@ impl CommandList {
         #[cfg(feature = "frame-work")]
         self.witnessed("marker", &[u64::from(stage != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT), u64::from(values[0])], &[(witness::Usage::Marker, dst, 4 * values.len() as u64, 0)]);
         self.seg_work = true;
-        self.run_batch();
+        // Top-of-pipe markers never wait for prior GPU writes, and `self.cmd` executes after `batch.cmd`.
+        if stage != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT {
+            self.run_batch();
+        }
         if stage == RELEASED || self.planned() || self.queries.has_pending_clocks() {
             self.end_rendering();
         }
@@ -4998,7 +5014,8 @@ impl CommandList {
             return false;
         }
         if !self.cut(Hold::Memory(gate)) {
-            tracing::error!(?gate, kind = self.kind, "a memory wait has no command buffer to continue in: it waits on the GPU");
+            // The caller must first determine whether the card fallback records successfully.
+            // Never log here: an unrepresentable wait takes the lock-free terminal path.
             return false;
         }
         static SEEN: [std::sync::Once; 4] = [const { std::sync::Once::new() }; 4];
@@ -5948,6 +5965,76 @@ extern "win64" fn targets(this: This, count: u32, rtv_handles: *const u64, singl
     l.targets_dirty_cleared = false;
 }
 
+/// Returns `true` when every legacy resource barrier only orders rasterization / attachment /
+/// pixel-shader / resolve stages and therefore cannot reorder against compute dispatches hoisted
+/// into `batch.cmd` (`batch.records` or `mesh_stream`).
+pub(super) fn barriers_gfx_only(slice: &[D3d12ResourceBarrier]) -> bool {
+    const GFX_STATES: u32 = barriers::STATE_RENDER_TARGET
+        | barriers::STATE_DEPTH_WRITE
+        | barriers::STATE_DEPTH_READ
+        | barriers::STATE_PIXEL_SHADER_RESOURCE
+        | barriers::STATE_RESOLVE_SOURCE
+        | barriers::STATE_RESOLVE_DEST;
+    slice.iter().all(|b| {
+        b.ty == 0
+            && b.flags == 0
+            && b.transition.state_before != 0
+            && b.transition.state_after != 0
+            && (b.transition.state_before & !GFX_STATES) == 0
+            && (b.transition.state_after & !GFX_STATES) == 0
+    })
+}
+
+/// Returns `true` when every Enhanced Barrier group contains only texture barriers whose sync and
+/// access masks stay strictly within rasterization / attachment / pixel-shader / resolve stages
+/// (excluding `SYNC_NONE`, compute, non-pixel shading, copies, indirect, CBV/VB/IB, and UAV).
+pub(super) fn barrier_groups_gfx_only(groups: &[D3d12BarrierGroup]) -> bool {
+    const SYNC_PIXEL_SHADING: u32 = 0x10;
+    const SYNC_DEPTH_STENCIL: u32 = 0x20;
+    const SYNC_RENDER_TARGET: u32 = 0x40;
+    const SYNC_RESOLVE: u32 = 0x400;
+    const GFX_SYNC: u32 = SYNC_PIXEL_SHADING | SYNC_DEPTH_STENCIL | SYNC_RENDER_TARGET | SYNC_RESOLVE;
+
+    const ACCESS_RENDER_TARGET: u32 = 0x8;
+    const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
+    const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
+    const ACCESS_SHADER_RESOURCE: u32 = 0x80;
+    const ACCESS_RESOLVE_DEST: u32 = 0x1000;
+    const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
+    const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+    const GFX_ACCESS: u32 = ACCESS_RENDER_TARGET
+        | ACCESS_DEPTH_STENCIL_WRITE
+        | ACCESS_DEPTH_STENCIL_READ
+        | ACCESS_SHADER_RESOURCE
+        | ACCESS_RESOLVE_DEST
+        | ACCESS_RESOLVE_SOURCE
+        | ACCESS_NO_ACCESS;
+
+    groups.iter().all(|g| {
+        if g.ty != 1 || g.ptr.is_null() || g.count > 4096 {
+            return false;
+        }
+        for k in 0..g.count as usize {
+            // SAFETY: caller guarantees `g.count` entries of `TEXTURE_BARRIER_BYTES` each.
+            let words = unsafe { g.ptr.add(k * barriers::TEXTURE_BARRIER_BYTES).cast::<u32>() };
+            let sync_before = unsafe { words.add(0).read_unaligned() };
+            let sync_after = unsafe { words.add(1).read_unaligned() };
+            let access_before = unsafe { words.add(2).read_unaligned() };
+            let access_after = unsafe { words.add(3).read_unaligned() };
+            if sync_before == 0
+                || sync_after == 0
+                || (sync_before & !GFX_SYNC) != 0
+                || (sync_after & !GFX_SYNC) != 0
+                || (access_before & !GFX_ACCESS) != 0
+                || (access_after & !GFX_ACCESS) != 0
+            {
+                return false;
+            }
+        }
+        true
+    })
+}
+
 extern "win64" fn barrier(this: This, n: u32, ptr: *const D3d12ResourceBarrier) -> u32 {
     if n == 0 || ptr.is_null() {
         return 0;
@@ -5960,8 +6047,13 @@ extern "win64" fn barrier(this: This, n: u32, ptr: *const D3d12ResourceBarrier) 
     if l.planned() {
         barriers::asks_of_resources(slice, &mut asks);
         l.before_asks();
-    } else {
+    } else if super::texture_layers::any() || !barriers_gfx_only(slice) {
         l.barrier_point();
+        l.measured = measured;
+    } else {
+        // Gfx-only barriers cannot reorder against hoisted batch compute: no batch flush needed.
+        l.pause_rendering();
+        l.rest();
         l.measured = measured;
     }
     #[cfg(feature = "frame-work")]
@@ -6038,7 +6130,10 @@ fn barriers_now(this: This, n: u32, groups: *const D3d12BarrierGroup) {
         return l.plan_groups(slice, queue);
     }
     let measured = l.measured;
-    l.run_batch();
+    let gfx_only = !super::texture_layers::any() && barrier_groups_gfx_only(slice);
+    if !gfx_only {
+        l.run_batch();
+    }
     let paused_pass = l.rendering;
     let empty_range = VkImageSubresourceRange::whole(0, 1, 1);
     let mut paused_imgs = [(0u64, empty_range, false); 9];
@@ -6064,7 +6159,13 @@ fn barriers_now(this: This, n: u32, groups: *const D3d12BarrierGroup) {
         depth_fallback,
         images: &paused_imgs[..paused_len],
     };
-    l.barrier_point();
+    if gfx_only {
+        // Gfx-only groups cannot reorder against hoisted batch compute: no batch flush needed.
+        l.pause_rendering();
+        l.rest();
+    } else {
+        l.barrier_point();
+    }
     l.measured = measured;
     #[cfg(feature = "frame-work")]
     l.witness_groups(slice);
@@ -6165,6 +6266,13 @@ fn clear_attachment(
     if rects.is_empty() {
         return false;
     }
+    // Preserve OURS here (not THEIRS, which deferred this flush past the fast
+    // returns below): in planned mode the flush is already skipped, so the
+    // `pending_clears`/`clear_in_twin` fast paths run batch-free where the
+    // plan seals their ordering; unplanned, an open batch lives on a
+    // continuation cmd and `clear_in_twin` records directly on `l.cmd`
+    // (and may `flush_pending_clears` on an image collision), so the batch
+    // must be played first for those records to stay in segment order.
     if !l.planned() || att.packed4.is_some() || l.has_predicate() {
         l.run_batch();
     }

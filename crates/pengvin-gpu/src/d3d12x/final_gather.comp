@@ -22,6 +22,16 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Des
 
 #define TSharp spirv_type(id = 23, uint, 8)
 spirv_instruction(id = 80) TSharp makeTSharp(uint a0, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6, uint a7);
+#ifdef PENGVIN_GFX101
+TSharp makeCheckedTSharp(uint a0, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6, uint a7) {
+    bool is_image = (a3 >> 28u) >= 8u;
+    return makeTSharp(
+        is_image ? a0 : 0u, is_image ? a1 : 0u, is_image ? a2 : 0u, is_image ? a3 : 0u,
+        is_image ? a4 : 0u, is_image ? a5 : 0u, is_image ? a6 : 0u, is_image ? a7 : 0u
+    );
+}
+#define makeTSharp makeCheckedTSharp
+#endif
 spirv_instruction(set = "RADV.raw_desc", id = 1) vec4 rawSample(uint f, TSharp t, uvec4 s, vec4 coords, vec4 aux, vec4 ddx, vec4 ddy, uint off);
 spirv_instruction(set = "RADV.raw_desc", id = 4) vec4 rawImageLoadF(uint f, TSharp t, ivec4 coords, int sample_idx);
 spirv_instruction(set = "RADV.raw_desc", id = 4) uvec4 rawImageLoadU(uint f, TSharp t, ivec4 coords, int sample_idx);
@@ -75,6 +85,8 @@ uvec4 rawBuffer(uvec4 d) {
     uint stride = max(bitfieldExtract(d.y, 16, 14), 1u);
 #ifdef PENGVIN_GFX11
     return uvec4(d.x, d.y & 65535u, d.z * stride, 0x30016facu);
+#elif defined(PENGVIN_GFX101)
+    return uvec4(d.x, d.y & 0xc000ffffu, d.z * stride, (d.w & 0xcfffffffu) | 0x31000000u);
 #else
     return uvec4(d.x, d.y & 0xc000ffffu, d.z * stride, (d.w & 0xcfffffffu) | 0x30000000u);
 #endif
@@ -179,7 +191,11 @@ void checkedTypedDesc(uvec4 d, uint idx, out uvec4 rawDesc, out uint off, out bo
     uint sel = d.w & 7u;
     fillW = (channels < 4u) && (sel == 7u);
     if (sel >= channels + 4u) sel = fillW ? 1u : 0u;
+#ifdef PENGVIN_GFX101
+    uint w3 = (d.w & 0xc067fff8u) | 0x31000000u | (channels != 0u ? sel : 0u);
+#else
     uint w3 = (d.w & 0xc067fff8u) | 0x30000000u | (channels != 0u ? sel : 0u);
+#endif
     if (channels == 0u) w3 = (w3 & ~0x0007f000u) | (20u << 12u);
     rawDesc = uvec4(d.x & ~15u, d.y & 0xffffu, 0x7ffffff0u, w3);
 }

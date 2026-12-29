@@ -3,8 +3,11 @@ use std::collections::HashMap;
 use crate::gfx10::exec::{EXEC, Host, Machine, Program, Wave};
 use crate::harness::asm::Arg;
 
-use super::super::{Addresses, Descriptors, RayNodes, ShaderOptions, Target, translate_gfx10_to_spirv};
-use super::{S_ENDPGM, asm, s_mov, simt, words_to_bytes};
+use super::super::ops::{OP_CONSTANT, OP_FUNCTION, OP_FUNCTION_END, OP_I_NOT_EQUAL, OP_NAME};
+use super::super::{
+    Addresses, Descriptors, HostGfx, RayNodes, ShaderOptions, Target, translate_gfx10_to_spirv,
+};
+use super::{S_ENDPGM, asm, assert_spirv_valid, s_mov, simt, spirv_insts, words_to_bytes};
 
 pub(super) const LANES: usize = 32;
 const RAYS: u32 = 0x1_0000;
@@ -294,4 +297,53 @@ fn check_against_the_interpreter(code: &[u8], options: &ShaderOptions) {
     for kind in 0..6 {
         assert!(hits.get(&kind).copied().unwrap_or(0) >= 10, "{hits:?}");
     }
+}
+
+fn card(rtz_f32: bool, gfx: HostGfx) -> ShaderOptions {
+    let mut options = rounding(rtz_f32);
+    options.target.gfx = gfx;
+    options
+}
+
+fn name_of(id: u32, insts: &[(u32, &[u32])]) -> Option<Vec<u8>> {
+    insts.iter().find_map(|&(op, a)| {
+        (op == OP_NAME && a.len() >= 2 && a[0] == id)
+            .then(|| a[1..].iter().flat_map(|w| w.to_le_bytes()).take_while(|&b| b != 0).collect())
+    })
+}
+
+/// The instructions of the helper function ray_nodes_intersect.
+fn helper<'a>(insts: &[(u32, &'a [u32])]) -> Vec<(u32, &'a [u32])> {
+    let id = insts
+        .iter()
+        .find_map(|&(op, a)| (op == OP_NAME && name_of(a[0], insts).as_deref() == Some(b"ray_nodes_intersect")).then_some(a[0]))
+        .expect("ray_nodes_intersect helper present");
+    let start = insts.iter().position(|&(op, a)| op == OP_FUNCTION && a[1] == id).expect("helper body");
+    let len = insts[start..].iter().position(|&(op, _)| op == OP_FUNCTION_END).unwrap();
+    insts[start..start + len].to_vec()
+}
+
+#[test]
+fn rdna1_lowered_ray_nodes_honor_rq_part_off_and_validate() {
+    const WORD: u64 = (1u64 << 37) - (20 << 20) + 64;
+    let mut opts = card(true, HostGfx::Gfx10_1);
+    opts.strip_custom_ext_for_validation = true;
+    let without = translate_gfx10_to_spirv(&program(), &opts).unwrap();
+    opts.rq_part_off = Some((WORD, 1u32 << 0));
+    let with = translate_gfx10_to_spirv(&program(), &opts).unwrap();
+    assert_spirv_valid(&with.as_bytes());
+    assert_ne!(without.words, with.words, "rq_part_off must gate lowered ray_nodes_intersect");
+    let body = helper(&spirv_insts(&with.words));
+    assert!(
+        body.iter().any(|&(op, _)| op == OP_I_NOT_EQUAL),
+        "expected live part_off != 0 guard in ray_nodes_intersect helper"
+    );
+    // Must select triangle miss (0x7F80_0000, 0x3F80_0000, 0, 0) vs box miss (u32::MAX).
+    let consts = spirv_insts(&with.words);
+    let has_u32 = |val: u32| {
+        consts
+            .iter()
+            .any(|&(op, d)| op == OP_CONSTANT && d.len() == 3 && d[2] == val)
+    };
+    assert!(has_u32(0x7F80_0000) && has_u32(0x3F80_0000) && has_u32(u32::MAX));
 }

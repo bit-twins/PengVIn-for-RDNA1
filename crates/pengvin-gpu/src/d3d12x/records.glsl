@@ -52,13 +52,15 @@ uint groups(u64vec2 pair, uint i, Record draw) {
     return work(pair.x, draw.stats, draw.most).x;
 }
 
-void stream(uint64_t address, uint n, uint vertices, uint first, uint groupBytes) {
+void stream(uint64_t address, uint n, uint vertices, uint first, uint groupBytes, bool compact) {
     Result dst = Result(address);
     bool indexed = (vertices & STREAM_INDEXED) != 0u;
     dst.word[0] = n;
     dst.word[1] = 1;
     dst.word[2] = 1;
-    dst.word[3] = indexed ? (vertices & (STREAM_INDEXED - 1u)) * n : vertices;
+    // Compact prims: the mesh shader's epilogue raises vertexCount from 0 with atomicUMax
+    // (live prims * corners), so presetting vertices here would keep the count at the max.
+    dst.word[3] = compact ? 0u : (indexed ? (vertices & (STREAM_INDEXED - 1u)) * n : vertices);
     dst.word[4] = indexed ? 1u : n;
     dst.word[5] = indexed ? first * (groupBytes >> 2) : 0u;
     dst.word[6] = indexed ? 0u : first;

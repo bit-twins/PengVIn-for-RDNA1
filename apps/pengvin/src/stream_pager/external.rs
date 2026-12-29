@@ -312,7 +312,7 @@ fn store_range(store: Store) -> (u32, u32) {
 
 /// In place of the streaming allocator's first call (`fn(map) -> bool`, whether the map's small
 /// chunks go to the tiny slab), with the request's map: announces the physical chunks of an
-/// external request or a texture dictionary's for this thread's next chunk allocations, clears
+/// external, dictionary or BVH request for this thread's next chunk allocations, clears
 /// what was announced for any other request, then answers as the stock test does.
 extern "win64" fn allocating(map: *const u8) -> u8 {
     // SAFETY: the map of a request (the allocator's one caller passes the request `+8`) of at
@@ -333,6 +333,18 @@ extern "win64" fn allocating(map: *const u8) -> u8 {
     // SAFETY: the stock test, checked with the allocator's code before its call was pointed here.
     let stock: extern "win64" fn(*const u8) -> u8 = unsafe { std::mem::transmute(STOCK.load(Relaxed)) };
     stock(map)
+}
+
+// Use the real classifier and announcer for the owner's independent CPU-backing test.
+// No global/module state is needed, so this can run concurrently with the entry test.
+#[cfg(test)]
+pub(super) fn test_route_single_physical(index: u32, bytes: &[u8]) -> Option<Store> {
+    let next = Next::new();
+    next.announce(in_ram(index, bytes, [(0x5000, 0x200), (0x7000, 0x200), (0xB000, 0x200), (0xD000, 0x200)]));
+    match next.map(bytes) {
+        Taken::InRam(store) => Some(store),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -361,6 +373,136 @@ mod tests {
             m.extend_from_slice(&chunk);
         }
         m
+    }
+
+    /// The stores' ranges as the tests lay them out: external from 0x5000, texture dictionaries
+    /// from 0x7000, 0x200 slots each.
+    const RANGES: [(u32, u32); STORES] = [(0x5000, 0x200), (0x7000, 0x200), (0xB000, 0x200), (0xD000, 0x200)];
+
+    #[test]
+    fn an_index_is_the_stores_from_its_first_for_its_slot_count_flags_aside() {
+        let cases = [
+            ("its first", 0x5000, true),
+            ("its last", 0x5000 + 0x1FF, true),
+            ("one past its last", 0x5000 + 0x200, false),
+            ("the module before it", 0x4FFF, false),
+            ("its first, the request busy", 0x8000_5000, true),
+            ("its first, the request's other flag", 0x1000_5000, true),
+            ("no index", 0x0FFF_FFFF, false),
+        ];
+        for (name, index, want) in cases {
+            assert_eq!(in_module(index, 0x5000, 0x200), want, "{name}");
+        }
+        assert!(!in_module(0x5000, 0x5000, 0), "a store with no slots yet holds none");
+    }
+
+    #[test]
+    fn an_external_requests_one_physical_chunk_and_a_texture_dictionarys_physical_chunks_go_to_ram() {
+        type MapCase<'a> = (&'a str, u32, Vec<u8>, Option<(Store, Vec<u64>)>);
+        let cases: [MapCase<'_>; 10] = [
+            ("an external request's physical chunk", 0x5007, map_of(&[], &[0x6000]), Some((Store::External, vec![0x6000]))),
+            ("another external request's", 0x5009, map_of(&[], &[0x7d0]), Some((Store::External, vec![0x7d0]))),
+            ("an external request's virtual chunk", 0x5007, map_of(&[0x6000], &[]), None),
+            ("an external request's empty chunk", 0x5007, map_of(&[], &[0]), None),
+            ("an external request of two chunks", 0x5007, map_of(&[], &[0x6000, 0x6000]), None),
+            ("a streamed resource's chunk of the same shape", 0x9008, map_of(&[], &[0x6000]), None),
+            (
+                "a texture dictionary's physical chunks, its virtual ones aside",
+                0x7003,
+                map_of(&[0x2000, 0x800], &[0x40000, 0x10000, 0x600]),
+                Some((Store::Txd, vec![0x40000, 0x10000, 0x600])),
+            ),
+            ("a texture dictionary's, busy", 0x8000_7003, map_of(&[], &[0x8000]), Some((Store::Txd, vec![0x8000]))),
+            ("a texture dictionary of virtual chunks only", 0x7003, map_of(&[0x2000], &[]), None),
+            ("a drawable's chunks, beside the texture dictionaries", 0x7200, map_of(&[0x2000], &[0x40000]), None),
+        ];
+        for (name, index, built, want) in cases {
+            assert_eq!(in_ram(index, &built, RANGES), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn bvh_ranges_include_only_announced_physical_chunks_and_keep_old_policy() {
+        for (index, store) in [(0x8000_B000, Store::Bvh), (0xB1FF, Store::Bvh), (0xD000, Store::Bvh2), (0xD1FF, Store::Bvh2)] {
+            assert_eq!(in_ram(index, &map_of(&[0x1000], &[0x20000, 0x400]), RANGES),
+                Some((store, vec![0x20000, 0x400])));
+            assert_eq!(in_ram(index, &map_of(&[0x1000], &[]), RANGES), None);
+            assert_eq!(in_ram(index, &[0, 1], RANGES), None, "truncated map cannot announce");
+        }
+        for index in [0xAFFF, 0xB200, 0xCFFF, 0xD200, 0x9001] {
+            assert_eq!(in_ram(index, &map_of(&[], &[0x20000]), RANGES), None);
+        }
+        let mut absent = RANGES;
+        absent[Store::Bvh as usize] = (0, 0);
+        assert_eq!(in_ram(0xB000, &map_of(&[], &[0x20000]), absent), None);
+        let mut overlap = RANGES;
+        overlap[Store::Bvh as usize] = RANGES[Store::Txd as usize];
+        assert_eq!(in_ram(0x7000, &map_of(&[], &[0x20000]), overlap), Some((Store::Txd, vec![0x20000])));
+        overlap[Store::Bvh as usize] = RANGES[Store::External as usize];
+        assert_eq!(in_ram(0x5000, &map_of(&[], &[0x20000]), overlap), Some((Store::External, vec![0x20000])));
+        assert_eq!(in_ram(0x5000, &map_of(&[], &[0x1000, 0x20000]), overlap), None,
+            "External's existing one-physical restriction is not overridden");
+    }
+
+    #[test]
+    fn the_threads_next_physical_allocations_take_the_chunks_announced_in_order_and_only_those() {
+        // What the map allocation is given: the allocator's own map of one chunk.
+        let cases = [
+            ("the chunk announced", map(true, 0x6000), Taken::InRam(Store::External)),
+            ("another size", map(true, 0x7000), Taken::Other(Store::External)),
+        ];
+        for (name, given, want) in cases {
+            let next = Next::new();
+            assert_eq!(next.announce(Some((Store::External, vec![0x6000]))), None, "{name}");
+            assert_eq!(next.map(&given), want, "{name}");
+            // Taken either way: the allocation after it, of the same map, is no announced one.
+            assert_eq!(next.map(&given), Taken::Nothing, "{name}");
+        }
+        let next = Next::new();
+        assert_eq!(next.map(&map(true, 0x6000)), Taken::Nothing, "nothing announced: a streamed chunk of that size");
+
+        // A texture dictionary's: its virtual chunks come first and take nothing, its physical
+        // ones are taken in order, by the map allocation or the tiny slab.
+        next.announce(Some((Store::Txd, vec![0x40000, 0x600, 0x10000])));
+        assert_eq!(next.map(&map(false, 0x2000)), Taken::Nothing, "a virtual chunk");
+        assert_eq!(next.tiny(0x800, false), Taken::Nothing, "a virtual tiny chunk");
+        assert_eq!(next.map(&map(true, 0x40000)), Taken::InRam(Store::Txd));
+        assert_eq!(next.tiny(0x600, true), Taken::InRam(Store::Txd));
+        assert_eq!(next.map(&map(true, 0x10000)), Taken::InRam(Store::Txd));
+        assert_eq!(next.map(&map(true, 0x10000)), Taken::Nothing, "all taken");
+        // Out of order: the rest are dropped, not matched later.
+        next.announce(Some((Store::Txd, vec![0x40000, 0x10000])));
+        assert_eq!(next.map(&map(true, 0x10000)), Taken::Other(Store::Txd));
+        assert_eq!(next.map(&map(true, 0x40000)), Taken::Nothing);
+
+        // The tiny slab is asked for the chunk's size rounded up to its class's 256 bytes.
+        let tiny = [
+            ("a tiny chunk, rounded", 0x7d0, 0x800, Taken::InRam(Store::External)),
+            ("a whole class size", 0x100, 0x100, Taken::InRam(Store::External)),
+            ("another size", 0x7d0, 0x700, Taken::Other(Store::External)),
+            ("a chunk too large for the slab", 0x6000, 0x6000, Taken::Other(Store::External)),
+        ];
+        for (name, announced, asked, want) in tiny {
+            let next = Next::new();
+            next.announce(Some((Store::External, vec![announced])));
+            assert_eq!(next.tiny(asked, true), want, "{name}");
+            assert_eq!(next.tiny(asked, true), Taken::Nothing, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_request_entered_after_an_announcement_clears_it_and_tells_what_was_never_allocated() {
+        let next = Next::new();
+        assert_eq!(next.announce(Some((Store::Txd, vec![0x6000, 0x4000]))), None);
+        assert_eq!(next.map(&map(true, 0x6000)), Taken::InRam(Store::Txd));
+        // The next request, a streamed resource's of the same shape: nothing left to take.
+        assert_eq!(next.announce(None), Some(Store::Txd), "a chunk announced was never allocated");
+        assert_eq!(next.map(&map(true, 0x4000)), Taken::Nothing);
+        assert_eq!(next.announce(None), None);
+        // All allocated: nothing told at the next entry.
+        next.announce(Some((Store::External, vec![0x6000])));
+        assert_eq!(next.map(&map(true, 0x6000)), Taken::InRam(Store::External));
+        assert_eq!(next.announce(None), None);
     }
 
     /// A streaming request's bytes: its index, its state and its map, contiguous as the title lays them out (the map at `+8`).
@@ -486,5 +628,14 @@ mod tests {
             [1, 1, 0, 0, 0x10000]
         );
         assert_eq!(of(Store::Txd, ASKED), 1, "a BVH request is not counted as a texture dictionary's");
+        // A mismatched physical or a new unrelated request must not leak a prior BVH announcement.
+        assert_eq!(enter_the_allocator(&bvh), 0);
+        assert_eq!(takes_map(&map(true, 0x9999)), None);
+        assert_eq!(takes_map(&map(true, 0x20000)), None);
+        assert_eq!(of(Store::Bvh, DROPPED), 1);
+        assert_eq!(enter_the_allocator(&bvh2), 0);
+        assert_eq!(enter_the_allocator(&streamed), 0);
+        assert_eq!(takes_map(&map(true, 0x10000)), None);
+        assert_eq!(of(Store::Bvh2, DROPPED), 1);
     }
 }

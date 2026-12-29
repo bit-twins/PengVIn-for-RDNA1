@@ -272,6 +272,7 @@ rows! {
             "dev.unified_nvidia" Hidden NextLaunch,
             "dev.rt_cores" Hidden NextLaunch,
             "dev.recoded_shaders" Hidden NextLaunch,
+            "dev.urgent_retile" Hidden NextLaunch,
         ],
         "Memory": [
             "run.keep_free" Launcher NextLaunch,

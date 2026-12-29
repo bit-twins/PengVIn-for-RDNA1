@@ -78,6 +78,8 @@ pub struct Settings {
     pub rt_cores: bool,
     pub portable: Portable,
     pub compute_lanes: bool,
+    /// Launch-only diagnostic: disable urgent retile admission without changing the queue plan.
+    pub urgent_retile: bool,
     pub affinity: Affinity,
     pub world_draws: Option<DrawRange>,
     pub card_detail: CardDetail,
@@ -394,6 +396,7 @@ impl Settings {
             rt_cores: true,
             portable: Portable::default(),
             compute_lanes: true,
+            urgent_retile: true,
             affinity: Affinity::default(),
             world_draws: None,
             card_detail: CardDetail::default(),

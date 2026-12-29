@@ -434,6 +434,11 @@ pub(crate) fn encode_buffer_view(
     flags: u32,
     mapping: u32,
 ) -> BufferPublication {
+    // Null base (THEIRS 5e3159b) emits the empty descriptor instead of a view
+    // placed at an offset from address 0 (or warning on the address first).
+    if address == 0 {
+        return BufferPublication { words: [0; 8], va: 0 };
+    }
     let raw = flags & RAW_BUFFER_FLAG != 0;
     let structured = stride != 0 && (format == 0 || flags & 2 == 0);
     let elem = if raw {
@@ -618,6 +623,31 @@ mod tests {
         let typed = encode_typed_buffer_vsharp(va, 128, 16, 2, DEFAULT_MAPPING);
         assert_eq!(decode_vsharp_range(typed), Some((va, 128 * 16, 16)));
         assert_eq!((typed[3] >> 12) & 0x7F, 77);
+    }
+
+    #[test]
+    fn encode_buffer_view_null_base_emits_null_descriptor() {
+        // Adapted to the OURS signature (address, bytes, format, first, count,
+        // stride, flags, mapping): no separate storage flag any more.
+        let null = BufferPublication { words: [0; 8], va: 0 };
+        for first in [0u64, 1024, 2048] {
+            assert_eq!(encode_buffer_view(0, 4096, 39, first, 64, 0, RAW_BUFFER_FLAG, DEFAULT_MAPPING), null);
+            assert_eq!(encode_buffer_view(0, 4096, 0, first, 10, 32, 0, DEFAULT_MAPPING), null);
+            assert_eq!(encode_buffer_view(0, 4096, 42, first, 64, 0, 0, DEFAULT_MAPPING), null);
+        }
+        // True null publication matches the empty descriptor slot.
+        assert_eq!(encode_structure_view(Some(&[0, STRUCTURE_VIEW, 0, 0, 0, 0, 0, 0, 0, 0])), Some(null));
+        // Nonzero-base parity for raw/structured (typed va only: its words pass
+        // through the card-buffer placement upstream 0.3.3 added on top).
+        let base = 0x1000_0000u64;
+        let raw = encode_buffer_view(base, 8192, 39, 1024, 64, 0, RAW_BUFFER_FLAG, DEFAULT_MAPPING);
+        assert_eq!(raw.va, base + 1024 * 4);
+        assert_eq!(raw.words, widen(encode_raw_buffer_vsharp(base + 4096, 256)));
+        let structured = encode_buffer_view(base, 8192, 0, 128, 10, 32, 0, DEFAULT_MAPPING);
+        assert_eq!(structured.va, base + 128 * 32);
+        assert_eq!(structured.words, widen(encode_structured_buffer_vsharp(base + 4096, 10, 32)));
+        let typed = encode_buffer_view(base, 16384, 42, 2048, 64, 0, 0, DEFAULT_MAPPING);
+        assert_eq!(typed.va, base + 2048 * 4);
     }
 
     #[test]

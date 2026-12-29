@@ -140,6 +140,13 @@ debug = false
 [profile.release.package.pengvin-link]
 opt-level = 1
 
+# Opt-in Fat LTO + single codegen unit profile (used by scripts/build-pgo-gfx1011.sh
+# when sufficient disk is free; default `release` stays thin-LTO for fast builds).
+[profile.release-lto]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
 [profile.quick]
 inherits = "release"
 lto = "off"

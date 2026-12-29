@@ -27,7 +27,7 @@ pub(crate) struct LivingTop {
 impl LivingTop {
     pub(crate) fn list(address: u64) -> Option<Self> {
         start();
-        if READY.get() != Some(&true) {
+        if READY.get() != Some(&true) || !crate::host_rt::ray_tracing_loaded() {
             return None;
         }
         (0..ROWS).find(|&row| Self::word(row).compare_exchange(0, address, Ordering::AcqRel, Ordering::Relaxed).is_ok()).map(|row| Self { row, address })
@@ -53,6 +53,19 @@ impl Drop for LivingTop {
     }
 }
 
+/// Mask switching off all three ray-tracing parts when `load_ray_tracing = false` on `Lowered`
+/// (matching `RayNodes::Structures`, which builds an empty 0-instance TLAS in that mode).
+const ALL_PARTS_OFF: u32 = crate::host_rt::parts::Part::Reflections.bit()
+    | crate::host_rt::parts::Part::Lighting.bit()
+    | crate::host_rt::parts::Part::Shadows.bit();
+
+fn supports_part_switch(target: &pengvin_shader::Target) -> bool {
+    matches!(
+        target.ray_nodes,
+        pengvin_shader::RayNodes::Structures | pengvin_shader::RayNodes::Lowered
+    )
+}
+
 pub(crate) fn counter(target: &pengvin_shader::Target) -> Option<u64> {
     (target.ray_nodes == pengvin_shader::RayNodes::Structures)
         .then(|| if crate::host_rt::ray_tracing_loaded() { COUNTER } else { 0 })
@@ -64,7 +77,7 @@ fn counter_active(target: &pengvin_shader::Target) -> bool {
 
 /// The switch a ray-query program reads: the parts word and its part's bit.
 pub(crate) fn part_switch(target: &pengvin_shader::Target, program: u32) -> Option<(u64, u32)> {
-    if !counter_active(target) {
+    if !supports_part_switch(target) {
         return None;
     }
     let program = super::pro_shadows::shipped_id(program);
@@ -119,10 +132,40 @@ pub(crate) fn tmax_cap(target: &pengvin_shader::Target, program: u32) -> Option<
     )
 }
 
+fn effective_parts_off(
+    ray_nodes: pengvin_shader::RayNodes,
+    loaded: bool,
+    parts_mask: u32,
+) -> u32 {
+    if ray_nodes == pengvin_shader::RayNodes::Lowered && !loaded {
+        ALL_PARTS_OFF
+    } else {
+        parts_mask
+    }
+}
+
 pub(crate) fn write_parts_off(mask: u32) {
+    // Apply the Lowered/!loaded override here too, so the menu toggle in
+    // `host_rt::parts::set_parts_off` keeps it without needing `sync_parts_off`.
+    // Idempotent: `sync_parts_off` already passes the effective mask.
+    let mask = effective_parts_off(
+        super::backend::shader_target().ray_nodes,
+        crate::host_rt::ray_tracing_loaded(),
+        mask,
+    );
     if READY.get() == Some(&true) {
         unsafe { (*(PARTS_OFF as *const AtomicU32)).store(mask, Ordering::Release) };
     }
+}
+
+pub(crate) fn sync_parts_off() {
+    let ray_nodes = super::backend::shader_target().ray_nodes;
+    let mask = effective_parts_off(
+        ray_nodes,
+        crate::host_rt::ray_tracing_loaded(),
+        crate::host_rt::parts::parts_off(),
+    );
+    write_parts_off(mask);
 }
 
 static READY: OnceLock<bool> = OnceLock::new();
@@ -130,9 +173,7 @@ static REPORTED: AtomicU32 = AtomicU32::new(0);
 static DEAD_REPORTED: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn start() {
-    if !crate::host_rt::ray_tracing_loaded()
-        || super::backend::shader_target().ray_nodes != pengvin_shader::RayNodes::Structures
-    {
+    if !supports_part_switch(&super::backend::shader_target()) {
         return;
     }
     READY.get_or_init(|| {
@@ -143,7 +184,7 @@ pub(crate) fn start() {
         unsafe { std::ptr::write_bytes(COUNTER as *mut u8, 0, BYTES) };
         true
     });
-    write_parts_off(crate::host_rt::parts::parts_off());
+    sync_parts_off();
 }
 
 fn take_new(current: u32, reported: &AtomicU32) -> Option<u32> {
@@ -174,5 +215,74 @@ pub(crate) fn report() {
     }
     if let Some(total) = take_new(dead_records(), &DEAD_REPORTED) {
         tracing::error!(lanes = total, "rays missed: no living top tree is recorded at the title's address");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host_rt::parts::Part;
+
+    #[test]
+    fn lowered_effective_parts_off_matches_structures_without_sky_leak() {
+        let shadows = Part::Shadows.bit();
+        let refl_only = Part::Lighting.bit() | Part::Shadows.bit();
+        // load_ray_tracing = false: Lowered disables all 3 parts (matches empty 0-instance TLAS).
+        assert_eq!(
+            effective_parts_off(pengvin_shader::RayNodes::Lowered, false, shadows),
+            ALL_PARTS_OFF
+        );
+        // load_ray_tracing = true: exact parts_mask preserved so Off (= Shadows only) keeps
+        // Reflections & Lighting tracing indoor geometry with zero bright-sky leak.
+        assert_eq!(
+            effective_parts_off(pengvin_shader::RayNodes::Lowered, true, 0),
+            0
+        );
+        assert_eq!(
+            effective_parts_off(pengvin_shader::RayNodes::Lowered, true, shadows),
+            shadows
+        );
+        assert_eq!(
+            effective_parts_off(pengvin_shader::RayNodes::Lowered, true, refl_only),
+            refl_only
+        );
+        assert_eq!(
+            effective_parts_off(pengvin_shader::RayNodes::Lowered, true, ALL_PARTS_OFF),
+            ALL_PARTS_OFF
+        );
+        // Structures path is completely unchanged.
+        assert_eq!(
+            effective_parts_off(pengvin_shader::RayNodes::Structures, false, shadows),
+            shadows
+        );
+        assert_eq!(
+            effective_parts_off(pengvin_shader::RayNodes::Structures, true, 0),
+            0
+        );
+    }
+
+    #[test]
+    fn part_switch_enables_for_lowered_while_counter_stays_structures_only() {
+        let mut lowered = pengvin_shader::Target::default();
+        lowered.ray_nodes = pengvin_shader::RayNodes::Lowered;
+        assert_eq!(counter(&lowered), None);
+        assert_eq!(
+            part_switch(&lowered, 0xf5ac780e),
+            Some((PARTS_OFF, Part::Reflections.bit()))
+        );
+        assert_eq!(
+            part_switch(&lowered, 0x7092fb0d),
+            Some((PARTS_OFF, Part::Lighting.bit()))
+        );
+        assert_eq!(part_switch(&lowered, 0xdeadbeef), None);
+
+        let mut structures = pengvin_shader::Target::default();
+        structures.ray_nodes = pengvin_shader::RayNodes::Structures;
+        // Ours upstream: `Some(0)` (force-miss sentinel) when RT is not loaded, else the counter page.
+        assert!(matches!(counter(&structures), Some(0) | Some(COUNTER)));
+        assert_eq!(
+            part_switch(&structures, 0xf5ac780e),
+            Some((PARTS_OFF, Part::Reflections.bit()))
+        );
     }
 }

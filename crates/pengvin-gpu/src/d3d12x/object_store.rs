@@ -399,7 +399,7 @@ impl ObjectStore {
 
     pub(super) fn peer_has_spirv(&self, spirv: &[u8; 32]) -> bool {
         self.peers.iter().any(|peer| {
-            peer.nvk_compatible && Self::entry_path_in(&peer.path, spirv).is_file()
+            peer.nvk_compatible && has_entry(&Self::entry_path_in(&peer.path, spirv))
         })
     }
 
@@ -491,8 +491,8 @@ impl ObjectStore {
     pub(crate) fn contains_spirv(&self, spirv_key: &[u8; 32]) -> bool {
         !SET_ASIDE.load(Ordering::Relaxed)
             && (self.kept.has(spirv_key)
-                || Self::entry_path_in(&self.spirv_root, spirv_key).is_file()
-                || Self::entry_path_in(&self.root, spirv_key).is_file())
+                || has_entry(&Self::entry_path_in(&self.spirv_root, spirv_key))
+                || has_entry(&Self::entry_path_in(&self.root, spirv_key)))
     }
 
     pub(crate) fn save_spirv(&self, spirv_key: &[u8; 32], binary: &[u8]) -> std::io::Result<usize> {
@@ -606,7 +606,7 @@ impl ObjectStore {
             return false;
         }
         let content = self.content(key);
-        self.kept.has(&content) || Self::entry_path_in(&self.root, &content).is_file()
+        self.kept.has(&content) || has_entry(&Self::entry_path_in(&self.root, &content))
     }
 
     pub(crate) fn keeps() -> bool {
@@ -788,7 +788,9 @@ impl ObjectStore {
         if Self::holds_entry(&spirv_path, &header, binary) {
             return self.adopt_spirv_entry(key, &spirv_path, &header, binary, link);
         }
-        if replace_spirv || !spirv_path.is_file() {
+        // `has_entry`, not `is_file`: a truncated/0-byte SPIR-V entry is present as a file
+        // but holds no prepared payload, so it must not block rebuilding the pair.
+        if replace_spirv || !has_entry(&spirv_path) {
             return self.store_pair(key, spirv_key, &header, binary, link);
         }
         self.store_plain(&self.root, &self.content(key), &header, binary).map(drop)
@@ -912,6 +914,11 @@ fn entry_header(payload: &[u8]) -> [u8; HEADER_LEN] {
     header[12..20].copy_from_slice(&(payload.len() as u64).to_le_bytes());
     header[20..].copy_from_slice(&blake3::hash(payload).as_bytes()[..CHECKSUM_LEN]);
     header
+}
+
+/// A prepared object must hold at least one payload byte. Full magic, size and checksum validation remains in check_entry.
+fn has_entry(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > HEADER_LEN as u64)
 }
 
 fn check_entry(raw: &[u8]) -> Result<blake3::Hash, &'static str> {
@@ -1110,6 +1117,27 @@ mod read_ahead {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_or_short_cache_entries_are_not_prepared_and_can_be_rebuilt() {
+        let (_dir, store) = fresh();
+        let k = key(0x61, 0x13);
+        let sk = key(0x62, 0x14);
+        let binary = b"normal shader object bytes";
+        for len in [0, 1, HEADER_LEN - 1, HEADER_LEN] {
+            store.save(&k, binary).expect("ordinary primary");
+            store.save_spirv(&sk, binary).expect("ordinary shared");
+            assert!(store.contains(&k));
+            assert!(store.contains_spirv(&sk));
+            std::fs::write(store.entry_path(&k), vec![0; len]).unwrap();
+            std::fs::write(ObjectStore::entry_path_in(&store.spirv_root, &sk), vec![0; len]).unwrap();
+            assert!(!store.contains(&k), "primary {len}");
+            assert!(!store.contains_spirv(&sk), "shared {len}");
+            store.save_with_spirv(&k, Some(&sk), false, binary).unwrap();
+            assert_eq!(store.load(&k).as_deref(), Some(binary.as_slice()));
+            assert_eq!(store.load_spirv(&sk).as_deref(), Some(binary.as_slice()));
+        }
+    }
 
     fn test_identity() -> ObjectStoreIdentity {
         ObjectStoreIdentity {

@@ -568,7 +568,7 @@ pub(in crate::d3d12x) fn recording<T>(run: impl FnOnce() -> T) -> (T, Vec<Key>, 
 fn fingerprint(path: &Path) -> Option<[u8; 24]> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(path).ok()?;
-    if meta.is_symlink() {
+    if meta.is_symlink() || (meta.is_file() && meta.len() <= super::HEADER_LEN as u64) {
         return None;
     }
     let mut out = [0; 24];
@@ -759,7 +759,7 @@ pub(in crate::d3d12x) fn matches(
                 .query_row(params![kind, seed, shard[0]], |r| r.get(0))
                 .ok()?;
             let (keys, tail) = keys.as_chunks::<32>();
-            if !tail.is_empty() || !keys.iter().all(|k| ObjectStore::entry_path_in(&dir, k).is_file()) {
+            if !tail.is_empty() || !keys.iter().all(|k| super::has_entry(&ObjectStore::entry_path_in(&dir, k))) {
                 return None;
             }
             shard[1..].copy_from_slice(&current);

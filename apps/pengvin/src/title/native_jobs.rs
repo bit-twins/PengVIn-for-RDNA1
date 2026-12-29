@@ -106,11 +106,12 @@ pub(super) unsafe fn install(
         place("recycle_buckets", job, recycle as *const () as usize)?;
     }
     if let Some(job) = hooks.release_dependencies {
-        place(
-            "release_dependencies",
-            job,
-            release_dependencies as *const () as usize,
-        )?;
+        let with = if is_x86_feature_detected!("avx512f") {
+            release_dependencies_avx512 as *const () as usize
+        } else {
+            release_dependencies_avx2 as *const () as usize
+        };
+        place("release_dependencies", job, with)?;
     }
     Ok(())
 }
@@ -374,7 +375,7 @@ unsafe extern "win64" fn lookup(map: *const Indices, key: u32, result: *mut u32)
 }
 
 #[target_feature(enable = "avx2")]
-unsafe extern "win64" fn release_dependencies(graph: *mut u8, job: i16) {
+unsafe extern "win64" fn release_dependencies_avx2(graph: *mut u8, job: i16) {
     unsafe { update_dependencies::<false>(graph, job as u32) };
 }
 
@@ -409,25 +410,35 @@ unsafe fn update_dependencies<const ADD: bool>(graph: *mut u8, job: u32) {
             let mut carry = load(row.add(offset));
             let mut pending = _mm256_setzero_si256();
             if _mm256_testz_si256(carry, carry) != 0 {
+                // Zero-borrow fast path: skip all 7 RMW stores; still verify plane 7
+                // (OR of planes 0..7) without dirtying the cache line when already consistent.
                 for bit in 0..7 {
                     pending = _mm256_or_si256(pending, load(counts.add(bit * STRIDE + offset)));
                 }
-                store(counts.add(7 * STRIDE + offset), pending);
-                return;
+            } else {
+                for bit in 0..7 {
+                    let plane = counts.add(bit * STRIDE + offset);
+                    let old = load(plane);
+                    if _mm256_testz_si256(carry, carry) == 0 {
+                        let next = _mm256_xor_si256(old, carry);
+                        carry = if ADD {
+                            _mm256_and_si256(old, carry)
+                        } else {
+                            _mm256_andnot_si256(old, carry)
+                        };
+                        pending = _mm256_or_si256(pending, next);
+                        store(plane, next);
+                    } else {
+                        pending = _mm256_or_si256(pending, old);
+                    }
+                }
             }
-            for bit in 0..7 {
-                let plane = counts.add(bit * STRIDE + offset);
-                let old = load(plane);
-                let next = _mm256_xor_si256(old, carry);
-                carry = if ADD {
-                    _mm256_and_si256(old, carry)
-                } else {
-                    _mm256_andnot_si256(old, carry)
-                };
-                pending = _mm256_or_si256(pending, next);
-                store(plane, next);
+            let p7 = counts.add(7 * STRIDE + offset);
+            let old_p7 = load(p7);
+            let diff = _mm256_xor_si256(pending, old_p7);
+            if _mm256_testz_si256(diff, diff) == 0 {
+                store(p7, pending);
             }
-            store(counts.add(7 * STRIDE + offset), pending);
         };
         let head = counts.addr() & 16;
         if head != 0 {
@@ -499,6 +510,235 @@ unsafe fn install_dependency_updates(base: usize) -> Result<(), ReplaceError> {
         Err(error) => {
             tracing::warn!(%error, "job dependencies: keeping the title's loops");
             Ok(())
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx2")]
+unsafe extern "win64" fn release_dependencies_avx512(graph: *mut u8, job: i16) {
+    const STRIDE: usize = 0x220;
+    // SAFETY: Caller guarantees graph layout matches the title's dependency graph hook
+    // (row table at +0x1aa0, 8 bit-planes of STRIDE bytes at +0x310, dirty flag at +0x1850)
+    // and runtime dispatch checks avx512f + avx2 before installing this replacement.
+    unsafe {
+        let rows = graph.add(0x1aa0).cast::<*const u8>().read();
+        let row = rows.add(job as u32 as usize * STRIDE);
+        let counts = graph.add(0x310);
+
+        // STRIDE = 0x220 = 544 = 8 * 64 + 32.
+        for offset in (0..512).step_by(64) {
+            let mut borrow = _mm512_loadu_si512(row.add(offset).cast());
+            let mut pending = _mm512_setzero_si512();
+            if _mm512_test_epi64_mask(borrow, borrow) == 0 {
+                for bit in 0..7 {
+                    let old = _mm512_loadu_si512(counts.add(bit * STRIDE + offset).cast());
+                    pending = _mm512_or_si512(pending, old);
+                }
+            } else {
+                for bit in 0..7 {
+                    let plane = counts.add(bit * STRIDE + offset);
+                    let old = _mm512_loadu_si512(plane.cast());
+                    if _mm512_test_epi64_mask(borrow, borrow) != 0 {
+                        let next = _mm512_xor_si512(old, borrow);
+                        borrow = _mm512_andnot_si512(old, borrow);
+                        pending = _mm512_or_si512(pending, next);
+                        _mm512_storeu_si512(plane.cast(), next);
+                    } else {
+                        pending = _mm512_or_si512(pending, old);
+                    }
+                }
+            }
+            let p7 = counts.add(7 * STRIDE + offset);
+            let old_p7 = _mm512_loadu_si512(p7.cast());
+            if _mm512_cmpneq_epi64_mask(pending, old_p7) != 0 {
+                _mm512_storeu_si512(p7.cast(), pending);
+            }
+        }
+
+        // Remaining 32-byte tail at offset 512.
+        let offset = 512;
+        let mut borrow = _mm256_loadu_si256(row.add(offset).cast());
+        let mut pending = _mm256_setzero_si256();
+        if _mm256_testz_si256(borrow, borrow) != 0 {
+            for bit in 0..7 {
+                let old = _mm256_loadu_si256(counts.add(bit * STRIDE + offset).cast());
+                pending = _mm256_or_si256(pending, old);
+            }
+        } else {
+            for bit in 0..7 {
+                let plane = counts.add(bit * STRIDE + offset);
+                let old = _mm256_loadu_si256(plane.cast());
+                if _mm256_testz_si256(borrow, borrow) == 0 {
+                    let next = _mm256_xor_si256(old, borrow);
+                    borrow = _mm256_andnot_si256(old, borrow);
+                    pending = _mm256_or_si256(pending, next);
+                    _mm256_storeu_si256(plane.cast(), next);
+                } else {
+                    pending = _mm256_or_si256(pending, old);
+                }
+            }
+        }
+        let p7 = counts.add(7 * STRIDE + offset);
+        let old_p7 = _mm256_loadu_si256(p7.cast());
+        let diff = _mm256_xor_si256(pending, old_p7);
+        if _mm256_testz_si256(diff, diff) == 0 {
+            _mm256_storeu_si256(p7.cast(), pending);
+        }
+
+        graph.add(0x1850).write(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STRIDE: usize = 0x220;
+    const GRAPH_SIZE: usize = 0x2000;
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn release_dependencies_ref(graph: *mut u8, job: i16) {
+        unsafe {
+            let rows = graph.add(0x1aa0).cast::<*const u8>().read();
+            let row = rows.add(job as u32 as usize * STRIDE);
+            let counts = graph.add(0x310);
+            let update = |offset: usize, half: bool| {
+                let load = |p: *const u8| {
+                    if half {
+                        _mm256_zextsi128_si256(_mm_loadu_si128(p.cast()))
+                    } else {
+                        _mm256_loadu_si256(p.cast())
+                    }
+                };
+                let store = |p: *mut u8, value| {
+                    if half {
+                        _mm_storeu_si128(p.cast(), _mm256_castsi256_si128(value));
+                    } else {
+                        _mm256_storeu_si256(p.cast(), value);
+                    }
+                };
+                let mut borrow = load(row.add(offset));
+                let mut pending = _mm256_setzero_si256();
+                for bit in 0..7 {
+                    let plane = counts.add(bit * STRIDE + offset);
+                    let old = load(plane);
+                    let next = _mm256_xor_si256(old, borrow);
+                    borrow = _mm256_andnot_si256(old, borrow);
+                    pending = _mm256_or_si256(pending, next);
+                    store(plane, next);
+                }
+                store(counts.add(7 * STRIDE + offset), pending);
+            };
+            let head = counts.addr() & 16;
+            if head != 0 {
+                update(0, true);
+            }
+            for offset in (head..STRIDE - head).step_by(32) {
+                update(offset, false);
+            }
+            if head != 0 {
+                update(STRIDE - 16, true);
+            }
+            graph.add(0x1850).write(1);
+        }
+    }
+
+    #[repr(align(64))]
+    struct AlignedBuf([u8; GRAPH_SIZE + 64]);
+
+    fn run_case(align_shift: usize, counts_init: &[u8], row_init: &[u8], job: i16) {
+        let mut g_ref = AlignedBuf([0u8; GRAPH_SIZE + 64]);
+        let mut g_avx2 = AlignedBuf([0u8; GRAPH_SIZE + 64]);
+        let mut g_avx512 = AlignedBuf([0u8; GRAPH_SIZE + 64]);
+
+        let rows_len = (job as u32 as usize + 1) * STRIDE;
+        let mut rows = vec![0u8; rows_len];
+        rows[job as u32 as usize * STRIDE..].copy_from_slice(row_init);
+
+        for g in [&mut g_ref, &mut g_avx2, &mut g_avx512] {
+            let base = &mut g.0[align_shift..align_shift + GRAPH_SIZE];
+            base[0x310..0x310 + 8 * STRIDE].copy_from_slice(counts_init);
+            let rows_ptr = rows.as_ptr();
+            // SAFETY: base is aligned enough for an unaligned pointer write inside our test buffer.
+            unsafe {
+                base.as_mut_ptr()
+                    .add(0x1aa0)
+                    .cast::<*const u8>()
+                    .write_unaligned(rows_ptr);
+            }
+        }
+
+        // SAFETY: Test buffers hold full graph layout and avx2 is checked.
+        unsafe {
+            release_dependencies_ref(g_ref.0.as_mut_ptr().add(align_shift), job);
+            release_dependencies_avx2(g_avx2.0.as_mut_ptr().add(align_shift), job);
+        }
+        assert_eq!(
+            &g_avx2.0[align_shift..align_shift + GRAPH_SIZE],
+            &g_ref.0[align_shift..align_shift + GRAPH_SIZE],
+            "avx2 mismatch (align_shift={align_shift}, job={job})"
+        );
+
+        if is_x86_feature_detected!("avx512f") {
+            // SAFETY: Runtime check confirms avx512f + avx2 (avx2 already verified above).
+            unsafe {
+                release_dependencies_avx512(g_avx512.0.as_mut_ptr().add(align_shift), job);
+            }
+            assert_eq!(
+                &g_avx512.0[align_shift..align_shift + GRAPH_SIZE],
+                &g_ref.0[align_shift..align_shift + GRAPH_SIZE],
+                "avx512 mismatch (align_shift={align_shift}, job={job})"
+            );
+        }
+    }
+
+    #[test]
+    fn release_dependencies_matches_reference_sparse_and_dense() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut counts = vec![0u8; 8 * STRIDE];
+        let mut row = vec![0u8; STRIDE];
+
+        // 1. All-zero row with dirty plane 7 (verifies plane 7 stays bit-identical).
+        for (i, b) in counts.iter_mut().enumerate() {
+            *b = if i < 7 * STRIDE { (i % 3 == 0) as u8 * 0x55 } else { 0xff };
+        }
+        for shift in [0, 16, 8] {
+            run_case(shift, &counts, &row, 0);
+        }
+
+        // 2. Single-bit sparse row crossing 16B/32B/64B/tail boundaries.
+        row[0] = 0x01;
+        row[15] = 0x80;
+        row[16] = 0x01;
+        row[63] = 0x80;
+        row[64] = 0x01;
+        row[511] = 0x80;
+        row[512] = 0x01;
+        row[STRIDE - 1] = 0x80;
+        for shift in [0, 16, 8] {
+            run_case(shift, &counts, &row, 2);
+        }
+
+        // 3. Dense pseudorandom counts (0..=127 including 0->127 borrow wrap) & dense row.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        };
+        for _ in 0..8 {
+            for b in &mut counts {
+                *b = next();
+            }
+            for b in &mut row {
+                *b = next();
+            }
+            for shift in [0, 16, 8] {
+                run_case(shift, &counts, &row, 3);
+            }
         }
     }
 }

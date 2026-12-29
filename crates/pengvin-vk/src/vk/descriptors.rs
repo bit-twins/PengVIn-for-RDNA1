@@ -1,5 +1,5 @@
 
-use std::collections::HashMap;
+use crate::fast_hash::FastMap;
 use pengvin_probe::Mutex;
 
 use super::VkError;
@@ -119,7 +119,7 @@ pub struct DescriptorExtractor {
     storage_size: usize,
     sampler_size: usize,
     max_anisotropy: f32,
-    samplers: Mutex<HashMap<SamplerDesc, (VkSampler, [u32; 4])>>,
+    samplers: Mutex<FastMap<SamplerDesc, (VkSampler, [u32; 4])>>,
     placed: Mutex<Vec<VkSampler>>,
     heap: Option<NativeHeap>,
 }
@@ -148,7 +148,7 @@ impl DescriptorExtractor {
             storage_size: props.storage_image_descriptor_size,
             sampler_size: props.sampler_descriptor_size,
             max_anisotropy: max_anisotropy.clamp(1.0, 16.0),
-            samplers: Mutex::new(HashMap::new()),
+            samplers: Mutex::new(FastMap::default()),
             placed: Mutex::default(),
             heap,
         }

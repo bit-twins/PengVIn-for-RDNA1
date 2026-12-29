@@ -590,6 +590,11 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
                 .ok_or_else(|| anyhow::anyhow!("the hook table of this build holds no structure arena"))?,
         ))
     } else {
+        tracing::warn!(
+            exe_blake3 = %hash,
+            expected_blake3 = pengvin_game::RETAIL_BLAKE3,
+            "title build hash does not match the supported retail executable; gate hooks skipped (possible mixed or unsupported revision)"
+        );
         None
     };
     unsafe { plan.patches.recording.install(verified, base, size) }.map_err(anyhow::Error::msg)?;

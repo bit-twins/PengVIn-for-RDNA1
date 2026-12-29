@@ -961,12 +961,13 @@ impl BoundId {
         let mut stages = [0u32; GRAPHICS_STAGES.len()];
         let mut shaders = [VK_NULL_HANDLE; GRAPHICS_STAGES.len()];
         let mut count = 0usize;
-        for i in 0..bits.len() {
-            if previous.0[i] != self.0[i] {
-                stages[count] = bits[i];
-                shaders[count] = handles[i];
-                count += 1;
-            }
+        let mut mask = self.diff_mask(previous, bits.len());
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            stages[count] = bits[i];
+            shaders[count] = handles[i];
+            count += 1;
         }
         (stages, shaders, count)
     }
@@ -989,6 +990,17 @@ impl BoundId {
                 }
             }
         }
+    }
+
+    #[inline]
+    fn diff_mask(&self, previous: &Self, len: usize) -> u32 {
+        let mut mask = 0u32;
+        for i in 0..len {
+            if previous.0[i] != self.0[i] {
+                mask |= 1u32 << i;
+            }
+        }
+        mask
     }
 
     /// The id as one word of 63 bits, for a log to name a bind by: the stages' serials folded,
@@ -1192,6 +1204,27 @@ impl Bound {
     #[inline]
     pub(crate) fn bind_diff(&self, vk: &backend::VkBackend, cmd: VkCommandBuffer, previous: Option<&BoundId>) -> bool {
         self.bind_diff_with(previous, |stages, shaders| vk.cmd_bind_shaders(cmd, stages, shaders))
+    }
+
+    // The rdna1.5 fork collected the same diff through a bitmask; kept for its
+    // test (the production bind above goes through `bind_diff_with`/`diff_stages`).
+    #[cfg(test)]
+    fn collect_diff(
+        &self,
+        previous: &BoundId,
+        bits: &mut [u32; GRAPHICS_STAGES.len()],
+        shaders: &mut [VkShaderEXT; GRAPHICS_STAGES.len()],
+    ) -> usize {
+        let mut mask = self.id.diff_mask(previous, self.len);
+        let mut n = 0usize;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            bits[n] = self.bits[i];
+            shaders[n] = self.shaders[i];
+            n += 1;
+        }
+        n
     }
 }
 
@@ -1460,5 +1493,56 @@ mod tests {
         ] {
             assert!(special_compute_program(program), "program {program:#x}");
         }
+    }
+
+    #[test]
+    fn bound_diff_emits_only_changed_stages() {
+        let mut bits = [0u32; GRAPHICS_STAGES.len()];
+        let mut shaders = [VK_NULL_HANDLE; GRAPHICS_STAGES.len()];
+        bits[..5].copy_from_slice(&[VS, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, GS, PS]);
+        for (i, slot) in shaders[..5].iter_mut().enumerate() {
+            *slot = (i + 1) as VkShaderEXT;
+        }
+        let prev = BoundId([10, 0, 0, 0, 50, 0, 0]);
+        let make = |serials: [u64; GRAPHICS_STAGES.len()]| Bound {
+            bits,
+            shaders,
+            len: 5,
+            id: BoundId(serials),
+            variant: None,
+            native_compute: false,
+            compute_special: false,
+            pending_batch: false,
+            timed_pixel: None,
+            programs: [0; 4],
+            roots: Arc::default(),
+            _objects: Box::new([]),
+            stream: None,
+            steps: None,
+            leaves: None,
+        };
+
+        let mut out_bits = [0u32; GRAPHICS_STAGES.len()];
+        let mut out_shaders = [VK_NULL_HANDLE; GRAPHICS_STAGES.len()];
+
+        // Identical bind -> 0 stages emitted.
+        assert_eq!(make(prev.0).collect_diff(&prev, &mut out_bits, &mut out_shaders), 0);
+
+        // Only VS changed -> binds only VS (leaves TCS/TES/GS/PS untouched).
+        let n = make([11, 0, 0, 0, 50, 0, 0]).collect_diff(&prev, &mut out_bits, &mut out_shaders);
+        assert_eq!(&out_bits[..n], &[VS]);
+        assert_eq!(&out_shaders[..n], &[1 as VkShaderEXT]);
+
+        // Only PS changed -> binds only PS.
+        let n = make([10, 0, 0, 0, 51, 0, 0]).collect_diff(&prev, &mut out_bits, &mut out_shaders);
+        assert_eq!(&out_bits[..n], &[PS]);
+        assert_eq!(&out_shaders[..n], &[5 as VkShaderEXT]);
+
+        // VS and GS changed (unbinding GS -> serial 0) -> binds VS and GS only.
+        let mut gs_bound = prev;
+        gs_bound.0[3] = 40;
+        let n = make([12, 0, 0, 0, 50, 0, 0]).collect_diff(&gs_bound, &mut out_bits, &mut out_shaders);
+        assert_eq!(&out_bits[..n], &[VS, GS]);
+        assert_eq!(&out_shaders[..n], &[1 as VkShaderEXT, 4 as VkShaderEXT]);
     }
 }

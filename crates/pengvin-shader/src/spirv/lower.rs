@@ -355,6 +355,7 @@ pub(crate) struct LoweringCtx<'a> {
     vs_cull_out: Option<u32>,
     vs_param_outputs: BTreeMap<u8, u32>,
     mesh_stream: Option<(super::MeshStream, super::mesh_stream::Place)>,
+    mesh_prim_compact: Option<super::mesh_stream::PrimCompact>,
     mesh_pos_out: Option<u32>,
     mesh_prim_indices_out: Option<u32>,
     mesh_cull_prim_out: Option<u32>,
@@ -411,7 +412,11 @@ pub(crate) struct LoweringCtx<'a> {
     sgpr_live_out: Vec<super::cfg::LiveScalars>,
     pub(super) scalar_triples: HashSet<(usize, usize)>,
     pub(super) checked_images: HashSet<usize>,
-
+    pub(super) checked_images_hoisted: HashMap<usize, u8>,
+    pub(super) checked_image_loads: HashMap<usize, smallvec::SmallVec<[u8; 2]>>,
+    pub(super) checked_tsharp_vars: [Option<[u32; 8]>; 128],
+    pub(super) checked_image_is_img: HashMap<u32, u32>,
+    pub(super) checked_image_cache: HashMap<[u32; 8], [u32; 8]>,
     unmasked_vgprs: Option<[u64; 4]>,
     pub(crate) exec_all: bool,
     /// EXEC is the one the pixels started with: only helpers are off.
@@ -568,7 +573,7 @@ fn is_s36_light_proxy_ps(
         && opts.wave64
         && matches!(
             opts.target.gfx,
-            super::HostGfx::Gfx10_3 | super::HostGfx::Gfx11 | super::HostGfx::Gfx12
+            super::HostGfx::Gfx10_1 | super::HostGfx::Gfx10_3 | super::HostGfx::Gfx11 | super::HostGfx::Gfx12
         )
         && !opts.target.nvidia_shapes
         && program.len() == S36_LIGHT_PROXY_PS_LEN
@@ -1159,6 +1164,7 @@ pub(crate) fn lower_program<'a>(
         vs_cull_out: None,
         vs_param_outputs: BTreeMap::new(),
         mesh_stream: None,
+        mesh_prim_compact: None,
         mesh_pos_out: None,
         mesh_prim_indices_out: None,
         mesh_cull_prim_out: None,
@@ -1226,7 +1232,11 @@ pub(crate) fn lower_program<'a>(
         sgpr_live_out: Vec::new(),
         scalar_triples: HashSet::new(),
         checked_images: HashSet::new(),
-
+        checked_images_hoisted: HashMap::new(),
+        checked_image_loads: HashMap::new(),
+        checked_tsharp_vars: [None; 128],
+        checked_image_is_img: HashMap::new(),
+        checked_image_cache: HashMap::new(),
         unmasked_vgprs: None,
         in_region: false,
         region_ballots: HashMap::new(),
@@ -1490,6 +1500,10 @@ pub(crate) fn lower_program<'a>(
             let group = ctx.b.composite_extract(word, id, 0);
             let place = layout.open(&mut ctx.b, group);
             ctx.mesh_stream = Some((layout, place));
+            if layout.compact_prims() {
+                let lanes = wg.iter().map(|&n| n.max(1)).product::<u32>();
+                ctx.mesh_prim_compact = Some(super::mesh_stream::PrimCompact::new(&mut ctx.b, layout, lanes));
+            }
         }
         ctx.init_stage_inputs(exact_mesh, pixel_draw.map(|(row, _)| row))?;
         if ctx.ngg() && !exact_mesh && paired_mesh.is_none() {
@@ -1688,6 +1702,35 @@ pub(crate) fn lower_program<'a>(
         ctx.b.set_hoisting(true);
         ctx.b.put_body(body);
         finished(ctx.b.build(entry_label, Some((before, after))), opts)?
+    } else if let Some(compact) = ctx.mesh_prim_compact {
+        let body = ctx.b.take_body();
+        ctx.invalidate_cache();
+        ctx.b.set_hoisting(false);
+        let lane = ctx.load_local_invocation_index();
+        compact.prologue(&mut ctx.b, lane);
+        let before = ctx.b.take_body();
+        let u32_ty = ctx.b.ty_u32();
+        let lane = ctx.load_local_invocation_index();
+        let wg_id = ctx.load_workgroup_id();
+        let wg_x = ctx.b.composite_extract(u32_ty, wg_id, 0);
+        let sg_var = match ctx.subgroup_id_var {
+            Some(v) => v,
+            None => {
+                ctx.b.add_capability(CAP_GROUP_NON_UNIFORM);
+                let v = ctx.builtin_input(u32_ty, BUILTIN_SUBGROUP_ID);
+                ctx.subgroup_id_var = Some(v);
+                v
+            }
+        };
+        let wave_id = ctx.b.load(u32_ty, sg_var);
+        let sg_lane = ctx.hw_subgroup_local_id();
+        let num_waves_var = ctx.builtin_input(u32_ty, 38); // BuiltIn::NumSubgroups
+        let num_waves = ctx.b.load(u32_ty, num_waves_var);
+        compact.epilogue(&mut ctx.b, lane, wg_x, wave_id, sg_lane, num_waves);
+        let after = ctx.b.take_body();
+        ctx.b.set_hoisting(true);
+        ctx.b.put_body(body);
+        finished(ctx.b.build(entry_label, Some((before, after))), opts)?
     } else {
         finished(ctx.b.build(entry_label, None), opts)?
     };
@@ -1865,6 +1908,9 @@ impl<'a> LoweringCtx<'a> {
         self.sbuffer_vsharp_cache.clear();
         self.block_index_windows.clear();
         self.flushed_f32.clear();
+        self.active_subgroup_mask = None;
+        self.checked_image_is_img.clear();
+        self.checked_image_cache.clear();
     }
 
     fn enter_dom_arm(&mut self, saved: Option<&HashMap<RegKey, u32>>) {
@@ -1887,7 +1933,7 @@ impl<'a> LoweringCtx<'a> {
 
     #[inline]
     pub(crate) fn amd_lane_elision(&self) -> bool {
-        self.opts.target.gfx == super::HostGfx::Gfx10_3
+        self.opts.target.gfx.gfx10()
             && self.opts.target.native_lanes()
             && !self.wave_halves
             && self.harness.is_none()
@@ -2223,7 +2269,10 @@ impl<'a> LoweringCtx<'a> {
 
     fn invariant_format(&mut self, body: &Region) -> Option<([usize; 2], u8, super::mem::TypedVSharp)> {
         if self.opts.stage != ShaderStage::Compute
-            || !matches!(self.opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
+            || !matches!(
+                self.opts.target.gfx,
+                super::HostGfx::Gfx10_1 | super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12
+            )
             || !self.opts.target.native_lanes()
             || self.wave64
             || !self.native_buffers()
@@ -3383,7 +3432,7 @@ impl<'a> LoweringCtx<'a> {
         }
         let bool_ty = self.b.ty_bool();
         let (lo, hi) = if self.opts.stage == ShaderStage::Compute
-            && !self.opts.target.gfx.gfx10()
+            && (!self.opts.target.gfx.gfx10() || self.opts.target.gfx == super::HostGfx::Gfx10_1)
             && self.opts.target.native_lanes()
             && !self.opts.target.nvidia_shapes
             && self.opts.harness.is_none()
@@ -5263,15 +5312,42 @@ impl<'a> LoweringCtx<'a> {
         let prims = self.max_primitives();
         if let Some((layout, group)) = self.mesh_stream {
             self.mesh_outputs_set = true;
+            if self.mesh_prim_compact.is_some() {
+                // PrimCompact::prologue initializes lds_prim in fast on-chip LDS instead of VRAM.
+                return;
+            }
             let lane = self.load_local_invocation_index();
             let lanes = self.group_lanes();
+            // Skip global cull-sentinel initialization when a single-block shader with unmodified
+            // EXEC unconditionally writes target 20 for every primitive lane.
+            let unconditionally_written = lanes >= prims
+                && !self.cfg.modifies_exec
+                && self.cfg.blocks.len() == 1
+                && self.cfg.blocks[0].insts.iter().any(|inst| {
+                    inst.encoding == Encoding::Exp
+                        && matches!(
+                            inst.fields(self.wave64),
+                            Fields::Exp { target: 20, src, .. } if src[0].is_some()
+                        )
+                });
+            if unconditionally_written {
+                return;
+            }
             let culled = self.b.const_u32(1 << 31);
             for start in (0..prims).step_by(lanes as usize) {
-                let offset = self.b.const_u32(start);
-                let index = self.b.emit_res(OP_I_ADD, u32_ty, &[lane, offset]);
-                self.stream_lane(index, prims, |ctx| {
-                    layout.store_packed(&mut ctx.b, group, index, culled);
-                });
+                let index = if start == 0 {
+                    lane
+                } else {
+                    let offset = self.b.const_u32(start);
+                    self.b.emit_res(OP_I_ADD, u32_ty, &[lane, offset])
+                };
+                if start + lanes <= prims {
+                    layout.store_packed(&mut self.b, group, index, culled);
+                } else {
+                    self.stream_lane(index, prims, |ctx| {
+                        layout.store_packed(&mut ctx.b, group, index, culled);
+                    });
+                }
             }
             return;
         }
@@ -6349,13 +6425,18 @@ impl<'a> LoweringCtx<'a> {
 
     // Images read through a run-time slot load need a type check: that slot may not hold an image.
     fn plan_checked_images(&mut self) {
+        if self.opts.target.gfx != super::HostGfx::Gfx10_1
+            || self.opts.target.descriptors != super::Descriptors::Raw
+        {
+            return;
+        }
         enum Op {
             Image(usize, usize),
             Write(usize),
             Load(usize, usize),
         }
         // Decode every instruction once; the data flow below replays these.
-        let mut loads = 0;
+        let mut load_meta: Vec<(usize, u8, u8)> = Vec::new();
         let mut ops: Vec<Vec<Op>> = Vec::with_capacity(self.cfg.blocks.len());
         for block in &self.cfg.blocks {
             let mut block_ops = Vec::new();
@@ -6378,34 +6459,40 @@ impl<'a> LoweringCtx<'a> {
                 {
                     // Only the aligned halves of the load are tagged, so a T# must start at one.
                     for half in (0..usize::from(dwords)).step_by(8) {
-                        block_ops.push(Op::Load(usize::from(code) + half, loads));
-                        loads += 1;
+                        let at = usize::from(code) + half;
+                        let id = load_meta.len();
+                        load_meta.push((inst.offset, half as u8, at as u8));
+                        block_ops.push(Op::Load(at, id));
                     }
                 }
             }
             ops.push(block_ops);
         }
+        let loads = load_meta.len();
         if loads == 0 {
             return;
         }
         // Per SGPR, the set of load halves that can be in it; sets only grow at merges.
+        // Track `not_from_load` (true if any reaching path did not load the register via `Op::Load`).
         let words = loads.div_ceil(64);
-        let replay = |state: &mut [u64], block_ops: &[Op], found: &mut Vec<usize>| {
+        let replay = |state: &mut [u64],
+                      nfl: &mut [bool; 128],
+                      block_ops: &[Op],
+                      on_image: &mut dyn FnMut(usize, usize, &[u64], &[bool; 128])| {
             for op in block_ops {
                 match *op {
                     Op::Image(offset, first) => {
-                        let shared = (0..words).any(|w| {
-                            (first..first + 8).fold(!0u64, |acc, r| acc & state[r * words + w]) != 0
-                        });
-                        if shared {
-                            found.push(offset);
-                        }
+                        on_image(offset, first, state, nfl);
                     }
-                    Op::Write(r) => state[r * words..(r + 1) * words].fill(0),
+                    Op::Write(r) => {
+                        state[r * words..(r + 1) * words].fill(0);
+                        nfl[r] = true;
+                    }
                     Op::Load(at, id) => {
                         for r in at..(at + 8).min(128) {
                             state[r * words..(r + 1) * words].fill(0);
                             state[r * words + id / 64] = 1 << (id % 64);
+                            nfl[r] = false;
                         }
                     }
                 }
@@ -6413,20 +6500,27 @@ impl<'a> LoweringCtx<'a> {
         };
         let count = self.cfg.blocks.len();
         let mut entry = vec![0u64; count * 128 * words];
+        let mut entry_nfl = vec![[false; 128]; count];
+        if !entry_nfl.is_empty() {
+            entry_nfl[0] = [true; 128];
+        }
         let mut queued = vec![true; count];
         let mut work: Vec<usize> = (0..count).rev().collect();
-        let mut scratch = Vec::new();
         while let Some(b) = work.pop() {
             queued[b] = false;
             let mut state = entry[b * 128 * words..(b + 1) * 128 * words].to_vec();
-            scratch.clear();
-            replay(&mut state, &ops[b], &mut scratch);
+            let mut nfl = entry_nfl[b];
+            replay(&mut state, &mut nfl, &ops[b], &mut |_, _, _, _| {});
             for s in self.cfg.successors(b) {
                 let target = &mut entry[s * 128 * words..(s + 1) * 128 * words];
                 let mut grew = false;
                 for (t, v) in target.iter_mut().zip(&state) {
                     grew |= *v & !*t != 0;
                     *t |= v;
+                }
+                for (tn, &vn) in entry_nfl[s].iter_mut().zip(&nfl) {
+                    grew |= vn && !*tn;
+                    *tn |= vn;
                 }
                 if grew && !queued[s] {
                     queued[s] = true;
@@ -6435,11 +6529,67 @@ impl<'a> LoweringCtx<'a> {
             }
         }
         let mut found = Vec::new();
+        let mut hoisted = Vec::new();
+        let mut needed_ids = vec![false; loads];
         for (b, block_ops) in ops.iter().enumerate() {
             let mut state = entry[b * 128 * words..(b + 1) * 128 * words].to_vec();
-            replay(&mut state, block_ops, &mut found);
+            let mut nfl = entry_nfl[b];
+            replay(&mut state, &mut nfl, block_ops, &mut |offset, first, st, nf| {
+                let shared = (0..words).any(|w| {
+                    (first..first + 8).fold(!0u64, |acc, r| acc & st[r * words + w]) != 0
+                });
+                if !shared {
+                    return;
+                }
+                found.push(offset);
+                // Safe to read the shadow T# hoisted at `Op::Load(first, _)` iff every reaching
+                // write to all 8 registers is a full `Op::Load` starting at `first` (no clobber,
+                // no partial/overlapping load).
+                let all_from_first = (first..first + 8).all(|r| {
+                    if nf[r] {
+                        return false;
+                    }
+                    let mut any = false;
+                    for w in 0..words {
+                        let mut bits = st[r * words + w];
+                        while bits != 0 {
+                            let bit = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let id = w * 64 + bit;
+                            if id >= loads || load_meta[id].2 != first as u8 {
+                                return false;
+                            }
+                            any = true;
+                        }
+                    }
+                    any
+                });
+                if all_from_first {
+                    hoisted.push((offset, first as u8));
+                    for w in 0..words {
+                        let mut bits = st[first * words + w];
+                        while bits != 0 {
+                            let bit = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            needed_ids[w * 64 + bit] = true;
+                        }
+                    }
+                }
+            });
         }
         self.checked_images.extend(found);
+        for (offset, first) in hoisted {
+            self.checked_images_hoisted.insert(offset, first);
+        }
+        for (id, needed) in needed_ids.into_iter().enumerate() {
+            if needed {
+                let (load_off, half, _) = load_meta[id];
+                let entry = self.checked_image_loads.entry(load_off).or_default();
+                if !entry.contains(&half) {
+                    entry.push(half);
+                }
+            }
+        }
     }
 
     fn plan_scalar_triples(&mut self) {
@@ -7944,19 +8094,85 @@ impl<'a> LoweringCtx<'a> {
         done: bool,
     ) -> Result<(), SpirvError> {
         if let Some((layout, group)) = self.mesh_stream {
-            if target >= 32 && layout.slot(target).is_none() {
+            let Some(info) = layout.slot_info(target) else {
                 return Ok(());
-            }
+            };
             let lane = self.load_local_invocation_index();
-            let limit = if target == 20 { layout.primitives } else { layout.lanes() };
+            let limit = info.lanes;
             let value = match target {
                 20 => match src[0] {
-                    Some(op) => self.read_op_u32(&op),
+                    Some(op) => {
+                        let val = self.read_op_u32(&op);
+                        if let Some(compact) = self.mesh_prim_compact {
+                            let limit = info.lanes;
+                            self.emit_guarded(|ctx| {
+                                ctx.stream_lane(lane, limit, |ctx| {
+                                    compact.store_prim(&mut ctx.b, lane, val);
+                                });
+                            });
+                            return Ok(());
+                        }
+                        val
+                    }
                     None => return Ok(()),
                 },
-                12..=14 | 32..=63 => self.extract_exp_vec4(src, compr && !matches!(target, 13 | 14)),
+                12..=14 | 32..=63 => match info.encoding {
+                    super::mesh_stream::ParamEncoding::ComprF16 => {
+                        let uvec2_ty = self.b.ty_uvec2();
+                        let zero_u = self.b.const_u32(0);
+                        let lo_u = src[0].or(src[1]).map_or(zero_u, |o| self.read_op_u32(&o));
+                        let hi_u = src[2].or(src[3]).map_or(zero_u, |o| self.read_op_u32(&o));
+                        self.b.composite_construct(uvec2_ty, &[lo_u, hi_u])
+                    }
+                    super::mesh_stream::ParamEncoding::HalfLoF16 => {
+                        let u32_ty = self.b.ty_u32();
+                        let uvec2_ty = self.b.ty_uvec2();
+                        let zero_u = self.b.const_u32(0);
+                        let mask_lo = self.b.const_u32(0xffff);
+                        let c16 = self.b.const_u32(16);
+                        let mut pack_pair = |a: Option<Operand>, b: Option<Operand>| {
+                            let lo = a.map_or(zero_u, |op| {
+                                let v = self.read_op_u32(&op);
+                                self.b.emit_res(OP_BITWISE_AND, u32_ty, &[v, mask_lo])
+                            });
+                            let hi = b.map_or(zero_u, |op| {
+                                let v = self.read_op_u32(&op);
+                                self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[v, c16])
+                            });
+                            self.b.emit_res(OP_BITWISE_OR, u32_ty, &[lo, hi])
+                        };
+                        let w0 = pack_pair(src[0], src[1]);
+                        let w1 = pack_pair(src[2], src[3]);
+                        self.b.composite_construct(uvec2_ty, &[w0, w1])
+                    }
+                    super::mesh_stream::ParamEncoding::HalfHiF16 => {
+                        let u32_ty = self.b.ty_u32();
+                        let uvec2_ty = self.b.ty_uvec2();
+                        let zero_u = self.b.const_u32(0);
+                        let mask_hi = self.b.const_u32(0xffff_0000);
+                        let c16 = self.b.const_u32(16);
+                        let mut pack_pair = |a: Option<Operand>, b: Option<Operand>| {
+                            let lo = a.map_or(zero_u, |op| {
+                                let v = self.read_op_u32(&op);
+                                self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[v, c16])
+                            });
+                            let hi = b.map_or(zero_u, |op| {
+                                let v = self.read_op_u32(&op);
+                                self.b.emit_res(OP_BITWISE_AND, u32_ty, &[v, mask_hi])
+                            });
+                            self.b.emit_res(OP_BITWISE_OR, u32_ty, &[lo, hi])
+                        };
+                        let w0 = pack_pair(src[0], src[1]);
+                        let w1 = pack_pair(src[2], src[3]);
+                        self.b.composite_construct(uvec2_ty, &[w0, w1])
+                    }
+                    super::mesh_stream::ParamEncoding::Vec4F32 => {
+                        self.extract_exp_vec4(src, compr && !matches!(target, 13 | 14))
+                    }
+                },
                 _ => return Ok(()),
             };
+            let align = info.bytes_per_lane;
             self.emit_guarded(|ctx| {
                 ctx.stream_lane(lane, limit, |ctx| {
                     if target == 20 {
@@ -7975,7 +8191,7 @@ impl<'a> LoweringCtx<'a> {
                             }
                         }
                     } else {
-                        ctx.b.store_aligned(ptr, value, 16);
+                        ctx.b.store_aligned(ptr, value, align);
                     }
                 });
             });
