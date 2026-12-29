@@ -23,6 +23,86 @@ const TITLE_TUNABLES: &str = "glibc.pthread.rseq=0:glibc.malloc.arena_max=2:glib
 const TITLE_MODS_TUNABLES: &str = "glibc.pthread.rseq=0:glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=131072:glibc.rtld.optional_static_tls=8192";
 const STEP_TUNABLES: &str = "glibc.pthread.rseq=0";
 
+/// Only regular files count. Retain the runtime's case-insensitive fallback,
+/// and allow ordinary symlinks to files in a user's existing installation.
+fn regular_file(folder: &Path, listed: &str) -> bool {
+    let mut at = folder.to_path_buf();
+    for part in listed.split('/') {
+        if part.is_empty() || part == "." || part == ".." || part.contains([':', '\\', '\0']) {
+            return false;
+        }
+        let exact = at.join(part);
+        at = if exact.exists() {
+            exact
+        } else if let Some(entry) = std::fs::read_dir(&at).ok().into_iter().flatten().flatten()
+            .find(|entry| entry.file_name().to_string_lossy().eq_ignore_ascii_case(part))
+        {
+            entry.path()
+        } else {
+            return false;
+        };
+    }
+    at.is_file()
+}
+
+fn layout_text(bytes: &[u8]) -> String {
+    match bytes {
+        [0xff, 0xfe, wide @ ..] => String::from_utf16_lossy(
+            &wide.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect::<Vec<_>>(),
+        ),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+/// Layouts are advisory: consider only explicit relative content file names, not
+/// wildcards, unfamiliar groups or paths escaping the installation.
+fn layout_content(layout: &str) -> BTreeMap<String, String> {
+    let value = |group: &str, name: &str| {
+        let key = format!(" {name}=\"");
+        let from = group.find(&key)? + key.len();
+        let raw = &group[from..from + group[from..].find('"')?];
+        Some(raw.replace("&amp;", "&"))
+    };
+    layout.split("<FileGroup").skip(1).filter_map(|rest| {
+        let group = &rest[..rest.find('>')?];
+        let folder = value(group, "DestinationPath")?;
+        let name = value(group, "Include")?;
+        if name.contains(['*', '?']) || name.is_empty() {
+            return None;
+        }
+        let path = format!("{folder}/{name}");
+        let parts: Vec<_> = path.split(['\\', '/']).filter(|part| !part.is_empty() && *part != ".").collect();
+        if parts.is_empty() || parts.iter().any(|part| *part == ".." || part.contains([':', '\0', '*', '?'])) {
+            return None;
+        }
+        let path = parts.join("/");
+        let lower = path.to_ascii_lowercase();
+        (lower.ends_with(".rpf") || lower.ends_with(".ttpf")).then_some((lower, path))
+    }).collect()
+}
+
+fn missing_layout_content(folder: &Path) -> Vec<String> {
+    use std::io::Read;
+    const MAX_LAYOUT: u64 = 8 << 20;
+    let mut layouts = std::fs::read_dir(folder).ok().into_iter().flatten().flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            name.starts_with("layout_") && name.ends_with(".xml") && entry.path().is_file()
+        })
+        .filter_map(|entry| {
+            let mut bytes = Vec::new();
+            std::fs::File::open(entry.path()).ok()?.take(MAX_LAYOUT + 1).read_to_end(&mut bytes).ok()?;
+            (bytes.len() as u64 <= MAX_LAYOUT).then(|| layout_content(&layout_text(&bytes)))
+        });
+    let Some(mut common) = layouts.next() else { return Vec::new() };
+    // An entry may belong to only one optional layout. Report only common
+    // explicit names, and never turn the advisory check into a launch refusal.
+    for other in layouts {
+        common.retain(|name, _| other.contains_key(name));
+    }
+    common.into_values().filter(|name| !regular_file(folder, name)).collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct GameDir(PathBuf);
@@ -49,15 +129,9 @@ impl GameDir {
     }
 
     fn runnable(self) -> Result<Self, Failure> {
-        let present: Vec<String> = std::fs::read_dir(&self.0)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase())
-            .collect();
         let missing: Vec<&str> = TITLE_DLLS
             .into_iter()
-            .filter(|dll| !present.contains(&dll.to_ascii_lowercase()))
+            .filter(|dll| !regular_file(&self.0, dll))
             .collect();
         if !missing.is_empty() {
             return Err(Failure::Game(format!("{} has no {}", self.0.display(), missing.join(" or "))));
@@ -111,6 +185,7 @@ pub enum Note {
     Hud,
     Memory,
     Settings(String),
+    Files(String),
     /// Resizable BAR is off on the card the run lands on.
     Rebar(String),
     PageTables(String),
@@ -144,6 +219,7 @@ impl Note {
             Self::Mesa(text)
             | Self::Graphics(_, text)
             | Self::Settings(text)
+            | Self::Files(text)
             | Self::Rebar(text)
             | Self::PageTables(text) => text,
             Self::Hud => "hud: display.hud is on but MangoHud is not installed: the title runs with no overlay",
@@ -368,6 +444,14 @@ impl Plan {
             return Err(problems);
         }
         let mut notes = Vec::new();
+        let lacking = missing_layout_content(game.path());
+        if !lacking.is_empty() {
+            let examples = lacking.iter().take(3).map(String::as_str).collect::<Vec<_>>().join(", ");
+            notes.push(Note::Files(format!(
+                "Game files: {} explicit content files listed in the local layout(s) are not regular files ({examples}). Check your original installation; this is an advisory presence check, not a file integrity verdict.",
+                lacking.len(),
+            )));
+        }
         if driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path())
             && let Some(note) = crate::setup::mesa::stale(settings)
         {
@@ -451,6 +535,41 @@ mod tests {
     use crate::settings::experiments::Decision;
     use crate::settings::{Decided, FrameGeneration, Settings};
     use pengvin_core::paths::Place;
+
+    #[test]
+    fn the_required_dll_must_be_a_file_not_just_a_directory() {
+        use super::{GameDir, TITLE_DLLS};
+        let temp = tempfile::tempdir().unwrap();
+        for dll in TITLE_DLLS {
+            std::fs::write(temp.path().join(dll.to_ascii_uppercase()), []).unwrap();
+        }
+        assert!(GameDir(temp.path().to_owned()).runnable().is_ok());
+        let one = temp.path().join(TITLE_DLLS[0].to_ascii_uppercase());
+        std::fs::remove_file(&one).unwrap();
+        std::fs::create_dir(&one).unwrap();
+        assert!(GameDir(temp.path().to_owned()).runnable().is_err());
+    }
+
+    #[test]
+    fn reports_only_common_explicit_missing_content_without_requiring_layouts() {
+        use super::missing_layout_content;
+        let temp = tempfile::tempdir().unwrap();
+        assert!(missing_layout_content(temp.path()).is_empty());
+        std::fs::create_dir(temp.path().join("Content")).unwrap();
+        std::fs::write(temp.path().join("Content/PRESENT.RPF"), []).unwrap();
+        std::fs::create_dir(temp.path().join("Content/dir.rpf")).unwrap();
+        let common = r#"<FileGroup DestinationPath="content" Include="present.rpf" />
+                          <FileGroup DestinationPath="content" Include="dir.rpf" />
+                          <FileGroup DestinationPath="content" Include="common.ttpf" />
+                          <FileGroup DestinationPath="../outside" Include="bad.rpf" />
+                          <FileGroup DestinationPath="content" Include="*.rpf" />"#;
+        let a = format!(r#"{common}<FileGroup DestinationPath="content" Include="optional-a.rpf" />"#);
+        let b = format!(r#"{common}<FileGroup DestinationPath="content" Include="optional-b.rpf" />"#);
+        std::fs::write(temp.path().join("layout_a.xml"), a).unwrap();
+        let wide: Vec<_> = [0xff, 0xfe].into_iter().chain(b.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        std::fs::write(temp.path().join("layout_b.xml"), wide).unwrap();
+        assert_eq!(missing_layout_content(temp.path()), ["content/common.ttpf", "content/dir.rpf"]);
+    }
 
     #[test]
     fn moving_the_nvidia_cache_keeps_the_precompile_stamp() {

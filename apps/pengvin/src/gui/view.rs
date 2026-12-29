@@ -552,6 +552,7 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
             Note::Hud => ("MangoHud", "Overlay not installed.", CheckAction::None),
             Note::Memory => ("Memory limit unavailable", "Requires systemd-run.", CheckAction::None),
             Note::Settings(message) => ("Settings", message.as_str(), CheckAction::None),
+            Note::Files(message) => ("Game files", message.as_str(), CheckAction::None),
             Note::PageTables(_) => (
                 "amdgpu.vm_update_mode",
                 "Makes the title stutter. Remove it from the kernel command line.",

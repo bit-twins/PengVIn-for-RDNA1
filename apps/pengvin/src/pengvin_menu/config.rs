@@ -1281,7 +1281,7 @@ pub fn set_texture_detail(v: i32) {
 /// The Ray Tracing row: 0 On, 1 Off, 2 Custom (`RayTracing::ALL`).
 pub fn ray_tracing() -> i32 { RAY_TRACING.load(Ordering::Relaxed).clamp(0, 2) }
 pub fn ray_tracing_mode() -> crate::settings::RayTracing { crate::settings::RayTracing::ALL[ray_tracing() as usize] }
-/// Applies live: Off empties the next TLAS; a part off in Custom misses from the next dispatch.
+/// Applies live: Off keeps the minimal fallback when RT is loaded; Custom picks the individual effects.
 pub fn set_ray_tracing(v: i32) {
     RAY_TRACING.store(v.clamp(0, 2), Ordering::SeqCst);
     queue(shared::RAY_TRACING, Some(ray_tracing_mode()));
@@ -1333,7 +1333,10 @@ fn reset_small_objects() {
 fn apply_ray_tracing() {
     let mode = ray_tracing_mode();
     pengvin_gpu::host_rt::set_ray_tracing(mode != crate::settings::RayTracing::Off);
-    pengvin_gpu::hud::set_ray_tracing(mode.shown([0, 1, 2].map(ray_traced)));
+    pengvin_gpu::hud::set_ray_tracing(mode.shown_with_loading(
+        pengvin_gpu::host_rt::ray_tracing_loaded(),
+        [0, 1, 2].map(ray_traced),
+    ));
     pengvin_gpu::host_rt::parts::set_parts_off(crate::settings::parts_off(mode, [0, 1, 2].map(ray_traced)));
     super::engine::mark_engine_dirty(GI);
 }

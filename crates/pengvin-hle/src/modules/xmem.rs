@@ -1528,6 +1528,20 @@ fn release_natively(at: usize) -> BOOL {
     }
 }
 
+/// Snapshot the same whole-page view keys as a scan, without walking the shared
+/// map for small aligned reservations. Mapping admissions require PAGE-aligned keys.
+fn released_views(physical: &Physical, start: usize, end: usize) -> Vec<usize> {
+    // Hash lookups cost more than sequential iteration near the crossover. Keep
+    // the probe path conservative, and preserve the scan for all unusual ranges.
+    const MAX_PROBES: usize = 256;
+    let pages = end.checked_sub(start).filter(|_| start.is_multiple_of(PAGE) && end.is_multiple_of(PAGE))
+        .map(|len| len / PAGE);
+    if pages.is_some_and(|n| n <= MAX_PROBES && n <= physical.views.len() / 8) {
+        return (start..end).step_by(PAGE).filter(|view| physical.views.contains_key(view)).collect();
+    }
+    physical.views.keys().copied().filter(|&view| view >= start && view < end).collect()
+}
+
 /// Hides the physical pages still mapped in the reservation before the title releases it, through `bind::apply`: left mapped, the driver keeps its alias over addresses handed out again,
 /// and its later drop of it maps `PROT_NONE` over whoever got them.
 fn unmap_released(at: usize) {
@@ -1536,8 +1550,7 @@ fn unmap_released(at: usize) {
         return;
     };
     let (start, end) = (held.range.start, held.range.end);
-    let mut shown: Vec<usize> =
-        physical().views.keys().copied().filter(|&view| view >= start && view < end).collect();
+    let mut shown = released_views(&physical(), start, end);
     if shown.is_empty() {
         return;
     }
@@ -1783,6 +1796,27 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
     use pengvin_win32::winmem::MEM_PRESERVE_PLACEHOLDER;
+
+    #[test]
+    fn released_small_range_probe_matches_scan_and_fallback() {
+        let section = Arc::new(Section {
+            handle: std::ptr::null_mut(),
+            um: u32::MAX,
+            pages: 1,
+            home: Mutex::new(Home { window: 0, settled: true }),
+            store: std::sync::OnceLock::new(),
+        });
+        let mut physical = Physical::default();
+        for i in 0..512usize {
+            if i % 5 != 0 { physical.views.insert(i * PAGE, Slice { section: Arc::clone(&section), index: 0 }); }
+        }
+        for (start,end) in [(0, PAGE), (PAGE, 3*PAGE), (PAGE, 31*PAGE), (3*PAGE, 260*PAGE), (PAGE+1, 4*PAGE), (5*PAGE, 3*PAGE), (0,0), (512*PAGE,513*PAGE)] {
+            let mut expected: Vec<_> = physical.views.keys().copied().filter(|&v| v >= start && v < end).collect();
+            let mut actual = released_views(&physical,start,end);
+            expected.sort_unstable(); actual.sort_unstable();
+            assert_eq!(actual,expected, "{start:#x}..{end:#x}");
+        }
+    }
 
     #[test]
     fn a_unified_reservation_is_taken_only_inside_the_window() {

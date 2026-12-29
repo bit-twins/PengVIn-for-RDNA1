@@ -418,7 +418,7 @@ impl ObjectStore {
     }
 
     pub(crate) fn contains_spirv(&self, spirv_key: &[u8; 32]) -> bool {
-        !SET_ASIDE.load(Ordering::Relaxed) && Self::entry_path_in(&self.spirv_root, spirv_key).is_file()
+        !SET_ASIDE.load(Ordering::Relaxed) && has_entry(&Self::entry_path_in(&self.spirv_root, spirv_key))
     }
 
     pub(crate) fn save_spirv(&self, spirv_key: &[u8; 32], binary: &[u8]) -> std::io::Result<usize> {
@@ -488,7 +488,7 @@ impl ObjectStore {
     }
 
     pub(crate) fn contains(&self, key: &[u8; 32]) -> bool {
-        !SET_ASIDE.load(Ordering::Relaxed) && self.entry_path(key).is_file()
+        !SET_ASIDE.load(Ordering::Relaxed) && has_entry(&self.entry_path(key))
     }
 
     pub(crate) fn keeps() -> bool {
@@ -789,6 +789,11 @@ fn entry_header(payload: &[u8]) -> [u8; HEADER_LEN] {
     header
 }
 
+/// A prepared object must hold at least one payload byte. Full magic, size and checksum validation remains in check_entry.
+fn has_entry(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > HEADER_LEN as u64)
+}
+
 fn check_entry(raw: &[u8]) -> Result<blake3::Hash, &'static str> {
     if raw.len() < HEADER_LEN {
         return Err("truncated header");
@@ -978,6 +983,28 @@ mod read_ahead {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_or_short_cache_entries_are_not_prepared_and_can_be_rebuilt() {
+        let scratch = Scratch::new("presence");
+        let store = scratch.store();
+        let k = key(0x61, 0x13);
+        let sk = key(0x62, 0x14);
+        let binary = b"normal shader object bytes";
+        for len in [0, 1, HEADER_LEN - 1, HEADER_LEN] {
+            store.save(&k, binary).expect("ordinary primary");
+            store.save_spirv(&sk, binary).expect("ordinary shared");
+            assert!(store.contains(&k));
+            assert!(store.contains_spirv(&sk));
+            std::fs::write(store.entry_path(&k), vec![0; len]).unwrap();
+            std::fs::write(ObjectStore::entry_path_in(&store.spirv_root, &sk), vec![0; len]).unwrap();
+            assert!(!store.contains(&k), "primary {len}");
+            assert!(!store.contains_spirv(&sk), "shared {len}");
+            store.save_with_spirv(&k, Some(&sk), false, binary).unwrap();
+            assert_eq!(store.load(&k).as_deref(), Some(binary.as_slice()));
+            assert_eq!(store.load_spirv(&sk).as_deref(), Some(binary.as_slice()));
+        }
+    }
 
     fn test_identity() -> ObjectStoreIdentity {
         ObjectStoreIdentity {

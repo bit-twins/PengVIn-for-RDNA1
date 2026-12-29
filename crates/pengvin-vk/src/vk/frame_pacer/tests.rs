@@ -443,3 +443,53 @@ fn real_gpu_pacer_records_and_evaluates_calibrated_timestamps() {
 
     unsafe { (ctx.dev.destroy_command_pool)(ctx.device, pool, null()) };
 }
+
+#[test]
+fn stall_sample_does_not_make_the_next_gpu_timed_interval_stall_again() {
+    let mut c = Controller::default();
+    for _ in 0..16 { c.on_frame(20 * MS, 0); }
+    c.on_frame(100 * MS, 100 * MS);
+    let next = c.wait_time(0);
+    println!("one isolated stall next interval {} ns", next);
+    assert!(next < 50 * MS);
+    assert_eq!(c.wait_time(60 * MS), 60 * MS);
+    for _ in 0..8 { c.on_frame(20 * MS, 0); }
+    assert!(c.wait_time(0) < 22 * MS);
+}
+#[test]
+fn genuine_sustained_slower_scene_still_raises_the_average() {
+    let mut c = Controller::default();
+    for _ in 0..16 { c.on_frame(20 * MS, 0); }
+    for _ in 0..24 { c.on_frame(100 * MS, 0); }
+    assert!(c.avg_frame_time >= 99 * MS);
+    assert!(c.wait_time(0) >= 98 * MS);
+    assert_eq!(c.wait_time(120 * MS), 120 * MS);
+}
+#[test]
+fn warmup_counts_only_valid_samples_and_reset_restarts_warmup() {
+    let mut c = Controller::default();
+    for _ in 0..7 { c.on_frame(20 * MS, 0); }
+    for _ in 0..40 { c.on_frame(0, 0); }
+    c.on_frame(100 * MS, 100 * MS);
+    assert!(c.wait_time(0) > 100 * MS, "invalid samples must not exhaust warmup");
+    c.reset();
+    assert_eq!(c.wait_time(0), 0);
+    for _ in 0..8 { c.on_frame(20 * MS, 0); }
+    c.on_frame(100 * MS, 100 * MS);
+    assert!(c.wait_time(0) < 50 * MS, "the ninth valid sample is clipped");
+    c.reset();
+    c.on_frame(100 * MS, 100 * MS);
+    assert!(c.wait_time(0) >= 95 * MS);
+}
+#[test]
+fn exact_cap_and_span_deadline_behavior_remain_intact() {
+    let mut c = Controller::default();
+    c.on_frame(20 * MS, 0);
+    assert_eq!(c.wait_time(33 * MS), 33 * MS);
+    let (first, _) = c.next_deadline(0, 33 * MS);
+    let (second, _) = c.next_deadline(first, 33 * MS);
+    assert_eq!((first, second), (33 * MS, 66 * MS));
+    c.on_span(20 * MS, 5 * MS, 0, false);
+    assert_eq!(c.wait_time(33 * MS), 33 * MS);
+    assert!(c.wait_time(0) > 0);
+}

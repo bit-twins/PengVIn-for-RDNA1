@@ -322,10 +322,10 @@ pengvin_core::section! {
         #[help = "Lower resolutions use less video memory as textures stream in."]
         pub texture_detail: TextureDetail = TextureDetail::Full,
         #[title = "Load ray tracing"]
-        #[help = "Turn off to save memory and keep ray tracing disabled for the whole session."]
+        #[help = "Unloading saves memory but can remove interior bounce lighting and change reflections. Requires a restart."]
         pub load_ray_tracing: bool = true,
         #[title = "Ray tracing"]
-        #[help = "Custom lets you choose which effects use ray tracing."]
+        #[help = "When loaded, Off keeps minimal lighting/reflection fallback rays; Custom picks the full effects. Unloading is separate."]
         pub ray_tracing: RayTracing = RayTracing::On,
         #[title = "Ray-traced reflections"]
         #[help = "With Ray tracing on Custom: reflections in glass, water and shiny surfaces."]
@@ -545,10 +545,12 @@ impl Display {
         self.upscaler.fidelityfx(self.upscaler_quality)
     }
 
-    /// Ray tracing as the performance HUD names it: off for the whole run where it is not loaded.
+    /// Show both the selected mode and whether the ray geometry was loaded this launch.
     pub fn ray_tracing_shown(&self) -> (&'static str, &'static str) {
-        let mode = if self.load_ray_tracing { self.ray_tracing } else { RayTracing::Off };
-        mode.shown([self.ray_traced_reflections, self.ray_traced_lighting, self.ray_traced_shadows])
+        self.ray_tracing.shown_with_loading(
+            self.load_ray_tracing,
+            [self.ray_traced_reflections, self.ray_traced_lighting, self.ray_traced_shadows],
+        )
     }
 
     /// Whether the launch starts with the title's global illumination off: ray tracing not loaded or off, or
@@ -947,6 +949,18 @@ pub enum RayTracing {
 }
 
 impl RayTracing {
+    /// Off with the geometry loaded is the minimal lighting/reflection fallback,
+    /// not the same as rejecting all rays for a session with RT unloaded.
+    pub fn shown_with_loading(self, loaded: bool, on: [bool; 3]) -> (&'static str, &'static str) {
+        if !loaded {
+            ("Off", "Not loaded")
+        } else if self == Self::Off {
+            ("Off", "Minimal (loaded)")
+        } else {
+            self.shown(on)
+        }
+    }
+
     /// As the performance HUD shows it: the choice, and under Custom the parts that are traced
     /// (`on` is reflections, lighting, shadows).
     pub fn shown(self, on: [bool; 3]) -> (&'static str, &'static str) {
@@ -2243,6 +2257,44 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn issue22_rt_hud_distinguishes_minimal_and_unloaded_without_changing_modes() {
+        use super::RayTracing::{Custom, Off, On};
+        use pengvin_gpu::host_rt::parts::Part;
+        let display = |loaded, mode| Display {
+            load_ray_tracing: loaded,
+            ray_tracing: mode,
+            ray_traced_reflections: true,
+            ray_traced_lighting: true,
+            ray_traced_shadows: false,
+            ..Display::default()
+        };
+        for mode in [On, Off, Custom] {
+            assert_eq!(display(false, mode).ray_tracing_shown(), ("Off", "Not loaded"));
+            assert!(display(false, mode).title_gi_off());
+            assert_eq!(mode.shown_with_loading(false, [true, true, false]), ("Off", "Not loaded"));
+        }
+        assert_eq!(display(true, Off).ray_tracing_shown(), ("Off", "Minimal (loaded)"));
+        assert_eq!(display(true, Off).ray_tracing_parts_off(), Part::Shadows.bit());
+        assert!(display(true, Off).title_gi_off());
+        assert_eq!(display(true, On).ray_tracing_shown(), ("On", ""));
+        assert!(!display(true, On).title_gi_off());
+        assert_eq!(display(true, Custom).ray_tracing_shown(), ("Custom", "Refl \u{b7} Light"));
+        assert!(!display(true, Custom).title_gi_off());
+    }
+
+    #[test]
+    fn issue22_rt_legacy_config_and_row_values_remain_unchanged() {
+        use super::RayTracing::{Custom, Off, On};
+        assert_eq!(RayTracing::ALL, [On, Off, Custom]);
+        assert!(Display::default().load_ray_tracing);
+        assert_eq!(Display::default().ray_tracing, On);
+        assert_eq!(toml::Value::try_from(Off).unwrap().as_str(), Some("off"));
+        assert_eq!(toml::Value::String("off".into()).try_into::<RayTracing>().unwrap(), Off);
+        assert_eq!(toml::Value::Boolean(false).try_into::<RayTracing>().unwrap(), Off);
+        assert_eq!(toml::Value::Boolean(true).try_into::<RayTracing>().unwrap(), On);
+    }
 
     #[test]
     fn display_keys_that_need_another_conflict_without_it() {

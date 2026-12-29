@@ -18,6 +18,8 @@
 # refresh_slots = true           # frame generation presents one frame per refresh, mid-slot, so a compositor that keeps only the newest frame (niri) shows them all; default: false
 # upscaler = "fsr4"              # "title" (the title's own), "fsr4", "fsr3" or "off"; default: "title"; FSR needs AMD's DLLs: pengvin setup fsr4
 # upscaler_quality = "quality"   # "native", "ultra_quality", "quality", "balanced", "performance" or "ultra_performance"; default: "quality"
+# load_ray_tracing = true        # required for minimal lighting/reflection fallback; false unloads RT to save memory, can alter lighting/reflections; restart; default: true
+# ray_tracing = "off"            # Off is minimal when RT is loaded; "on" or "custom" also available; default: "on"
 # vignette = false               # false removes both the vignette and the screen colour gradient; default: true
 # depth_of_field = false         # blur outside the camera's focus; default: true; changes apply on the next launch
 # fast_shaders = true            # true swaps the title's shaders for PengVIn's faster rewrites; default: false; changes apply on the next launch

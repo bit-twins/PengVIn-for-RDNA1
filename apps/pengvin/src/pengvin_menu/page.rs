@@ -453,7 +453,7 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_OPT_TEX_DETAIL, b"Texture Detail\0"),
     (H_DESC_TEX_DETAIL, b"Lower settings use less video memory.\0"),
     (H_OPT_RAY_TRACING, b"Ray Tracing\0"),
-    (H_DESC_RAY_TRACING, b"Ray-traced lighting, shadows and reflections. Off frees video memory. Custom picks the parts below.\0"),
+    (H_DESC_RAY_TRACING, b"Off is minimal when loaded; keeps lighting/reflection fallback rays. Custom selects effects.\0"),
     (H_OPT_RT_REFLECTIONS, b"Ray-Traced Reflections\0"),
     (H_DESC_RT_REFLECTIONS, b"Reflections in glass, water and shiny surfaces.\0"),
     (H_OPT_RT_LIGHTING, b"Ray-Traced Lighting\0"),
@@ -510,7 +510,7 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DIS_NEED_FSR4, b"Requires AMD FSR 4.\0"),
     (H_DIS_FRAME_GEN, b"Choose FSR, DLSS or XeSS upscaling.\0"),
     (H_DIS_UPS_ACTIVE_AA, b"Controlled by the upscaler.\0"),
-    (H_DIS_RT_NOT_LOADED, b"Requires Load Ray Tracing in the PengVIn launcher.\0"),
+    (H_DIS_RT_NOT_LOADED, b"RT unloaded. Enable Load Ray Tracing; restart required.\0"),
     (H_DIS_NEED_RT_CUSTOM, b"Requires Ray Tracing set to Custom.\0"),
 ];
 
@@ -2939,7 +2939,7 @@ fn ray_tracing_shown() -> i32 {
     if pengvin_gpu::host_rt::ray_tracing_loaded() { draft::ray_tracing() } else { 1 }
 }
 
-/// What a part's row shows: whether its rays are traced now, so On and Off show every part on and off.
+/// What a full effect's row shows. Off locks the custom choices; loaded Off can retain fallback rays.
 fn rt_part_shown(part: usize) -> bool {
     match ray_tracing_shown() {
         0 => true,

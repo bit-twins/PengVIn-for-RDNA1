@@ -578,11 +578,9 @@ fn absorb_pending_clears(
         return (color_clears, depth_clear);
     }
     let color_count = rtvs.len().min(8);
-    let mut remaining = Vec::new();
-    for pc in pending.drain(..) {
+    pending.retain(|pc| {
         if pc.att.width != w || pc.att.height != h || pc.layers() != layers {
-            remaining.push(pc);
-            continue;
+            return true;
         }
         if !pc.depth {
             let mut matched = None;
@@ -603,18 +601,17 @@ fn absorb_pending_clears(
                 && color_clears[idx].is_none()
             {
                 color_clears[idx] = Some(pc.value);
-                continue;
+                return false;
             }
         } else if let Some(bound) = dsv
             && bound.view == pc.att.view
             && depth_clear.is_none()
         {
             depth_clear = Some((pc.aspect, pc.value));
-            continue;
+            return false;
         }
-        remaining.push(pc);
-    }
-    *pending = remaining;
+        true
+    });
     (color_clears, depth_clear)
 }
 
@@ -1712,7 +1709,13 @@ impl CommandList {
         if self.pending_clears.is_empty() {
             return;
         }
-        let clears = std::mem::take(&mut self.pending_clears);
+        let mut clears = std::mem::take(&mut self.pending_clears);
+        self.record_clears(&clears);
+        clears.clear();
+        self.pending_clears = clears;
+    }
+
+    fn record_clears(&mut self, mut rest: &[PendingClear]) {
         if self.cmd == 0 {
             return;
         }
@@ -1722,7 +1725,6 @@ impl CommandList {
         let (Some(begin_fn), Some(end_fn)) = (vk.fns.cmd_begin_rendering, vk.fns.cmd_end_rendering) else {
             return;
         };
-        let mut rest = &clears[..];
         while !rest.is_empty() {
             let (pass, after) = rest.split_at(clears_in_one_pass(rest));
             rest = after;
