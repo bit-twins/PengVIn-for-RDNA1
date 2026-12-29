@@ -25925,7 +25925,7 @@ new file mode 100644
 index 0000000..f6088ff
 --- /dev/null
 +++ b/src/compiler/spirv/pvir_to_nir.c
-@@ -0,0 +1,1992 @@
+@@ -0,0 +1,1993 @@
 +#include "pvir.h"
 +
 +#include <setjmp.h>
@@ -26293,6 +26293,7 @@ index 0000000..f6088ff
 +      SYSTEM(SubgroupSize, SUBGROUP_SIZE);
 +      SYSTEM(SubgroupId, SUBGROUP_ID);
 +      SYSTEM(SubgroupLocalInvocationId, SUBGROUP_INVOCATION);
++      SYSTEM(NumSubgroups, NUM_SUBGROUPS);
 +      SYSTEM(BaryCoordKHR, BARYCENTRIC_PERSP_COORD);
 +      SYSTEM(BaryCoordNoPerspKHR, BARYCENTRIC_LINEAR_COORD);
 +      default:
