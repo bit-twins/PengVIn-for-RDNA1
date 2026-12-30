@@ -530,7 +530,9 @@ fn mix_sinks(sinks: &[Arc<SharedState>], frames: usize, ch: usize, scratch: &mut
         let read = if priming { 0 } else { ring.read_frames(&mut scratch[..samples], ring.period_frames) };
         sink.pw_last_cycle_frames
             .store(frames as u32, Ordering::Release);
-        sink.pw_drained_frames.fetch_add(read as u64, Ordering::Release);
+        // Advance the PipeWire quantum clock by `frames` so Pacer wakes priming/starved streams;
+        // `frames_played` below tracks only actual PCM frames consumed (`read`).
+        sink.pw_drained_frames.fetch_add(frames as u64, Ordering::Release);
         scratch[read * ch..samples].fill(0.0);
         sink.frames_played.fetch_add(read as u64, Ordering::Relaxed);
         let volume = f32::from_bits(sink.volume_bits.load(Ordering::Relaxed));
@@ -1076,20 +1078,21 @@ mod tests {
         assert_eq!(shared.ring.lock().unwrap().write_frames(&partial), 100);
 
         mix_sinks(&sinks, 480, CH, &mut scratch, &mut mix);
-        assert_eq!(shared.pw_drained_frames.load(Ordering::Acquire), 100);
+        assert_eq!(shared.pw_drained_frames.load(Ordering::Acquire), 480);
         assert_eq!(shared.frames_played.load(Ordering::Relaxed), 100);
         assert_eq!(&mix[..4], &[0.5, -0.25, 0.5, -0.25]);
         assert_eq!(&mix[100 * CH..], vec![0.0; 380 * CH].as_slice());
 
-        // A zero read advances neither counter, and counts one underrun.
+        // A zero read advances the PipeWire quantum clock (so Pacer wakes the producer),
+        // does not advance `frames_played`, and counts one underrun.
         let before = shared.ring.lock().unwrap().underruns();
         mix_sinks(&sinks, 480, CH, &mut scratch, &mut mix);
-        assert_eq!(shared.pw_drained_frames.load(Ordering::Acquire), 100);
+        assert_eq!(shared.pw_drained_frames.load(Ordering::Acquire), 960);
         assert_eq!(shared.frames_played.load(Ordering::Relaxed), 100);
         assert_eq!(shared.ring.lock().unwrap().underruns(), before + 1);
         assert!(mix.iter().all(|&sample| sample == 0.0));
 
-        // A short write is accounted by exactly the frames it held.
+        // A short write is accounted in `frames_played` by exactly the frames it held.
         let mut partial = Vec::with_capacity(300 * CH);
         for _ in 0..300 {
             partial.push(0.125_f32);
@@ -1097,7 +1100,7 @@ mod tests {
         }
         assert_eq!(shared.ring.lock().unwrap().write_frames(&partial), 300);
         mix_sinks(&sinks, 480, CH, &mut scratch, &mut mix);
-        assert_eq!(shared.pw_drained_frames.load(Ordering::Acquire), 400);
+        assert_eq!(shared.pw_drained_frames.load(Ordering::Acquire), 1440);
         assert_eq!(shared.frames_played.load(Ordering::Relaxed), 400);
     }
 
@@ -1122,10 +1125,38 @@ mod tests {
         pcm[1] = -0.5;
         assert_eq!(shared.ring.lock().unwrap().write_frames(&pcm), 100);
         mix_sinks(&sinks, 256, CH, &mut scratch, &mut mix);
-        assert_eq!(shared.pw_drained_frames.load(Ordering::Acquire), 0);
+        assert_eq!(shared.pw_drained_frames.load(Ordering::Acquire), 256);
         assert_eq!(shared.frames_played.load(Ordering::Relaxed), 0);
         assert_eq!(shared.ring.lock().unwrap().underruns(), 0);
         assert!(mix.iter().all(|&sample| sample == 0.0));
+    }
+
+    #[test]
+    fn pacer_wakes_empty_priming_stream_on_first_quantum() {
+        const CH: usize = 2;
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+            channel_mask: 0x3,
+            period_frames: 480,
+            buffer_frames: 1920,
+            reserve_frames: 1920,
+            ..AudioSpec::default()
+        };
+        let shared = test_shared(spec, PcmRing::for_sink(spec, true), "spatial", true);
+        let sinks = [Arc::clone(&shared)];
+        let mut scratch = vec![0.0_f32; 512 * CH];
+        let mut mix = vec![0.0_f32; 512 * CH];
+
+        // Even with 0 frames written (freshly opened spatial stream), the first quantum must
+        // advance `pw_drained_frames` so `Pacer::request` wakes the producer to fill the reserve.
+        mix_sinks(&sinks, 512, CH, &mut scratch, &mut mix);
+        assert_eq!(shared.frames_played.load(Ordering::Relaxed), 0);
+        let mut pacer = shared.pw_pacer.lock().unwrap();
+        assert!(
+            pacer.request(&shared, Duration::from_millis(10)),
+            "pacer must wake an empty priming spatial stream instead of deadlocking at (0, 0)"
+        );
     }
 
     #[test]
