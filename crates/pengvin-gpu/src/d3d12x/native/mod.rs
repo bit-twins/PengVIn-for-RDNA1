@@ -625,6 +625,15 @@ mod tests {
                 "rigid_skinning_velocity_gfx103",
                 "final_gather_rdna1",
                 "irradiance_cache_shade_verify_rdna1",
+                "temporal_resolve_rdna1",
+                "cloud_density_rdna1",
+                "fluid_projection_rdna1",
+                "s13_rdna1",
+                "ray_bin_offsets_rdna1",
+                "radix_scatter_rdna1",
+                "foliage_rdna1",
+                "animated_foliage_rdna1",
+                "terrain_material_rdna1",
             ]
         );
     }

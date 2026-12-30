@@ -8,6 +8,7 @@ use pengvin_hle::modules::fidelityfx;
 use pengvin_loader::resolution::{self, Fsr4Preset};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 const FN_SET_VIEWPORT_RVA: usize = 0x13CBCA0;
 const MOVIE_TABLE_RVA: usize = 0x74E4070;
@@ -207,6 +208,44 @@ pub fn boot_render_scale() -> Option<f32> {
 static LIVE_SCALE: AtomicU32 = AtomicU32::new(0);
 static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
 
+/// Serializes the live upscaler switches: the settings poll (`flush_upscaler`) and the FidelityFX size hook
+/// (`apply_selection`) both read and patch title state and ask the title's reset, so they must not interleave.
+static SWITCH_LOCK: Mutex<()> = Mutex::new(());
+
+const DEVICE_RESET_RVA: usize = 0x75DE420;
+
+/// Whether the title's device reset asked by a live switch is still under way.
+pub fn device_reset_in_flight() -> bool {
+    let base = GAME_BASE.load(Ordering::Acquire);
+    // SAFETY: a byte of the image's data, read as `sync_upscaler_scale`'s write below stores it.
+    base != 0 && unsafe { std::ptr::read_volatile((base + DEVICE_RESET_RVA) as *const u8) } != 0
+}
+
+fn now_ms() -> u64 {
+    (super::elapsed_s() * 1000.0) as u64
+}
+
+/// Why a live switch cannot run right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwitchGate {
+    Proceed,
+    PageActive,
+    Resetting,
+    Settling,
+}
+
+fn switch_gate(page_active: bool, resetting: bool, now_ms: u64, last_switch_ms: u64) -> SwitchGate {
+    if page_active {
+        SwitchGate::PageActive
+    } else if resetting {
+        SwitchGate::Resetting
+    } else if now_ms < last_switch_ms.saturating_add(SWITCH_SETTLE_MS) {
+        SwitchGate::Settling
+    } else {
+        SwitchGate::Proceed
+    }
+}
+
 fn request_resize(quality: Fsr4Preset) -> bool {
     let scale = quality.scale();
     let current = LIVE_SCALE.load(Ordering::Acquire);
@@ -227,28 +266,41 @@ fn request_resize(quality: Fsr4Preset) -> bool {
     let request: extern "win64" fn(usize) = unsafe { std::mem::transmute(refresh) };
     pengvin_loader::resolution::set_render_scale(Some(scale));
     LIVE_SCALE.store(scale.to_bits(), Ordering::Release);
+    LAST_SWITCH_MS.store(now_ms(), Ordering::Release);
     request(renderer);
     true
 }
 
 fn apply_selection() {
-    if !REFRESH_PENDING.load(Ordering::Acquire) || super::page::is_active()
-        || !REFRESH_PENDING.swap(false, Ordering::AcqRel)
-    {
+    if !REFRESH_PENDING.load(Ordering::Acquire) || super::page::is_active() {
+        return;
+    }
+    // Another switch is running: keep the ask pending and retry on the next size query.
+    let Ok(_guard) = SWITCH_LOCK.try_lock() else { return };
+    if !REFRESH_PENDING.swap(false, Ordering::AcqRel) {
         return;
     }
     let backend = UpscalerBackend::from_i32(config::upscaler_backend());
     let quality = super::shared::quality_of(config::upscaler_quality());
     let backend = super::shared::upscaler_of(backend);
-    if backend.fidelityfx(quality).preset().is_some()
-        && request_resize(quality)
-    {
+    if backend.fidelityfx(quality).preset().is_none() {
+        return;
+    }
+    let gate = switch_gate(
+        super::page::is_active(),
+        device_reset_in_flight(),
+        now_ms(),
+        LAST_SWITCH_MS.load(Ordering::Acquire),
+    );
+    if gate != SwitchGate::Proceed {
+        REFRESH_PENDING.store(true, Ordering::Release);
+        return;
+    }
+    if request_resize(quality) {
         fidelityfx::switch(backend, quality, config::dlss_selection());
         remember(config::upscaler_backend(), config::upscaler_quality());
     }
 }
-
-const DEVICE_RESET_RVA: usize = 0x75DE420;
 
 fn external(backend: i32) -> bool {
     matches!(UpscalerBackend::from_i32(backend), UpscalerBackend::Fsr3 | UpscalerBackend::Fsr4 | UpscalerBackend::Dlss | UpscalerBackend::XeSS)
@@ -280,11 +332,19 @@ pub fn ask_upscaler() {
     UPSCALER_ASKED.store(true, Ordering::Release);
 }
 
-/// Switches to the menu's upscaler once settings have closed: called on the title's settings poll.
-pub fn flush_upscaler() {
-    if UPSCALER_ASKED.load(Ordering::Acquire) && !super::page::is_active() && UPSCALER_ASKED.swap(false, Ordering::AcqRel) {
-        sync_upscaler_scale();
+/// Switches to the menu's upscaler once settings have closed: called on the title's settings poll. Returns true
+/// when an ask was pending and a switch was attempted (or deferred because another switch holds the lock), so
+/// the caller does not also apply a settings block in the same call.
+pub fn flush_upscaler() -> bool {
+    if !UPSCALER_ASKED.load(Ordering::Acquire) || super::page::is_active() {
+        return false;
     }
+    let Ok(_guard) = SWITCH_LOCK.try_lock() else { return true };
+    if !UPSCALER_ASKED.swap(false, Ordering::AcqRel) {
+        return false;
+    }
+    sync_upscaler_scale();
+    true
 }
 
 pub fn running_upscaler() -> Option<(i32, i32)> {
@@ -394,30 +454,49 @@ fn sync_upscaler_scale() {
     let base = GAME_BASE.load(Ordering::Relaxed);
     // One switch per settings visit, and never into a reset still under way: a second switch 1.2 s after the
     // first (TAAU then FSR, paused) faulted the title's workers at +0x5387616.
-    let now_ms = (super::elapsed_s() * 1000.0) as u64;
-    // SAFETY: a byte of the image's data, read as `sync_upscaler_scale`'s write below stores it.
-    let resetting = unsafe { std::ptr::read_volatile((base + DEVICE_RESET_RVA) as *const u8) } != 0;
-    if super::page::is_active() || resetting || now_ms < LAST_SWITCH_MS.load(Ordering::Acquire) + SWITCH_SETTLE_MS {
+    let now = now_ms();
+    let gate = switch_gate(
+        super::page::is_active(),
+        device_reset_in_flight(),
+        now,
+        LAST_SWITCH_MS.load(Ordering::Acquire),
+    );
+    if gate != SwitchGate::Proceed {
         UPSCALER_ASKED.store(true, Ordering::Release);
         return;
     }
     let fsr = external(picked).then(|| super::shared::quality_of(quality));
-    if fsr.is_none() {
-        let running = f32::from_bits(BOOT_SCALE_BITS.load(Ordering::Acquire));
+    let mut cur_bytes = None;
+    let step = if fsr.is_none() {
         let own_addr = base + OWN_SCALE_RVA;
         let Some(cur) = sys::peek(own_addr, 10) else { return };
-        match own_scale_step(&cur, None, scale) {
-            ScaleStep::Write(want) => write_own_scale(base, own_addr, running, want),
-            ScaleStep::Already(_) => {}
-            step => {
-                super::log(&format!("ultrawide: OWN_SCALE (+0x28f1e78) not rewritten live ({step:?}): {cur:02x?}"));
-                return;
-            }
+        let step = own_scale_step(&cur, None, scale);
+        cur_bytes = Some(cur);
+        step
+    } else {
+        ScaleStep::Already(scale)
+    };
+    let running = f32::from_bits(BOOT_SCALE_BITS.load(Ordering::Acquire));
+    // The upscaler is validated and applied before OWN_SCALE is mutated: a refusal leaves the title's bytes as
+    // they were, and only then is the 4-byte immediate written.
+    let outcome = apply_live_scale(
+        step,
+        || pengvin_loader::resolution::apply_live_upscaler(base, fsr),
+        |want| write_own_scale(base, base + OWN_SCALE_RVA, running, want),
+    );
+    match outcome {
+        LiveScaleOutcome::NotTheTitlesBytes => {
+            super::log(&format!(
+                "ultrawide: OWN_SCALE (+0x28f1e78) not rewritten live ({step:?}): {:02x?}",
+                cur_bytes.as_deref().unwrap_or(&[])
+            ));
+            return;
         }
-    }
-    if !pengvin_loader::resolution::apply_live_upscaler(base, fsr) {
-        super::log(&format!("ultrawide: upscaler {} not switched live: the title's bytes refused it", names()));
-        return;
+        LiveScaleOutcome::Refused => {
+            super::log(&format!("ultrawide: upscaler {} not switched live: the title's bytes refused it", names()));
+            return;
+        }
+        LiveScaleOutcome::Applied => {}
     }
     if let Some(preset) = fsr {
         fidelityfx::switch(super::shared::upscaler_of(UpscalerBackend::from_i32(picked)), preset, config::dlss_selection());
@@ -429,7 +508,7 @@ fn sync_upscaler_scale() {
     if config::taa_mode() == 0 {
         super::engine::mark_engine_dirty(config::TAA);
     }
-    LAST_SWITCH_MS.store(now_ms, Ordering::Release);
+    LAST_SWITCH_MS.store(now, Ordering::Release);
     // SAFETY: a byte of the image's data; the title's own setter (`+0x2473670`) stores the same.
     unsafe { std::ptr::write_volatile((base + DEVICE_RESET_RVA) as *mut u8, 1) };
     super::log(&format!("ultrawide: upscaler switched live to {} (scale {scale:.4}); title reset asked", names()));
@@ -489,8 +568,61 @@ fn own_scale_step(cur: &[u8], asked: Option<f32>, desired: f32) -> ScaleStep {
     }
 }
 
+/// The 4-byte immediate that patches the title's `mov dword [rcx+0x90], imm32` when `cur` is that instruction,
+/// or `None` when the bytes there are not the title's set-up.
+fn own_scale_immediate(cur: &[u8], want: f32) -> Option<[u8; 4]> {
+    let full = own_scale_code(want);
+    if cur.len() != full.len() || cur[..6] != full[..6] {
+        return None;
+    }
+    let mut immediate = [0u8; 4];
+    immediate.copy_from_slice(&full[6..]);
+    Some(immediate)
+}
+
+/// What a live scale switch did.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LiveScaleOutcome {
+    /// OWN_SCALE is not the title's set-up (or `step` refused it): nothing was applied or written.
+    NotTheTitlesBytes,
+    /// `apply_live` refused the switch: OWN_SCALE was not written.
+    Refused,
+    /// The upscaler was applied; OWN_SCALE's immediate was written when the step asked for it.
+    Applied,
+}
+
+/// Validates the OWN_SCALE step, applies the upscaler, and only then writes OWN_SCALE. The order matters: a
+/// refused upscaler must leave the title's OWN_SCALE bytes untouched.
+fn apply_live_scale(
+    step: ScaleStep,
+    apply_live: impl FnOnce() -> bool,
+    write_own: impl FnOnce(f32),
+) -> LiveScaleOutcome {
+    let want = match step {
+        ScaleStep::Mismatch => return LiveScaleOutcome::NotTheTitlesBytes,
+        ScaleStep::Write(want) => Some(want),
+        ScaleStep::Already(_) | ScaleStep::LoaderSet => None,
+    };
+    if !apply_live() {
+        return LiveScaleOutcome::Refused;
+    }
+    if let Some(want) = want {
+        write_own(want);
+    }
+    LiveScaleOutcome::Applied
+}
+
 fn write_own_scale(base: usize, own_addr: usize, old_s: f32, want: f32) {
-    if write_code_bytes(own_addr, &own_scale_code(want)) {
+    let Some(cur) = sys::peek(own_addr, 10) else {
+        BOOT_SCALE_BITS.store(old_s.to_bits(), Ordering::Release);
+        return;
+    };
+    let Some(immediate) = own_scale_immediate(&cur, want) else {
+        BOOT_SCALE_BITS.store(old_s.to_bits(), Ordering::Release);
+        super::log("ultrawide: OWN_SCALE (+0x28f1e78) not patched: bytes changed before the write");
+        return;
+    };
+    if write_code_bytes(own_addr + 6, &immediate) {
         BOOT_SCALE_BITS.store(want.to_bits(), Ordering::Release);
         super::log(&format!("ultrawide: OWN_SCALE (+0x28f1e78) {old_s:.4} -> {want:.4}"));
         keep_largest_scale_at_render_scale(base, want);
@@ -1042,5 +1174,97 @@ mod tests {
         for (name, st, s_heavy, picked, quality, want) in cases {
             assert_eq!(series_s_live_outgrows_pool(st, s_heavy, picked as i32, quality), want, "case {name}");
         }
+    }
+
+    #[test]
+    fn live_switches_wait_for_the_page_reset_and_settle_window() {
+        use SwitchGate as G;
+        let cases = [
+            ("settings page is open", true, false, 10_000, 0, G::PageActive),
+            ("reset in flight", false, true, 10_000, 0, G::Resetting),
+            ("page wins over reset", true, true, 4_999, 0, G::PageActive),
+            ("reset wins over settle", false, true, 4_999, 0, G::Resetting),
+            ("before the settle window ends", false, false, 4_999, 0, G::Settling),
+            ("the settle window ends", false, false, 5_000, 0, G::Proceed),
+            ("4.999 s after a switch", false, false, 9_999, 5_000, G::Settling),
+            ("5 s after a switch", false, false, 10_000, 5_000, G::Proceed),
+            ("last switch in the future never overflows", false, false, 10_000, u64::MAX, G::Settling),
+        ];
+        for (case, page, resetting, now, last, want) in cases {
+            assert_eq!(switch_gate(page, resetting, now, last), want, "case {case}");
+        }
+    }
+
+    #[test]
+    fn own_scale_patches_only_the_four_byte_immediate_after_validating_the_prefix() {
+        let stock = own_scale_code(2.0 / 3.0);
+        assert_eq!(own_scale_immediate(&stock, 1.0), Some(1.0f32.to_le_bytes()));
+        assert_eq!(own_scale_immediate(&stock, 0.5), Some(0.5f32.to_le_bytes()));
+        let mut wrong_prefix = stock;
+        wrong_prefix[0] = 0x90;
+        assert_eq!(own_scale_immediate(&wrong_prefix, 1.0), None, "not the title's instruction");
+        assert_eq!(own_scale_immediate(&stock[..9], 1.0), None, "short read");
+        assert_eq!(own_scale_immediate(&[0u8; 10], 1.0), None, "all zero bytes");
+    }
+
+    #[test]
+    fn live_scale_applies_the_upscaler_before_mutating_own_scale() {
+        use std::cell::RefCell;
+        let order = RefCell::new(Vec::new());
+        let out = apply_live_scale(
+            ScaleStep::Write(0.75),
+            || {
+                order.borrow_mut().push("apply");
+                true
+            },
+            |want| order.borrow_mut().push(if want == 0.75 { "write 0.75" } else { "write other" }),
+        );
+        assert_eq!(out, LiveScaleOutcome::Applied);
+        assert_eq!(*order.borrow(), ["apply", "write 0.75"]);
+    }
+
+    #[test]
+    fn live_scale_leaves_own_scale_alone_when_the_title_refuses_the_upscaler() {
+        use std::cell::Cell;
+        let writes = Cell::new(0);
+        let out = apply_live_scale(ScaleStep::Write(0.75), || false, |_| writes.set(writes.get() + 1));
+        assert_eq!(out, LiveScaleOutcome::Refused);
+        assert_eq!(writes.get(), 0, "a refused upscaler must not mutate OWN_SCALE");
+    }
+
+    #[test]
+    fn live_scale_rejects_non_title_bytes_without_touching_anything() {
+        use std::cell::Cell;
+        let applied = Cell::new(false);
+        let writes = Cell::new(0);
+        let out = apply_live_scale(
+            ScaleStep::Mismatch,
+            || {
+                applied.set(true);
+                true
+            },
+            |_| writes.set(writes.get() + 1),
+        );
+        assert_eq!(out, LiveScaleOutcome::NotTheTitlesBytes);
+        assert!(!applied.get(), "the upscaler is not applied over unknown bytes");
+        assert_eq!(writes.get(), 0, "OWN_SCALE is not written over unknown bytes");
+    }
+
+    #[test]
+    fn live_scale_does_not_write_own_scale_when_it_is_already_at_the_scale() {
+        use std::cell::Cell;
+        let applied = Cell::new(false);
+        let writes = Cell::new(0);
+        let out = apply_live_scale(
+            ScaleStep::Already(1.0),
+            || {
+                applied.set(true);
+                true
+            },
+            |_| writes.set(writes.get() + 1),
+        );
+        assert_eq!(out, LiveScaleOutcome::Applied);
+        assert!(applied.get());
+        assert_eq!(writes.get(), 0);
     }
 }

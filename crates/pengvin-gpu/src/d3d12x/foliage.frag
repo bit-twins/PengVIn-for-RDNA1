@@ -11,6 +11,16 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Tab
 
 #define View spirv_type(id = 23, uint, 8)
 spirv_instruction(id = 80) View makeView(uint a, uint b, uint c, uint d, uint e, uint f, uint g, uint h);
+#ifdef PENGVIN_GFX101
+View makeCheckedView(uint a0, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6, uint a7) {
+    bool is_image = (a3 >> 28u) >= 8u;
+    return makeView(
+        is_image ? a0 : 0u, is_image ? a1 : 0u, is_image ? a2 : 0u, is_image ? a3 : 0u,
+        is_image ? a4 : 0u, is_image ? a5 : 0u, is_image ? a6 : 0u, is_image ? a7 : 0u
+    );
+}
+#define makeView makeCheckedView
+#endif
 spirv_instruction(set = "RADV.raw_desc", id = 1) vec4 tap(uint flags, View view, uvec4 state, vec4 uv, vec4 aux, vec4 dx, vec4 dy, uint offset);
 spirv_instruction(set = "RADV.raw_desc", id = 7) uint wordAt(uint flags, uvec4 desc, uint offset, uint scalarOffset, uint index, uint base);
 spirv_instruction(set = "RADV.raw_desc", id = 7) uvec2 pairAt(uint flags, uvec4 desc, uint offset, uint scalarOffset, uint index, uint base);
@@ -25,7 +35,11 @@ uvec4 row(uint slot, uint offset) {
 
 uvec4 bufferAt(uint slot, uint offset) {
     uvec4 d = row(slot, offset);
+#ifdef PENGVIN_GFX101
+    return uvec4(d.x, d.y & 0x3fffffffu, d.z, 0x31016facu);
+#else
     return uvec4(d.x, d.y & 0x3fffffffu, d.z, 0x30016facu);
+#endif
 }
 
 uint word(uvec4 d, uint offset) {

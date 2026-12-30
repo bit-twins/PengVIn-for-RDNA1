@@ -9,6 +9,16 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Tab
 
 #define View spirv_type(id = 23, uint, 8)
 spirv_instruction(id = 80) View viewOf(uint a, uint b, uint c, uint d, uint e, uint f, uint g, uint h);
+#ifdef PENGVIN_GFX101
+View makeCheckedView(uint a0, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6, uint a7) {
+    bool is_image = (a3 >> 28u) >= 8u;
+    return viewOf(
+        is_image ? a0 : 0u, is_image ? a1 : 0u, is_image ? a2 : 0u, is_image ? a3 : 0u,
+        is_image ? a4 : 0u, is_image ? a5 : 0u, is_image ? a6 : 0u, is_image ? a7 : 0u
+    );
+}
+#define viewOf makeCheckedView
+#endif
 spirv_instruction(set = "RADV.raw_desc", id = 4) vec4 readVolume(uint flags, View view, ivec4 coord, int lod);
 spirv_instruction(set = "RADV.raw_desc", id = 5) void writeVolume(uint flags, View view, ivec4 coord, int lod, vec4 value);
 spirv_instruction(set = "RADV.raw_desc", id = 7) uint wordAt(uint flags, uvec4 desc, uint offset, uint scalarOffset, uint index, uint base);

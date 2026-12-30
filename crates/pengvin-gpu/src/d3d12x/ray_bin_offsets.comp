@@ -5,7 +5,7 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
-#ifdef PENGVIN_GFX12
+#if defined(PENGVIN_GFX12) || defined(PENGVIN_GFX101)
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_spirv_intrinsics : require
 #include "typed_buffer_gfx12.glsl"
@@ -137,7 +137,7 @@ void main() {
     uint tile = gl_WorkGroupID.x * gl_WorkGroupSize.x + lane;
     uint page = tile * constantAt(constants, 0x1f4) << 15;
     uvec4 counts = view(0);
-#ifdef PENGVIN_GFX12
+#if defined(PENGVIN_GFX12) || defined(PENGVIN_GFX101)
     TypedBuf bins = typedBuf(counts, false);
     uint laneOffset = bitfieldExtract(counts.w, 23, 1) * gl_SubgroupInvocationID;
 #endif
@@ -152,7 +152,7 @@ void main() {
         uint i = tile * 8 + bin;
         if (tile < tiles && i < offsets.z)
             record(offsets, i).data[0] = offset;
-#ifdef PENGVIN_GFX12
+#if defined(PENGVIN_GFX12) || defined(PENGVIN_GFX101)
         uint rays = 0;
         if (tile < tiles) {
             uint off = recordOffset(bins, i + laneOffset);

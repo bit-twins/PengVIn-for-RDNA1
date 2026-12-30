@@ -7596,3 +7596,275 @@ fn rdna1_hoist_checked_images_checks_once_and_keys_gfx10_1() {
         assert_eq!(got, if expect_null { [0; 8] } else { w }, "seed={seed} ty={ty}");
     }
 }
+
+fn rdna1_lowered_target() -> Target {
+    Target { gfx: HostGfx::Gfx10_1, ray_nodes: super::RayNodes::Lowered, ..Target::default() }
+}
+
+struct ForceFastPaths;
+
+impl ForceFastPaths {
+    fn new(bits: u8) -> Self {
+        super::lower::force_fast_paths(bits);
+        Self
+    }
+}
+
+impl Drop for ForceFastPaths {
+    fn drop(&mut self) {
+        super::lower::force_fast_paths(0);
+    }
+}
+
+#[test]
+fn rdna1_lowered_matches_enabled_shader_fast_path_abis() {
+    use super::HashedTableCbvs;
+    use crate::native::{ResourceType, RootType, UsedResource};
+    let cbv = |table_offset_dwords: u32, lower_bound: u32, slot: u8| UsedResource {
+        kind: ResourceType::Cbv,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound,
+        stride: 0,
+        dwords: 4,
+        user_data: 4 + slot,
+        slot,
+    };
+    let s49 = ShaderOptions {
+        stage: ShaderStage::Compute,
+        target: rdna1_lowered_target(),
+        wave64: false,
+        workgroup_size: [8, 8, 1],
+        compute_rsrc2: 0x30890,
+        vgprs: 64,
+        lds_bytes: 3072,
+        scratch_bytes: 0,
+        user_sgpr_count: 8,
+        user_sgpr_base: 0,
+        float_mode: 0xc0,
+        entry_point: "main".into(),
+        table_cbvs: HashedTableCbvs(vec![
+            cbv(984, 11, 0),
+            cbv(128, 19, 1),
+            cbv(136, 0, 1),
+            cbv(144, 3, 1),
+        ]),
+        ..ShaderOptions::default()
+    };
+    let s83 = ShaderOptions {
+        stage: ShaderStage::Compute,
+        target: rdna1_lowered_target(),
+        wave64: true,
+        workgroup_size: [16, 16, 1],
+        compute_rsrc2: 0x80d8c,
+        vgprs: 64,
+        lds_bytes: 8192,
+        scratch_bytes: 0,
+        user_sgpr_count: 6,
+        user_sgpr_base: 0,
+        float_mode: 0xc0,
+        entry_point: "main".into(),
+        table_cbvs: HashedTableCbvs(vec![cbv(32, 20, 1)]),
+        ..ShaderOptions::default()
+    };
+    let s46 = ShaderOptions {
+        stage: ShaderStage::Compute,
+        target: rdna1_lowered_target(),
+        wave64: false,
+        workgroup_size: [8, 8, 1],
+        compute_rsrc2: 0x2088e,
+        vgprs: 96,
+        lds_bytes: 2048,
+        scratch_bytes: 0,
+        user_sgpr_count: 7,
+        user_sgpr_base: 0,
+        float_mode: 0xc0,
+        entry_point: "main".into(),
+        table_cbvs: HashedTableCbvs(vec![
+            cbv(792, 10, 0),
+            cbv(808, 11, 0),
+            cbv(824, 13, 0),
+            cbv(208, 18, 1),
+            cbv(216, 0, 1),
+        ]),
+        ..ShaderOptions::default()
+    };
+    let s28 = ShaderOptions {
+        stage: ShaderStage::Compute,
+        target: rdna1_lowered_target(),
+        wave64: true,
+        workgroup_size: [8, 8, 1],
+        compute_rsrc2: 0x80d8c,
+        vgprs: 128,
+        lds_bytes: 8192,
+        scratch_bytes: 0,
+        user_sgpr_count: 6,
+        user_sgpr_base: 0,
+        float_mode: 0xc0,
+        entry_point: "main".into(),
+        table_cbvs: HashedTableCbvs(vec![cbv(32, 5, 1)]),
+        ..ShaderOptions::default()
+    };
+    let cases: [(&str, fn(usize, &ShaderOptions) -> bool, usize, &ShaderOptions); 4] = [
+        ("s49", super::lower::s49_injection_abi, 7808, &s49),
+        ("s83", super::lower::s83_bloom_abi, 1408, &s83),
+        ("s46", super::lower::s46_raymarch_abi, 13376, &s46),
+        ("s28", super::lower::s28_grid_abi, 4864, &s28),
+    ];
+    for (name, abi, len, opts) in cases {
+        assert!(abi(len, opts), "{name} ABI must match Gfx10_1 + RayNodes::Lowered");
+        assert!(!abi(len - 1, opts), "{name} ABI must pin the program length");
+        let mut structures = opts.clone();
+        structures.target.ray_nodes = super::RayNodes::Structures;
+        assert!(abi(len, &structures), "{name} ABI keeps matching RayNodes::Structures");
+        let mut native = opts.clone();
+        native.target.ray_nodes = super::RayNodes::Native;
+        assert!(!abi(len, &native), "{name} ABI must stay off RayNodes::Native");
+    }
+    let mut gfx11 = s28.clone();
+    gfx11.target.gfx = HostGfx::Gfx11;
+    assert!(!super::lower::s28_grid_abi(4864, &gfx11));
+    for gfx in [HostGfx::Gfx10_3, HostGfx::Gfx12] {
+        let mut ok = s28.clone();
+        ok.target.gfx = gfx;
+        assert!(super::lower::s28_grid_abi(4864, &ok), "{gfx:?}");
+    }
+}
+
+#[test]
+fn s49_probe_record_fast_path_valid_on_rdna1_lowered() {
+    let force = ForceFastPaths::new(super::lower::FORCE_S49);
+    let mut words = vec![0xBF80_0000u32; 1472];
+    for (offset, vdst) in [(0x16b8usize, 4u32), (0x16c0, 5), (0x16c8, 6)] {
+        let at = offset / 4;
+        words[at] = 0xD8D8_0000;
+        words[at + 1] = vdst << 24;
+    }
+    words[1471] = S_ENDPGM;
+    let code = words_to_bytes(&words);
+    let opts = ShaderOptions {
+        stage: ShaderStage::Compute,
+        target: rdna1_lowered_target(),
+        wave64: false,
+        workgroup_size: [8, 8, 1],
+        lds_bytes: 3072,
+        vgprs: 64,
+        ..ShaderOptions::default()
+    };
+    let fast = translate_gfx10_to_spirv(&code, &opts).unwrap();
+    assert_spirv_valid(&fast.as_bytes());
+    drop(force);
+    let plain = translate_gfx10_to_spirv(&code, &opts).unwrap();
+    assert_ne!(fast.words, plain.words, "s49 fast path must fire on Gfx10_1 + RayNodes::Lowered");
+}
+
+#[test]
+fn s83_bloom_lds_bounds_fast_path_valid_on_rdna1_lowered() {
+    let force = ForceFastPaths::new(super::lower::FORCE_S83);
+    let mut words = vec![0xBF80_0000u32; 110];
+    let at = 0x18c / 4;
+    words[at] = 0xD834_0000;
+    words[at + 1] = 0x0000_0203;
+    words[109] = S_ENDPGM;
+    let code = words_to_bytes(&words);
+    let opts = ShaderOptions {
+        stage: ShaderStage::Compute,
+        target: rdna1_lowered_target(),
+        wave64: true,
+        workgroup_size: [16, 16, 1],
+        lds_bytes: 8192,
+        vgprs: 64,
+        ..ShaderOptions::default()
+    };
+    let fast = translate_gfx10_to_spirv(&code, &opts).unwrap();
+    assert_spirv_valid(&fast.as_bytes());
+    drop(force);
+    let plain = translate_gfx10_to_spirv(&code, &opts).unwrap();
+    assert_ne!(fast.words, plain.words, "s83 fast path must fire on Gfx10_1 + RayNodes::Lowered");
+    assert!(
+        count_op(&fast.words, OP_U_LESS_THAN) < count_op(&plain.words, OP_U_LESS_THAN),
+        "s83 fast path must elide the in-range LDS bounds proof's compare"
+    );
+}
+
+#[test]
+fn s46_raymarch_lookup_fast_path_valid_on_rdna1_lowered() {
+    let force = ForceFastPaths::new(super::lower::FORCE_S46 | super::lower::FORCE_S46_CODE);
+    const MAIN_WORDS: usize = 0x3400 / 4;
+    let mut words = vec![0xBF80_0000u32; MAIN_WORDS];
+    words[0x3f0 / 4] = 0xBE82_1F00; // s_getpc_b64 s[2:3]
+    words[0x3f4 / 4] = 0x8002_FF02; // s_add_u32 s2, s2, literal
+    words[0x3fc / 4] = 0x8203_8003; // s_addc_u32 s3, s3, 0
+    words[0x400 / 4] = 0xF400_0301; // s_load_dword s12, s[2:3], null
+    words[0x404 / 4] = 0xFA00_0000;
+    words[0x410 / 4] = 0xD834_0000; // ds_write_b32 v3, v2 (sets uses_lds)
+    words[0x414 / 4] = 0x0000_0203;
+    let data_start = 4 * MAIN_WORDS;
+    words[0x3f8 / 4] = (data_start as u32) - 0x3f4;
+    words[MAIN_WORDS - 1] = S_ENDPGM;
+    let mut all = words;
+    all.extend_from_slice(&[0u32; 8]);
+    let code = words_to_bytes(&all);
+    let opts = ShaderOptions {
+        stage: ShaderStage::Compute,
+        target: rdna1_lowered_target(),
+        wave64: false,
+        workgroup_size: [8, 8, 1],
+        lds_bytes: 2048,
+        vgprs: 96,
+        ..ShaderOptions::default()
+    };
+    let fast = translate_gfx10_to_spirv(&code, &opts).unwrap();
+    assert_spirv_valid(&fast.as_bytes());
+    drop(force);
+    let plain = translate_gfx10_to_spirv(&code, &opts).unwrap();
+    assert_ne!(fast.words, plain.words, "s46 fast path must fire on Gfx10_1 + RayNodes::Lowered");
+}
+
+#[test]
+fn s28_exposure_preload_fast_path_valid_on_rdna1_lowered() {
+    use Arg::{Code, S, V};
+    let force = ForceFastPaths::new(super::lower::FORCE_S28);
+    let op = |name: &str, dst: Option<Arg>, src: &[Arg]| {
+        assemble(name, dst, src, Mods::default()).unwrap()
+    };
+    const N: usize = 308;
+    let mut words = vec![0xBF80_0000u32; N];
+    let put = |words: &mut Vec<u32>, offset: usize, inst: Vec<u32>| {
+        let at = offset / 4;
+        assert!(at + inst.len() <= words.len());
+        words[at..at + inst.len()].copy_from_slice(&inst);
+    };
+    put(&mut words, 0x00, op("s_mov_b32", Some(S(26)), &[Code(129)]));
+    put(&mut words, 0x04, op("s_mov_b32", Some(S(27)), &[Code(129)]));
+    let header = 0x0f0usize;
+    put(&mut words, header, op("v_mov_b32", Some(V(1)), &[V(1)]));
+    put(&mut words, 0x134, op("v_mov_b32", Some(V(11)), &[V(1)]));
+    put(&mut words, 0x138, op("v_mov_b32", Some(V(12)), &[V(1)]));
+    put(&mut words, 0x140, op("v_mov_b32", Some(V(13)), &[V(11)]));
+    put(&mut words, 0x148, op("v_mov_b32", Some(V(16)), &[V(12)]));
+    put(&mut words, 0x4a8, op("s_mov_b32", Some(S(29)), &[Code(128)]));
+    put(&mut words, 0x4ac, op("s_mov_b32", Some(S(30)), &[Code(128)]));
+    put(&mut words, 0x4b0, op("s_mov_b32", Some(S(31)), &[Code(128)]));
+    put(&mut words, 0x4bc, op("s_mov_b32", Some(S(28)), &[S(6)]));
+    put(&mut words, 0x4c0, op("s_add_u32", Some(S(5)), &[S(5), Code(129)]));
+    put(&mut words, 0x4c4, op("s_cmp_lt_u32", None, &[S(5), Code(130)]));
+    let branch_at = 0x4c8usize / 4;
+    let delta = (header as i32 / 4) - (branch_at as i32 + 1);
+    words[branch_at] = 0xBF85_0000 | (delta as u32 & 0xffff);
+    words[branch_at + 1] = S_ENDPGM;
+    let code = words_to_bytes(&words);
+    let opts = ShaderOptions {
+        stage: ShaderStage::Compute,
+        target: rdna1_lowered_target(),
+        wave64: true,
+        workgroup_size: [8, 8, 1],
+        vgprs: 128,
+        ..ShaderOptions::default()
+    };
+    let fast = translate_gfx10_to_spirv(&code, &opts).unwrap();
+    assert_spirv_valid(&fast.as_bytes());
+    drop(force);
+    let plain = translate_gfx10_to_spirv(&code, &opts).unwrap();
+    assert_ne!(fast.words, plain.words, "s28 fast path must fire on Gfx10_1 + RayNodes::Lowered");
+}

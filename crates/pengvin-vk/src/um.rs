@@ -1297,7 +1297,12 @@ impl Um {
         let Some(kind) = self.vram else {
             return false;
         };
-        let fits = crate::vk::VkContext::global().is_ok_and(|ctx| ctx.device_local_fits(kind, bytes.saturating_add(spare)));
+        let need = bytes.saturating_add(spare);
+        let physical = crate::d3d12x::accounts::refresh_budget();
+        let physical_fits = physical.vram_total == 0
+            || physical.vram_total.saturating_sub(physical.vram_used) >= need;
+        let fits = physical_fits
+            && crate::vk::VkContext::global().is_ok_and(|ctx| ctx.device_local_fits(kind, need));
         if !fits {
             static LEFT: [AtomicU64; ORIGINS.len()] = [const { AtomicU64::new(0) }; ORIGINS.len()];
             let k = ORIGINS.iter().position(|&o| o == origin).unwrap_or(0);
@@ -2418,6 +2423,20 @@ pub fn gpu_only_keep_cpu_intact(at: usize) -> Option<bool> {
     um.state().kept.get(&at).map(|kept| !kept.broken)
 }
 
+fn capped_free_vram(driver_free: u64, physical_total: u64, physical_used: u64) -> u64 {
+    if physical_total == 0 {
+        return driver_free;
+    }
+    driver_free.min(physical_total.saturating_sub(physical_used))
+}
+
+fn settle_reserve(headroom: u64, burst: u64, vram_total: u64) -> u64 {
+    headroom
+        .saturating_add(burst)
+        .clamp(2 * headroom, 4 * headroom)
+        .max(crate::d3d12x::accounts::vram_reserve_bytes(vram_total))
+}
+
 pub struct PagerHeap {
     pub rdna: crate::vk::host::Rdna,
     pub free: u64,
@@ -2434,9 +2453,10 @@ pub fn pager_heap() -> Option<PagerHeap> {
         return None;
     }
     let headroom = um.ctx.heap_headroom(heap);
+    let physical = crate::d3d12x::accounts::refresh_budget();
     Some(PagerHeap {
         rdna: um.ctx.host().menu.rdna,
-        free: budget.min(size).saturating_sub(used),
+        free: capped_free_vram(budget.min(size).saturating_sub(used), physical.vram_total, physical.vram_used),
         reserve: crate::d3d12x::accounts::vram_reserve_bytes(size).max(headroom),
         headroom,
     })
@@ -4007,20 +4027,20 @@ impl Um {
         let (budget, usage) = ctx.heap_budget(heap)?;
         let mut free = budget.saturating_sub(usage);
         let headroom = ctx.heap_headroom(heap);
-        let physical = crate::d3d12x::accounts::refresh_budget();
+        let mut physical = crate::d3d12x::accounts::refresh_budget();
         if budget != 0
             && (tight() || free < 2 * headroom || physical.vram_low() || tick().is_multiple_of(10))
             && crate::console_side::trim_heap(heap, free < headroom)
         {
             let (budget, usage) = ctx.heap_budget(heap)?;
             free = budget.saturating_sub(usage);
+            physical = crate::d3d12x::accounts::refresh_budget_sample(std::time::Duration::ZERO);
         }
+        free = capped_free_vram(free, physical.vram_total, physical.vram_used);
         let ours = card_bytes(&snapshot.pools);
         let open = free.saturating_add(ours);
         load.note(open);
-        let reserve = headroom
-            .saturating_add(load.burst)
-            .clamp(2 * headroom, 4 * headroom);
+        let reserve = settle_reserve(headroom, load.burst, physical.vram_total);
         let urgent = free < headroom / 2;
         let seen = if free < headroom {
             open
@@ -4977,11 +4997,11 @@ pub fn reach(what: &'static str, at: u64, len: u64) -> bool {
     if at != 0 && crate::cpu_only::REGISTRY.touches(at as usize, len as usize) {
         crate::cpu_only::reached(what, at, len);
     }
-    // The title's state first: a mapping stages its card entry before it publishes the shown bit.
-    let title = at != 0 && holds(at as usize, len.max(1) as usize);
     if at == 0 || get().is_none() || (inside(at as usize, len.max(1) as usize) && card_shows(at as usize, len.max(1) as usize)) {
         return true;
     }
+    // The title's state first: a mapping stages its card entry before it publishes the shown bit.
+    let title = at != 0 && holds(at as usize, len.max(1) as usize);
     let times = UNSHOWN_REACHES.fetch_add(1, Ordering::Relaxed) + 1;
     let inside = inside(at as usize, len.max(1) as usize);
     if !inside {
@@ -5132,6 +5152,45 @@ mod asked_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_MIB: u64 = 1 << 20;
+    const TEST_GIB: u64 = 1 << 30;
+
+    #[test]
+    fn physical_free_caps_the_driver_only_overestimate_on_8gb() {
+        let driver_free = 5 * TEST_GIB;
+        let physical_total = 8 * TEST_GIB;
+        let physical_used = 71 * TEST_GIB / 10;
+        let free = capped_free_vram(driver_free, physical_total, physical_used);
+        assert_eq!(free, physical_total - physical_used);
+        assert_eq!(free, 8 * TEST_GIB - 71 * TEST_GIB / 10);
+        assert!(free < TEST_GIB, "0.9 GiB whole-card remainder replaces the driver's 5 GiB");
+    }
+
+    #[test]
+    fn capped_free_vram_falls_back_to_driver_free_without_a_physical_sample() {
+        assert_eq!(capped_free_vram(5 * TEST_GIB, 0, 0), 5 * TEST_GIB);
+        assert_eq!(capped_free_vram(5 * TEST_GIB, 0, 7 * TEST_GIB), 5 * TEST_GIB);
+        assert_eq!(
+            capped_free_vram(1 * TEST_GIB, 8 * TEST_GIB, 8 * TEST_GIB),
+            0,
+            "a full card leaves no room even when the driver heap reports free bytes"
+        );
+    }
+
+    #[test]
+    fn settle_reserve_keeps_the_8gb_physical_reserve_floor() {
+        let vram_total = 8176 * TEST_MIB;
+        let reserve = settle_reserve(128 * TEST_MIB, 0, vram_total);
+        assert_eq!(reserve, crate::d3d12x::accounts::vram_reserve_bytes(vram_total));
+        assert!(reserve >= 896 * TEST_MIB, "the old 4*headroom 512 MiB clamp no longer undercuts 8 GB");
+        assert!(settle_reserve(128 * TEST_MIB, 0, 24 * TEST_GIB) >= 2048 * TEST_MIB);
+        assert_eq!(
+            settle_reserve(768 * TEST_MIB, 0, 8 * TEST_GIB),
+            1536 * TEST_MIB,
+            "a larger headroom still raises the reserve"
+        );
+    }
 
     #[test]
     fn the_pool_pages_under_an_address_are_those_of_the_view_over_it() {

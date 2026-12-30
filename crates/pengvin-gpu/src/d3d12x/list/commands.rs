@@ -2158,6 +2158,45 @@ pub(super) const fn arena_holds(origin: u64, span: u64, base: u64, dst: u64, len
     end <= hi && base.checked_add(end).is_some()
 }
 
+/// Zero-overhead title-address-space validator for raw GPU destination writes.
+/// A destination is valid only when `[dst, dst + len)` lies wholly inside the title's
+/// address window. In particular, sign-extended or bit-47-set virtual addresses such as
+/// `0x8000_0749_4000` / `0xffff_8000_0749_4000` are rejected before any raw CPG write.
+#[inline]
+pub(super) const fn title_destination_in_space(dst: u64, len: u64) -> bool {
+    let title_lo = crate::um::SPACE.0 as u64;
+    let title_hi = crate::um::SPACE.1 as u64;
+    if dst < title_lo {
+        return false;
+    }
+    match dst.checked_add(len) {
+        Some(end) => end <= title_hi,
+        None => false,
+    }
+}
+
+/// Matches the destination check used by the timestamp-query fallback: the destination
+/// must be in the title window, inside any provider arena span, and within the card's
+/// rebased address space.
+fn title_destination_valid(vk: &backend::VkBackend, dst: u64, len: u64) -> bool {
+    if !title_destination_in_space(dst, len) {
+        return false;
+    }
+    match vk.ctx.title_provider().ok().and_then(|p| p.arena()) {
+        Some(arena) => arena_holds(arena.origin(), arena.span(), arena.base(), dst, len),
+        None => {
+            let mem = vk.ctx.host().title_memory();
+            arena_holds(
+                crate::um::SPACE.0 as u64,
+                crate::um::SPACE.1 as u64,
+                mem.card_base(),
+                dst,
+                len,
+            ) && mem.holds(dst, len)
+        }
+    }
+}
+
 pub(super) fn clock_query_plan(
     queue_supports_query: bool,
     in_title_memory: bool,
@@ -2378,25 +2417,19 @@ impl CommandList {
         vk: &backend::VkBackend,
         dst: u64,
     ) -> ClockWriteOutcome {
+        let in_title_memory = title_destination_valid(vk, dst, 8);
         if vk.ctx.clock_write() {
+            if !in_title_memory {
+                warn_once!(format!(
+                    "skipping raw RADV clock write outside title memory: dst={dst:#x} op=radv_um.timestamp context=cmd_write_clock fast path"
+                ));
+                return ClockWriteOutcome::SkippedInvalidDestination;
+            }
             if let Err(why) = vk.ctx.cmd_write_clock(self.cmd, dst) {
                 return ClockWriteOutcome::Fallback(why.to_string());
             }
             return ClockWriteOutcome::Written;
         }
-        let in_title_memory = match vk.ctx.title_provider().ok().and_then(|p| p.arena()) {
-            Some(arena) => arena_holds(arena.origin(), arena.span(), arena.base(), dst, 8),
-            None => {
-                let mem = vk.ctx.host().title_memory();
-                arena_holds(
-                    crate::um::SPACE.0 as u64,
-                    crate::um::SPACE.1 as u64,
-                    mem.card_base(),
-                    dst,
-                    8,
-                ) && mem.holds(dst, 8)
-            }
-        };
         let (supports_query, address, missing_family) = if !in_title_memory {
             (false, 0, false)
         } else {
@@ -2504,6 +2537,33 @@ mod clock_query_tests {
         ];
         for (name, origin, span, base, dst, len, want) in cases {
             assert_eq!(arena_holds(origin, span, base, dst, len), want, "case {name}");
+        }
+    }
+
+    #[test]
+    fn title_destination_validator_accepts_title_window_and_rejects_bit47_addresses() {
+        let title_lo = crate::um::SPACE.0 as u64;
+        let title_hi = crate::um::SPACE.1 as u64;
+        let cases = [
+            ("title window start", title_lo, 8, true),
+            ("ordinary title buffer", 0x0000_0007_494000, 8, true),
+            ("last 8 bytes of title window", title_hi - 8, 8, true),
+            ("zero address", 0, 8, false),
+            ("below title window", title_lo - 8, 8, false),
+            ("at exclusive title end", title_hi, 8, false),
+            ("straddling title end", title_hi - 4, 8, false),
+            ("title window overflow", u64::MAX - 4, 8, false),
+            ("bit-47-set corrupted destination", 0x8000_0749_4000, 8, false),
+            ("sign-extended corrupted destination", 0xffff_8000_0749_4000, 8, false),
+            ("bit-47-set right above title window", 1u64 << 47, 8, false),
+            ("all ones", u64::MAX & !7, 8, false),
+        ];
+        for (name, dst, len, want) in cases {
+            assert_eq!(
+                title_destination_in_space(dst, len),
+                want,
+                "case {name}: dst={dst:#x} len={len}"
+            );
         }
     }
 

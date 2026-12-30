@@ -845,6 +845,34 @@ mod rdna1_triangles {
         insts[start..start + len].to_vec()
     }
 
+    /// The instructions of the entry point function (including its entry block prelude).
+    fn entry_body<'a>(insts: &[(u32, &'a [u32])]) -> Vec<(u32, &'a [u32])> {
+        let id = insts
+            .iter()
+            .find_map(|&(op, a)| (op == OP_ENTRY_POINT).then(|| a[1]))
+            .expect("entry point");
+        let start = insts
+            .iter()
+            .position(|&(op, a)| op == OP_FUNCTION && a[1] == id)
+            .expect("entry function body");
+        let len = insts[start..].iter().position(|&(op, _)| op == OP_FUNCTION_END).unwrap();
+        insts[start..start + len].to_vec()
+    }
+
+    fn u32_type(insts: &[(u32, &[u32])]) -> u32 {
+        insts
+            .iter()
+            .find_map(|&(op, a)| (op == OP_TYPE_INT && a.len() == 3 && a[1] == 32 && a[2] == 0).then_some(a[0]))
+            .expect("u32 type present")
+    }
+
+    fn bool_type(insts: &[(u32, &[u32])]) -> u32 {
+        insts
+            .iter()
+            .find_map(|&(op, a)| (op == OP_TYPE_BOOL).then_some(a[0]))
+            .expect("bool type present")
+    }
+
     fn vector_of(insts: &[(u32, &[u32])], n: u32) -> Option<u32> {
         let u32_ty = insts
             .iter()
@@ -1014,18 +1042,113 @@ mod rdna1_triangles {
         let with = translate_gfx10_to_spirv(&super::program(), &opts).unwrap();
         assert_spirv_valid(&with.as_bytes());
         assert_ne!(without.words, with.words, "rq_part_off must gate lowered ray_nodes_intersect");
-        let body = helper(&spirv_insts(&with.words));
-        assert!(
-            body.iter().any(|&(op, _)| op == OP_I_NOT_EQUAL),
-            "expected live part_off != 0 guard in ray_nodes_intersect helper"
+        let without_insts = spirv_insts(&without.words);
+        let with_insts = spirv_insts(&with.words);
+        let body = helper(&with_insts);
+        let body_without = helper(&without_insts);
+        let entry = entry_body(&with_insts);
+        let entry_without = entry_body(&without_insts);
+
+        // The switch is loaded once in the entry function, not per BVH node in the helper.
+        let u32_ty_with = u32_type(&with_insts);
+        let u32_ty_without = u32_type(&without_insts);
+        let u32_loads = |insts: &[(u32, &[u32])], ty: u32| {
+            insts
+                .iter()
+                .filter(|&&(op, a)| op == OP_LOAD && a[0] == ty)
+                .count()
+        };
+        let body_loads = |insts: &[(u32, &[u32])]| {
+            insts.iter().filter(|&&(op, _)| op == OP_LOAD).count()
+        };
+        let body_converts = |insts: &[(u32, &[u32])]| {
+            insts.iter().filter(|&&(op, _)| op == OP_CONVERT_U_TO_PTR).count()
+        };
+        assert_eq!(
+            u32_loads(&entry, u32_ty_with),
+            u32_loads(&entry_without, u32_ty_without) + 1,
+            "rq_part_off must add exactly one u32 load to the entry function"
         );
+        assert_eq!(
+            body_loads(&body),
+            body_loads(&body_without),
+            "per-node ray_nodes_intersect helper must not load the parts-off switch"
+        );
+        assert_eq!(
+            body_converts(&body),
+            body_converts(&body_without),
+            "per-node ray_nodes_intersect helper must not convert a title address for the switch"
+        );
+
+        // The helper branches directly on the bool parameter carrying the hoisted value.
+        let bool_ty = bool_type(&with_insts);
+        let flag = body
+            .iter()
+            .find_map(|&(op, a)| (op == OP_FUNCTION_PARAMETER && a[0] == bool_ty).then_some(a[1]))
+            .expect("failure flag parameter on ray_nodes_intersect");
+        assert!(
+            body.iter().any(|&(op, a)| op == OP_BRANCH_CONDITIONAL && a[0] == flag),
+            "expected per-node branch on the hoisted part_off bool parameter"
+        );
+
         // Must select triangle miss (0x7F80_0000, 0x3F80_0000, 0, 0) vs box miss (u32::MAX).
-        let consts = spirv_insts(&with.words);
+        let consts = &with_insts;
         let has_u32 = |val: u32| {
             consts
                 .iter()
                 .any(|&(op, d)| op == OP_CONSTANT && d.len() == 3 && d[2] == val)
         };
         assert!(has_u32(0x7F80_0000) && has_u32(0x3F80_0000) && has_u32(u32::MAX));
+    }
+
+    #[test]
+    fn rdna1_lowered_ray_nodes_apply_hoisted_rq_part_off_per_node() {
+        const WORD: u64 = (1u64 << 37) - (20 << 20) + 64;
+        let code = super::program();
+        let base_opts = card(true, HostGfx::Gfx10_1);
+        let mem = super::memory();
+        let want = lowered(
+            &simt::prepare(&translate_gfx10_to_spirv(&code, &base_opts).unwrap().words),
+            mem.clone(),
+        );
+        let mut opts = base_opts.clone();
+        opts.rq_part_off = Some((WORD, 1u32 << 0));
+        let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
+        let module = simt::prepare(&compiled.words);
+
+        let mut clear = mem.clone();
+        clear.insert(WORD, 0u32);
+        assert_eq!(
+            lowered(&module, clear),
+            want,
+            "clear part bit must match the ungated lowering bit for bit"
+        );
+
+        let mut set = mem.clone();
+        set.insert(WORD, 1u32 << 0);
+        let off = lowered(&module, set);
+        for lane in 0..LANES {
+            let kind = mem[&(u64::from(RAYS) + 128 * lane as u64)] & 7;
+            let expect = if kind < 4 {
+                [0x7F80_0000, 0x3F80_0000, 0, 0]
+            } else {
+                [MISS, MISS, MISS, MISS]
+            };
+            assert_eq!(off[lane], expect, "lane {lane} kind {kind}");
+        }
+    }
+
+    #[test]
+    fn rdna1_rq_part_off_emits_nothing_without_bvh_ops() {
+        const WORD: u64 = (1u64 << 37) - (20 << 20) + 64;
+        let code = words_to_bytes(&[S_ENDPGM]);
+        let mut opts = card(true, HostGfx::Gfx10_1);
+        let plain = translate_gfx10_to_spirv(&code, &opts).unwrap();
+        opts.rq_part_off = Some((WORD, 1u32 << 0));
+        let gated = translate_gfx10_to_spirv(&code, &opts).unwrap();
+        assert_eq!(
+            plain.words, gated.words,
+            "a shader with no BVH ops must not load the parts-off switch"
+        );
     }
 }

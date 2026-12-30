@@ -23,6 +23,18 @@ pub(crate) const DEFAULT_MAPPING: u32 = 0x1688;
 pub(crate) const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 pub(crate) const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
+static RTV_DSV_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn rtv_dsv_generation() -> u64 {
+    RTV_DSV_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub(crate) fn bump_rtv_dsv_generation_for_test() {
+    RTV_DSV_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
 fn read_words<const N: usize>(p: *const [u32; N]) -> Option<[u32; N]> {
     (!p.is_null()).then(|| unsafe { p.read_unaligned() })
 }
@@ -553,6 +565,7 @@ fn write_rtv_dsv(tag: u32, r: This, desc: *const [u32; 6], handle: u64) {
         desc: described.copied().unwrap_or_default(),
     };
     unsafe { (handle as *mut RtvDsvRecord).write_unaligned(rec) };
+    RTV_DSV_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     if let Some(made) = resource::made(r) {
         let call = if tag == DSV_TAG { "a depth target view" } else { "a render target view" };
         let _ = textures::ensure_registered(made.address, &made.desc, textures::Claim { call, mip: rec.mip() });

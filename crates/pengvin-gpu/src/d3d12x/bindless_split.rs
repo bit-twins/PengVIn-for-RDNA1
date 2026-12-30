@@ -44,9 +44,18 @@ impl Mine {
         let Some(word) = self.words.get(w) else {
             return;
         };
-        word.store(word.load(Ordering::Relaxed) | 1 << (block & 63), Ordering::Release);
+        let bit = 1u64 << (block & 63);
+        let old = word.load(Ordering::Relaxed);
+        if old & bit != 0 {
+            return;
+        }
+        word.store(old | bit, Ordering::Release);
         let summary = &self.summary[w >> 6];
-        summary.store(summary.load(Ordering::Relaxed) | 1 << (w & 63), Ordering::Release);
+        let sbit = 1u64 << (w & 63);
+        let sold = summary.load(Ordering::Relaxed);
+        if sold & sbit == 0 {
+            summary.store(sold | sbit, Ordering::Release);
+        }
     }
 }
 
@@ -75,9 +84,7 @@ impl Dirty {
     }
 
     #[inline]
-    fn mark_slot_here(&self, off: u64) {
-        let first = off >> BLOCK_SHIFT;
-        let last = (off + SLOT - 1).min(BINDLESS_POOL_BYTES - 1) >> BLOCK_SHIFT;
+    fn mark_blocks_here(&self, first: u64, last: u64) {
         let marked = MINE.try_with(|mine| {
             mine.mark_block(first);
             if last != first {
@@ -85,7 +92,18 @@ impl Dirty {
             }
         });
         if marked.is_err() {
-            self.mark_slot(off);
+            self.mark_block(first);
+            if last != first {
+                self.mark_block(last);
+            }
+        }
+    }
+
+    #[inline]
+    fn mark_block_here(&self, block: u64) {
+        let marked = MINE.try_with(|mine| mine.mark_block(block));
+        if marked.is_err() {
+            self.mark_block(block);
         }
     }
 
@@ -527,11 +545,41 @@ pub(crate) fn contains(va: u64) -> bool {
 }
 
 #[inline]
+fn slot_blocks(pool_start: u64, handle: u64) -> Option<(u64, u64)> {
+    if pool_start == 0 {
+        return None;
+    }
+    let off = handle.wrapping_sub(pool_start);
+    if off >= BINDLESS_POOL_BYTES {
+        return None;
+    }
+    let first = off >> BLOCK_SHIFT;
+    let last = (off + SLOT - 1).min(BINDLESS_POOL_BYTES - 1) >> BLOCK_SHIFT;
+    Some((first, last))
+}
+
+#[inline]
+fn pool_block(pool_start: u64, block: u64) -> Option<u64> {
+    if pool_start == 0 {
+        return None;
+    }
+    let rel = block.wrapping_sub(pool_start >> BLOCK_SHIFT);
+    (rel < BLOCKS as u64).then_some(rel)
+}
+
+#[inline]
 pub(crate) fn mark_dirty_slot(handle: u64) {
     let start = POOL_START.load(Ordering::Acquire);
-    let off = handle.wrapping_sub(start);
-    if start != 0 && off < BINDLESS_POOL_BYTES {
-        DIRTY.mark_slot_here(off);
+    if let Some((first, last)) = slot_blocks(start, handle) {
+        DIRTY.mark_blocks_here(first, last);
+    }
+}
+
+#[inline]
+pub(crate) fn mark_dirty_block(block: u64) {
+    let start = POOL_START.load(Ordering::Acquire);
+    if let Some(rel) = pool_block(start, block) {
+        DIRTY.mark_block_here(rel);
     }
 }
 
@@ -814,6 +862,58 @@ impl CommitOrder {
 }
 
 #[cfg(test)]
+fn dirty_blocks_of(d: &Dirty) -> Vec<u64> {
+    let words = d.take();
+    (0..BLOCKS as u64).filter(|&b| words[(b >> 6) as usize] >> (b & 63) & 1 != 0).collect()
+}
+
+/// The blocks the old per-record pre-pass marked: one `mark_slot` per destination.
+#[cfg(test)]
+pub(crate) fn dirty_blocks_for_slots(pool_start: u64, handles: &[u64], all: bool) -> Vec<u64> {
+    let d = Dirty::new();
+    if all && pool_start != 0 {
+        d.mark_all();
+    }
+    for &handle in handles {
+        if let Some((first, last)) = slot_blocks(pool_start, handle) {
+            d.mark_block(first);
+            if last != first {
+                d.mark_block(last);
+            }
+        }
+    }
+    dirty_blocks_of(&d)
+}
+
+/// The blocks the fused drain marks: one block per unique keyed 2 KiB block, individually for non-keyed/straggler slots.
+#[cfg(test)]
+pub(crate) fn dirty_blocks_for_blocks_and_slots(
+    pool_start: u64,
+    blocks: &[u64],
+    slots: &[u64],
+    all: bool,
+) -> Vec<u64> {
+    let d = Dirty::new();
+    if all && pool_start != 0 {
+        d.mark_all();
+    }
+    for &block in blocks {
+        if let Some(rel) = pool_block(pool_start, block) {
+            d.mark_block(rel);
+        }
+    }
+    for &handle in slots {
+        if let Some((first, last)) = slot_blocks(pool_start, handle) {
+            d.mark_block(first);
+            if last != first {
+                d.mark_block(last);
+            }
+        }
+    }
+    dirty_blocks_of(&d)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1067,5 +1167,56 @@ mod tests {
         assert_eq!(p3.regions[0].dst_offset, 2 * BLOCK);
         assert_eq!(&staging[0..32], &[0x22u8; 32]);
         assert!(!d.any());
+    }
+
+    #[test]
+    fn marking_a_keyed_block_matches_marking_its_slot() {
+        for pool in [0x1234_0000u64, 0x7000_0000_0000u64] {
+            let by_slot = Dirty::new();
+            let by_block = Dirty::new();
+            let dsts = [
+                pool,
+                pool + 32,
+                pool + 2048,
+                pool + 5 * 2048 + 64,
+                pool + BINDLESS_POOL_BYTES - 32,
+            ];
+            for dst in dsts {
+                if let Some((first, last)) = slot_blocks(pool, dst) {
+                    by_slot.mark_block(first);
+                    if last != first {
+                        by_slot.mark_block(last);
+                    }
+                }
+                if let Some(rel) = pool_block(pool, dst >> BLOCK_SHIFT) {
+                    by_block.mark_block(rel);
+                }
+            }
+            assert_eq!(blocks_of(&by_slot.take()), blocks_of(&by_block.take()));
+        }
+        assert_eq!(slot_blocks(0, 0x1000), None, "not mirrored");
+        assert_eq!(slot_blocks(0x1000, 0x0fff), None, "below the pool");
+        assert_eq!(
+            slot_blocks(0x1000, 0x1000 + BINDLESS_POOL_BYTES),
+            None,
+            "past the pool"
+        );
+        assert_eq!(pool_block(0x1000, 0), None, "below the pool block");
+        assert_eq!(pool_block(0x1000, (0x1000 >> BLOCK_SHIFT) + BLOCKS as u64), None);
+    }
+
+    #[test]
+    fn mine_mark_block_skips_already_dirty_bits() {
+        let mine = Mine {
+            words: [const { AtomicU64::new(0) }; WORDS],
+            summary: [const { AtomicU64::new(0) }; SUMMARY],
+        };
+        mine.mark_block(5);
+        mine.mark_block(5);
+        mine.mark_block(70);
+        assert_eq!(mine.words[0].load(Ordering::Acquire), 1 << 5);
+        assert_eq!(mine.words[1].load(Ordering::Acquire), 1 << 6);
+        assert_eq!(mine.summary[0].load(Ordering::Acquire), (1 << 0) | (1 << 1));
+        assert_eq!(mine.words[40].load(Ordering::Acquire), 0);
     }
 }

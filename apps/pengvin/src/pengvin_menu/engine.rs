@@ -143,22 +143,21 @@ unsafe extern "win64" fn hk_needs_update(manager: usize) -> u8 {
             }
         }
 
-        super::ultrawide::flush_upscaler();
-
+        // A block held for the renderer's listeners is busy too: its flag drops for a moment inside each update,
+        // and a set then would put the current block over the held profile. A live device reset is likewise busy:
+        // neither the upscaler flush nor a settings write may run while it is in flight.
+        let busy = pengvin_loader::hdr_calibration::holding()
+            || super::ultrawide::device_reset_in_flight()
+            || unsafe {
+                *((manager + OFF_PENDING_FLAG) as *const u8) != 0
+                    || *((manager + OFF_RESTART_FLAG) as *const u8) != 0
+            };
         // Flush SettingsManager::set only once PengVIn Settings has closed (or at boot): avoids hitching while cycling AA
-        // and the title's "Save Settings?" modal on exit.
-        if PENDING_APPLY.load(Ordering::Acquire) != 0 && !super::page::is_active() {
-            // A block held for the renderer's listeners is busy too: its flag drops for a moment inside each update,
-            // and a set then would put the current block over the held profile.
-            let busy = pengvin_loader::hdr_calibration::holding()
-                || unsafe {
-                    *((manager + OFF_PENDING_FLAG) as *const u8) != 0
-                        || *((manager + OFF_RESTART_FLAG) as *const u8) != 0
-                };
-            if !busy {
-                let fields = PENDING_APPLY.swap(0, Ordering::AcqRel);
-                apply_block_now(manager, fields);
-            }
+        // and the title's "Save Settings?" modal on exit. Never flush the upscaler and apply a block in the same call.
+        let upscaler_flushed = !busy && super::ultrawide::flush_upscaler();
+        if !busy && !upscaler_flushed && PENDING_APPLY.load(Ordering::Acquire) != 0 && !super::page::is_active() {
+            let fields = PENDING_APPLY.swap(0, Ordering::AcqRel);
+            apply_block_now(manager, fields);
         }
     }
 

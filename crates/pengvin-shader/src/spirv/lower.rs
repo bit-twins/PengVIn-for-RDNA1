@@ -342,6 +342,8 @@ pub(crate) struct LoweringCtx<'a> {
     pub(crate) barriers_left_out: HashSet<usize>,
     pub(crate) resource_barrier_memory: u32,
     pub(crate) ray_nodes_fn: Option<u32>,
+    /// The parts-off switch bit loaded once in the entry block, as a bool: true when BVH hits must be skipped.
+    pub(crate) rq_part_off_disabled: Option<u32>,
     pub(crate) formatted_load_x_fn: [Option<u32>; 2],
     pub(crate) turns_fn: Option<u32>,
     num_workgroups_var: Option<u32>,
@@ -521,18 +523,21 @@ fn is_s36_light_proxy_ps(
         }
 }
 
+// These non-ray fast paths never touch BVH structures. Their target ABI is fully
+// pinned by the option and hash checks, so both ray-node lowering modes are safe.
+fn fast_path_ray_nodes(opts: &ShaderOptions) -> bool {
+    matches!(
+        opts.target.ray_nodes,
+        super::RayNodes::Structures | super::RayNodes::Lowered
+    )
+}
+
 // CS_ScreenProbes_Inject (ea6671fd). Only this program has the three
 // consecutive LDS reads and register assignments used by load_probe_record.
-fn is_s49_injection(program: &[u8], opts: &ShaderOptions) -> bool {
+pub(crate) fn s49_injection_abi(program_len: usize, opts: &ShaderOptions) -> bool {
     use crate::native::{ResourceType, RootType, UsedResource};
-    use sha2::{Digest, Sha256};
-
-    const SHA256: [u8; 32] = [
-        0x64, 0xe2, 0x59, 0x16, 0xae, 0x02, 0x0a, 0x1f, 0x27, 0x20, 0xd0, 0xe2, 0x53, 0x2c, 0x8c, 0x6a,
-        0xca, 0x8b, 0xfc, 0xd9, 0x3e, 0xe9, 0x64, 0xc7, 0x7d, 0xe5, 0x71, 0x18, 0x27, 0x94, 0xf8, 0x7b,
-    ];
     opts.target.fast_shaders
-        && program.len() == 7808
+        && program_len == 7808
         && opts.stage == ShaderStage::Compute
         && opts.workgroup_size == [8, 8, 1]
         && opts.compute_rsrc2 == 0x30890
@@ -546,7 +551,7 @@ fn is_s49_injection(program: &[u8], opts: &ShaderOptions) -> bool {
         && !opts.dispatch_threads
         && !opts.full_buffers
         && opts.variants.is_none()
-        && opts.target.ray_nodes == super::RayNodes::Structures
+        && fast_path_ray_nodes(opts)
         && opts.table_cbvs.as_slice()
             == [(984, 11, 0), (128, 19, 1), (136, 0, 1), (144, 3, 1)].map(
                 |(table_offset_dwords, lower_bound, slot)| UsedResource {
@@ -560,20 +565,23 @@ fn is_s49_injection(program: &[u8], opts: &ShaderOptions) -> bool {
                     slot,
                 },
             )
-        && Sha256::digest(program)[..] == SHA256
 }
 
-// CS_BloomDownsampleKaris (7c125902). Only this program has the LDS address proof below.
-fn is_s83_bloom(program: &[u8], opts: &ShaderOptions) -> bool {
-    use crate::native::{ResourceType, RootType, UsedResource};
+fn is_s49_injection(program: &[u8], opts: &ShaderOptions) -> bool {
     use sha2::{Digest, Sha256};
 
     const SHA256: [u8; 32] = [
-        0x45, 0xf0, 0x0b, 0xc2, 0xf5, 0x73, 0x55, 0xb8, 0x26, 0xae, 0x0f, 0x73, 0x7d, 0xfd, 0xac, 0x4b,
-        0x7a, 0xc3, 0xed, 0x2b, 0x8c, 0x93, 0xd6, 0x07, 0x0d, 0x29, 0x77, 0xb7, 0xb9, 0x64, 0xf2, 0x19,
+        0x64, 0xe2, 0x59, 0x16, 0xae, 0x02, 0x0a, 0x1f, 0x27, 0x20, 0xd0, 0xe2, 0x53, 0x2c, 0x8c, 0x6a,
+        0xca, 0x8b, 0xfc, 0xd9, 0x3e, 0xe9, 0x64, 0xc7, 0x7d, 0xe5, 0x71, 0x18, 0x27, 0x94, 0xf8, 0x7b,
     ];
+    s49_injection_abi(program.len(), opts) && Sha256::digest(program)[..] == SHA256
+}
+
+// CS_BloomDownsampleKaris (7c125902). Only this program has the LDS address proof below.
+pub(crate) fn s83_bloom_abi(program_len: usize, opts: &ShaderOptions) -> bool {
+    use crate::native::{ResourceType, RootType, UsedResource};
     opts.target.fast_shaders
-        && program.len() == 1408
+        && program_len == 1408
         && opts.stage == ShaderStage::Compute
         && opts.workgroup_size == [16, 16, 1]
         && opts.wave64
@@ -588,7 +596,7 @@ fn is_s83_bloom(program: &[u8], opts: &ShaderOptions) -> bool {
         && !opts.dispatch_threads
         && !opts.full_buffers
         && opts.variants.is_none()
-        && opts.target.ray_nodes == super::RayNodes::Structures
+        && fast_path_ray_nodes(opts)
         && opts.table_cbvs.as_slice() == [UsedResource {
             kind: ResourceType::Cbv,
             root: RootType::Table,
@@ -599,7 +607,16 @@ fn is_s83_bloom(program: &[u8], opts: &ShaderOptions) -> bool {
             user_data: 5,
             slot: 1,
         }]
-        && Sha256::digest(program)[..] == SHA256
+}
+
+fn is_s83_bloom(program: &[u8], opts: &ShaderOptions) -> bool {
+    use sha2::{Digest, Sha256};
+
+    const SHA256: [u8; 32] = [
+        0x45, 0xf0, 0x0b, 0xc2, 0xf5, 0x73, 0x55, 0xb8, 0x26, 0xae, 0x0f, 0x73, 0x7d, 0xfd, 0xac, 0x4b,
+        0x7a, 0xc3, 0xed, 0x2b, 0x8c, 0x93, 0xd6, 0x07, 0x0d, 0x29, 0x77, 0xb7, 0xb9, 0x64, 0xf2, 0x19,
+    ];
+    s83_bloom_abi(program.len(), opts) && Sha256::digest(program)[..] == SHA256
 }
 
 fn is_s45_material(program: &[u8], opts: &ShaderOptions) -> bool {
@@ -649,16 +666,10 @@ fn is_s45_material(program: &[u8], opts: &ShaderOptions) -> bool {
 }
 
 // CS_ReconstructRaymarchClassifiedNoAlpha (5633f1ab), including both offset tables.
-fn is_s46_raymarch(program: &[u8], opts: &ShaderOptions) -> bool {
+pub(crate) fn s46_raymarch_abi(program_len: usize, opts: &ShaderOptions) -> bool {
     use crate::native::{ResourceType, RootType, UsedResource};
-    use sha2::{Digest, Sha256};
-
-    const SHA256: [u8; 32] = [
-        0xb0, 0xb9, 0x53, 0x9a, 0x12, 0xdc, 0xb4, 0x3f, 0x36, 0x51, 0xfa, 0xeb, 0xb7, 0xe3, 0x99, 0x16,
-        0xe3, 0xf1, 0x16, 0x6f, 0x36, 0xec, 0x3a, 0xef, 0x2a, 0x59, 0x27, 0x89, 0xd4, 0x08, 0x25, 0x30,
-    ];
     opts.target.fast_shaders
-        && program.len() == 13376
+        && program_len == 13376
         && opts.stage == ShaderStage::Compute
         && opts.workgroup_size == [8, 8, 1]
         && opts.compute_rsrc2 == 0x2088e
@@ -672,7 +683,7 @@ fn is_s46_raymarch(program: &[u8], opts: &ShaderOptions) -> bool {
         && !opts.dispatch_threads
         && !opts.full_buffers
         && opts.variants.is_none()
-        && opts.target.ray_nodes == super::RayNodes::Structures
+        && fast_path_ray_nodes(opts)
         && opts.table_cbvs.as_slice()
             == [(792, 10, 0), (808, 11, 0), (824, 13, 0), (208, 18, 1), (216, 0, 1)].map(
                 |(table_offset_dwords, lower_bound, slot)| UsedResource {
@@ -686,23 +697,29 @@ fn is_s46_raymarch(program: &[u8], opts: &ShaderOptions) -> bool {
                     slot,
                 },
             )
-        && Sha256::digest(program)[..] == SHA256
+}
+
+fn is_s46_raymarch(program: &[u8], opts: &ShaderOptions) -> bool {
+    use sha2::{Digest, Sha256};
+
+    const SHA256: [u8; 32] = [
+        0xb0, 0xb9, 0x53, 0x9a, 0x12, 0xdc, 0xb4, 0x3f, 0x36, 0x51, 0xfa, 0xeb, 0xb7, 0xe3, 0x99, 0x16,
+        0xe3, 0xf1, 0x16, 0x6f, 0x36, 0xec, 0x3a, 0xef, 0x2a, 0x59, 0x27, 0x89, 0xd4, 0x08, 0x25, 0x30,
+    ];
+    s46_raymarch_abi(program.len(), opts) && Sha256::digest(program)[..] == SHA256
 }
 
 // CS_ComputeLuminanceBilateralGrid (c70680dd). The offsets, dead temporaries
 // and 64x64 tile bounds used by preload_s28_exposure are specific to this ABI.
-fn is_s28_grid(program: &[u8], opts: &ShaderOptions) -> bool {
+pub(crate) fn s28_grid_abi(program_len: usize, opts: &ShaderOptions) -> bool {
     use crate::native::{ResourceType, RootType, UsedResource};
-    use sha2::{Digest, Sha256};
-
-    const SHA256: [u8; 32] = [
-        0x69, 0xa0, 0x97, 0xdb, 0x0c, 0xb1, 0xfe, 0xde, 0xf5, 0xab, 0x02, 0xc3, 0xc9, 0xc8, 0x01, 0xd0,
-        0xab, 0xf4, 0x4f, 0x08, 0xc0, 0x7b, 0xc0, 0x68, 0x53, 0x15, 0x65, 0x91, 0xae, 0xe0, 0xd3, 0x70,
-    ];
     opts.target.fast_shaders
-        && program.len() == 4864
+        && program_len == 4864
         && opts.stage == ShaderStage::Compute
-        && matches!(opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
+        && matches!(
+            opts.target.gfx,
+            super::HostGfx::Gfx10_1 | super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12
+        )
         && opts.target.native_lanes()
         && !opts.target.nvidia_shapes
         && opts.wave64
@@ -722,7 +739,7 @@ fn is_s28_grid(program: &[u8], opts: &ShaderOptions) -> bool {
         && opts.probe.is_none()
         && opts.card_range.is_none()
         && opts.card_check.is_none()
-        && opts.target.ray_nodes == super::RayNodes::Structures
+        && fast_path_ray_nodes(opts)
         && opts.table_cbvs.as_slice() == [UsedResource {
             kind: ResourceType::Cbv,
             root: RootType::Table,
@@ -733,7 +750,43 @@ fn is_s28_grid(program: &[u8], opts: &ShaderOptions) -> bool {
             user_data: 5,
             slot: 1,
         }]
-        && Sha256::digest(program)[..] == SHA256
+}
+
+fn is_s28_grid(program: &[u8], opts: &ShaderOptions) -> bool {
+    use sha2::{Digest, Sha256};
+
+    const SHA256: [u8; 32] = [
+        0x69, 0xa0, 0x97, 0xdb, 0x0c, 0xb1, 0xfe, 0xde, 0xf5, 0xab, 0x02, 0xc3, 0xc9, 0xc8, 0x01, 0xd0,
+        0xab, 0xf4, 0x4f, 0x08, 0xc0, 0x7b, 0xc0, 0x68, 0x53, 0x15, 0x65, 0x91, 0xae, 0xe0, 0xd3, 0x70,
+    ];
+    s28_grid_abi(program.len(), opts) && Sha256::digest(program)[..] == SHA256
+}
+
+pub(crate) const FORCE_S28: u8 = 1;
+pub(crate) const FORCE_S46: u8 = 2;
+pub(crate) const FORCE_S83: u8 = 4;
+pub(crate) const FORCE_S49: u8 = 8;
+pub(crate) const FORCE_S46_CODE: u8 = 16;
+
+#[cfg(test)]
+thread_local! {
+    static FORCED_FAST_PATHS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn force_fast_paths(bits: u8) {
+    FORCED_FAST_PATHS.with(|forced| forced.set(bits));
+}
+
+#[cfg(test)]
+fn fast_path_forced(bit: u8) -> bool {
+    FORCED_FAST_PATHS.with(|forced| forced.get() & bit != 0)
+}
+
+#[cfg(not(test))]
+#[inline]
+fn fast_path_forced(_bit: u8) -> bool {
+    false
 }
 
 pub(crate) fn lower_program<'a>(
@@ -1026,11 +1079,14 @@ pub(crate) fn lower_program<'a>(
         s28_exposure: None,
         s45_material: native_lanes && !nvidia_shapes && !wave_halves && is_s45_material(&plan.program, opts),
         s46_raymarch: native_amd && plain_wave32 && !nvidia_shapes
-            && lds_dwords == 512 && is_s46_raymarch(&plan.program, opts),
+            && lds_dwords == 512
+            && (is_s46_raymarch(&plan.program, opts) || fast_path_forced(FORCE_S46)),
         s83_bloom: native_amd && !nvidia_shapes && quad_derivatives.is_none()
-            && lds_dwords == 2048 && is_s83_bloom(&plan.program, opts),
+            && lds_dwords == 2048
+            && (is_s83_bloom(&plan.program, opts) || fast_path_forced(FORCE_S83)),
         s49_injection: native_amd && plain_wave32 && !nvidia_shapes
-            && lds_dwords == 768 && is_s49_injection(&plan.program, opts),
+            && lds_dwords == 768
+            && (is_s49_injection(&plan.program, opts) || fast_path_forced(FORCE_S49)),
         lds_sink: lds_dwords.max(1) < max_lds_bytes / 4,
         scratch_var: None,
         scratch_dwords,
@@ -1058,6 +1114,7 @@ pub(crate) fn lower_program<'a>(
         barriers_left_out: if opts.stage == ShaderStage::Mesh { cfg.barriers_left_out() } else { HashSet::new() },
         resource_barrier_memory: resource_barrier_memory(cfg, opts, wg),
         ray_nodes_fn: None,
+        rq_part_off_disabled: None,
         formatted_load_x_fn: [None; 2],
         turns_fn: None,
         num_workgroups_var: None,
@@ -1327,6 +1384,7 @@ pub(crate) fn lower_program<'a>(
             ctx.skip_unlaunched();
         }
     }
+    ctx.hoist_rq_part_off();
     if cfg.modifies_exec {
         ctx.exec_in = super::execflow::analyze_with_masks(
             cfg,
@@ -5341,7 +5399,9 @@ impl<'a> LoweringCtx<'a> {
         } else {
             None
         };
-        if self.loops.is_empty() && is_s28_grid(&self.plan.program, self.opts) {
+        if self.loops.is_empty()
+            && (is_s28_grid(&self.plan.program, self.opts) || fast_path_forced(FORCE_S28))
+        {
             self.preload_s28_exposure()?;
         }
         let outer_format = self.loop_format;
@@ -7519,7 +7579,8 @@ impl<'a> LoweringCtx<'a> {
                 _ => {}
             }
         }
-        if self.s46_raymarch && self.code_space
+        if self.s46_raymarch
+            && (self.code_space || fast_path_forced(FORCE_S46_CODE))
             && matches!(inst.offset, 0x400 | 0x408 | 0x444 | 0x44c)
         {
             self.s46_offset(inst.offset);

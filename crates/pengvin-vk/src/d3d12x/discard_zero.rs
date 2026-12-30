@@ -368,7 +368,7 @@ pub fn sizes() -> ((u32, u32), (u32, u32)) {
 /// `UNDEFINED -> GENERAL` transition leaves them, so an aliased target reads keys another texture's bytes left
 /// behind (#2942 on RDNA 3; flashes and coloured blobs on RDNA 2). On GFX11 fall back to `DiscardZero::Fill`
 /// (which clears every discarded texture with batched barriers) unless diagnostic poisoning is explicitly
-/// enabled; on GFX10.3 `need` stays, and the discards it skips keep the transition (`resets_skipped`).
+/// enabled; on GFX10.1 and GFX10.3 `need` stays, and the discards it skips keep the transition (`resets_skipped`).
 pub fn effective_mode(
     configured: DiscardZero,
     amd: Option<pengvin_shader::HostGfx>,
@@ -385,9 +385,9 @@ pub fn effective_mode(
 }
 
 /// Whether the discards `need` skips on the Radeon generation `amd` still take their `UNDEFINED -> GENERAL`
-/// barrier (`Act::Reset`): on GFX10.3 that resets the DCC keys without the clear `fill` pays for.
+/// barrier (`Act::Reset`): on GFX10.1 and GFX10.3 that resets the DCC keys without the clear `fill` pays for.
 pub fn resets_skipped(amd: Option<pengvin_shader::HostGfx>) -> bool {
-    amd == Some(pengvin_shader::HostGfx::Gfx10_3)
+    matches!(amd, Some(pengvin_shader::HostGfx::Gfx10_1 | pengvin_shader::HostGfx::Gfx10_3))
 }
 
 /// What `fill` and `need` do with a discard of `image` (`Zero` under `each`), and the table's row for its class.
@@ -855,6 +855,22 @@ mod tests {
         ];
         for (name, configured, amd, poison, want) in cases {
             assert_eq!(effective_mode(configured, amd, &poison), want, "case {name}");
+        }
+    }
+
+    #[test]
+    fn resets_skipped_covers_gfx10_1_and_gfx10_3_only() {
+        use pengvin_shader::HostGfx;
+
+        let cases = [
+            ("gfx10_1", Some(HostGfx::Gfx10_1), true),
+            ("gfx10_3", Some(HostGfx::Gfx10_3), true),
+            ("gfx11", Some(HostGfx::Gfx11), false),
+            ("gfx12", Some(HostGfx::Gfx12), false),
+            ("not_amd", None, false),
+        ];
+        for (name, amd, want) in cases {
+            assert_eq!(resets_skipped(amd), want, "case {name}");
         }
     }
 }

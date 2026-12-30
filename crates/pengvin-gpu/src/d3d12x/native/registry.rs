@@ -508,4 +508,80 @@ shaders! {
         lds_dwords: 0,
         uses_raw_desc: false,
     }
+
+
+    temporal_resolve_rdna1("temporal_resolve.comp", ["-DPENGVIN_GFX101"]) {
+        stage: Compute(Raw, F32),
+        matches: temporal_resolve_rdna1::matches,
+        architectures: &[Architecture::Rdna1],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+    }
+
+    cloud_density_rdna1("cloud_density.comp", ["-DPENGVIN_GFX101"]) {
+        stage: Compute(Raw, F32),
+        matches: cloud_density_rdna1::matches,
+        architectures: &[Architecture::Rdna1],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+    }
+
+    fluid_projection_rdna1("fluid_projection.comp", ["-DPENGVIN_GFX101"]) {
+        stage: Compute(Raw, F32),
+        matches: fluid_projection_rdna1::matches,
+        architectures: &[Architecture::Rdna1],
+        lds_dwords: 216,
+        uses_raw_desc: true,
+    }
+
+    s13_rdna1("s13.comp", ["-DPENGVIN_GFX101"]) {
+        stage: Compute(Raw, F32),
+        matches: s13_rdna1::matches,
+        architectures: &[Architecture::Rdna1],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+    }
+
+    ray_bin_offsets_rdna1("ray_bin_offsets.comp", ["-DPENGVIN_GFX101", "-DTYPED_BUFFER_GFX103"]) {
+        stage: Compute(Raw, F32),
+        matches: ray_bin_offsets_rdna1::matches,
+        architectures: &[Architecture::Rdna1],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+    }
+
+    radix_scatter_rdna1("radix_scatter.comp", ["-DPENGVIN_GFX101", "-DTYPED_BUFFER_GFX103"]) {
+        stage: Compute(Raw, F32),
+        matches: radix_scatter_rdna1::matches,
+        architectures: &[Architecture::Rdna1],
+        lds_dwords: 264,
+        uses_raw_desc: true,
+    }
+
+    foliage_rdna1("foliage.frag", ["-DPENGVIN_GFX101", "-DCAMERA=320u", "-DJITTER=192u"]) {
+        stage: Pixel(Quad, F32),
+        matches: foliage_rdna1::matches,
+        architectures: &[Architecture::Rdna1],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        uses_demote: true,
+    }
+
+    animated_foliage_rdna1("foliage.frag", ["-DPENGVIN_GFX101", "-DCAMERA=384u", "-DJITTER=224u"]) {
+        stage: Pixel(Quad, F32),
+        matches: animated_foliage_rdna1::matches,
+        architectures: &[Architecture::Rdna1],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        uses_demote: true,
+    }
+
+    terrain_material_rdna1("terrain_material.frag", ["-DPENGVIN_GFX101"]) {
+        stage: Pixel(Quad, F32),
+        matches: terrain_material_rdna1::matches,
+        architectures: &[Architecture::Rdna1],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        uses_demote: true,
+    }
 }

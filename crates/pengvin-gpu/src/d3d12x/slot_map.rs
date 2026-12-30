@@ -229,6 +229,9 @@ const POOL_SLACK_RESERVE: u64 = 512 * MIB;
 const EVICTED_PRESSURE_BYTES: u64 = 64 * MIB;
 const SMALL_VRAM_THRESHOLD: u64 = 15 * 1024 * MIB;
 const SMALL_VRAM_MAX_CAP: u64 = 5120 * MIB;
+const SMALL_VRAM_PRESSURE_CAP_THRESHOLD: u64 = 10 * 1024 * MIB;
+const SMALL_VRAM_PRESSURE_MIN_CAP: u64 = 512 * MIB;
+const SMALL_VRAM_PRESSURE_MAX_MIN_CAP: u64 = 1024 * MIB;
 const CAP_UP_DEADBAND: u64 = 384 * MIB;
 const CAP_DOWN_DEADBAND_CALM: u64 = 256 * MIB;
 const CAP_DOWN_DEADBAND_PRESSURED: u64 = 64 * MIB;
@@ -265,7 +268,11 @@ impl DynamicCacheBudget {
         let vram_reserve = crate::d3d12x::accounts::vram_reserve_bytes(sample.vram_total);
         let vram_free = sample.vram_total.saturating_sub(sample.vram_used);
         let small_vram = sample.vram_total < SMALL_VRAM_THRESHOLD;
-        let min_cap_pressured = (sample.vram_total / 4).clamp(1024 * MIB, 2048 * MIB);
+        let min_cap_pressured = if sample.vram_total <= SMALL_VRAM_PRESSURE_CAP_THRESHOLD {
+            (sample.vram_total / 8).clamp(SMALL_VRAM_PRESSURE_MIN_CAP, SMALL_VRAM_PRESSURE_MAX_MIN_CAP)
+        } else {
+            (sample.vram_total / 4).clamp(1024 * MIB, 2048 * MIB)
+        };
         let max_cap = if small_vram {
             ((sample.vram_total * 2 / 5) / CACHE_CAP_GRANULE * CACHE_CAP_GRANULE)
                 .clamp(min_cap_pressured, SMALL_VRAM_MAX_CAP)
@@ -1880,6 +1887,57 @@ thread_local! {
     static DRAIN_SCRATCH: RefCell<DrainScratch> = RefCell::new(DrainScratch::default());
 }
 
+trait DirtySink {
+    fn block(&mut self, blk: u64);
+    fn slot(&mut self, dst: u64);
+    fn all(&mut self);
+}
+
+struct BindlessDirty {
+    enabled: bool,
+}
+
+impl DirtySink for BindlessDirty {
+    #[inline]
+    fn block(&mut self, blk: u64) {
+        if self.enabled {
+            crate::d3d12x::bindless_split::mark_dirty_block(blk);
+        }
+    }
+
+    #[inline]
+    fn slot(&mut self, dst: u64) {
+        if self.enabled {
+            crate::d3d12x::bindless_split::mark_dirty_slot(dst);
+        }
+    }
+
+    #[inline]
+    fn all(&mut self) {
+        if self.enabled {
+            crate::d3d12x::bindless_split::mark_all_dirty();
+        }
+    }
+}
+
+fn mark_sorted_dirty<S: DirtySink>(dirty: &[u64], stragglers: &[u64], sink: &mut S) {
+    let mut last = None;
+    for &dst in dirty {
+        if keyed(dst) {
+            let blk = slot_block(dst);
+            if last != Some(blk) {
+                sink.block(blk);
+                last = Some(blk);
+            }
+        } else {
+            sink.slot(dst);
+        }
+    }
+    for &dst in stragglers {
+        sink.slot(dst);
+    }
+}
+
 fn heap_of(heaps: &BTreeMap<u64, Heap>, at: u64) -> Option<(u64, Heap)> {
     let (&start, &h) = heaps.range(..=at).next_back()?;
     (at >= start && at + SLOT <= start + h.bytes).then_some((start, h))
@@ -3444,8 +3502,37 @@ impl SlotMap {
         prev_epoch: u64,
         stragglers: &[u64],
     ) -> usize {
+        let mut sink = BindlessDirty {
+            enabled: crate::d3d12x::bindless_split::mirrored()
+                && !crate::d3d12x::bindless_split::uses_direct_table_scan(),
+        };
+        self.table_copied_compact_marked(
+            copies,
+            lost,
+            next,
+            behind,
+            prev_behind,
+            prev_epoch,
+            stragglers,
+            &mut sink,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn table_copied_compact_marked<S: DirtySink>(
+        &self,
+        copies: &[(u64, Tsharp)],
+        lost: u64,
+        next: u64,
+        behind: bool,
+        prev_behind: bool,
+        prev_epoch: u64,
+        stragglers: &[u64],
+        sink: &mut S,
+    ) -> usize {
         let started = pengvin_probe::ON.then(Instant::now);
         if lost != 0 {
+            sink.all();
             self.table_lost.fetch_add(lost, Ordering::Release);
             self.lost_destinations.store(true, Ordering::Release);
             wake_reader();
@@ -3458,6 +3545,9 @@ impl SlotMap {
         let reread_len = DRAIN_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             if copies.is_empty() {
+                for &dst in stragglers {
+                    sink.slot(dst);
+                }
                 return 0usize;
             }
             if lossy || prev_epoch == 0 {
@@ -3467,11 +3557,12 @@ impl SlotMap {
                 dirty.sort_unstable();
                 dirty.dedup();
                 let len = dirty.len();
+                mark_sorted_dirty(&dirty, stragglers, sink);
                 self.drain_dirty_sorted(&dirty, &mut scratch);
                 scratch.dirty = dirty;
                 return len;
             }
-            self.drain_compact_copies(copies, &mut scratch, prev_epoch, stragglers)
+            self.drain_compact_copies(copies, &mut scratch, prev_epoch, stragglers, sink)
         });
         if lost != 0 {
             self.loss_pending.store(true, Ordering::Relaxed);
@@ -3480,12 +3571,13 @@ impl SlotMap {
         reread_len
     }
 
-    fn drain_compact_copies(
+    fn drain_compact_copies<S: DirtySink>(
         &self,
         copies: &[(u64, Tsharp)],
         scratch: &mut DrainScratch,
         prev_epoch: u64,
         stragglers: &[u64],
+        sink: &mut S,
     ) -> usize {
         let DrainScratch {
             shard_blocks,
@@ -3510,12 +3602,14 @@ impl SlotMap {
         let mut remaining = copies;
         while let Some((&(dst, _), rest)) = remaining.split_first() {
             if !keyed(dst) {
+                sink.slot(dst);
                 raced_dsts.push(dst);
                 remaining = rest;
                 continue;
             }
             let blk = slot_block(dst);
             let a = *acc_of.entry(blk).or_insert_with(|| {
+                sink.block(blk);
                 let a = used;
                 used += 1;
                 if a == accs.len() {
@@ -3535,6 +3629,7 @@ impl SlotMap {
         // A stalled lane's record for this slot may be older than one already taken:
         // the slot is read back from the heap, with every record of the batch for it.
         for &dst in stragglers {
+            sink.slot(dst);
             if keyed(dst)
                 && let Some(&a) = acc_of.get(&slot_block(dst))
             {
@@ -4422,16 +4517,6 @@ pub(crate) fn table_copied_compact(
     prev_epoch: u64,
     stragglers: &[u64],
 ) {
-    if crate::d3d12x::bindless_split::mirrored()
-        && !crate::d3d12x::bindless_split::uses_direct_table_scan()
-    {
-        if lost != 0 {
-            crate::d3d12x::bindless_split::mark_all_dirty();
-        }
-        for r in copies {
-            crate::d3d12x::bindless_split::mark_dirty_slot(r.0);
-        }
-    }
     map().table_copied_compact_with(
         copies,
         lost,
@@ -4674,12 +4759,63 @@ fn tell_residency_diagnostics(m: &SlotMap, r: &Res) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Heap, SHARDS,
+        DynamicCacheBudget, Heap, SHARDS,
         Slot, SlotMap, Verdict, heap_in_slice, heap_of, image_shard_index,
         slot_shard_index,
     };
     use std::collections::BTreeMap;
     use std::sync::atomic::Ordering;
+
+    const TEST_MIB: u64 = 1 << 20;
+    const TEST_GIB: u64 = 1 << 30;
+
+    fn pressured_sample(vram_total: u64, vram_free: u64) -> crate::d3d12x::accounts::BudgetSample {
+        crate::d3d12x::accounts::BudgetSample {
+            vram_used: vram_total.saturating_sub(vram_free),
+            vram_total,
+            gtt_used: 0,
+            gtt_total: 0,
+            evicted_vram: 0,
+        }
+    }
+
+    #[test]
+    fn an_8gb_card_under_pressure_can_release_the_image_cache_below_the_old_2gb_floor() {
+        let total = 8 * TEST_GIB;
+        let sample = pressured_sample(total, 100 * TEST_MIB);
+        let mut budget = DynamicCacheBudget::default();
+        let mut cap = budget.cap;
+        for _ in 0..8 {
+            cap = budget.step(512 * TEST_MIB, 512 * TEST_MIB, sample);
+        }
+        assert_eq!(cap, 1024 * TEST_MIB, "8 GB pressured floor drops from 2 GiB to 1 GiB");
+        assert!(cap < 2048 * TEST_MIB);
+    }
+
+    #[test]
+    fn small_cards_keep_a_512mib_pressure_floor() {
+        let total = 4 * TEST_GIB;
+        let sample = pressured_sample(total, 64 * TEST_MIB);
+        let mut budget = DynamicCacheBudget::default();
+        let mut cap = budget.cap;
+        for _ in 0..8 {
+            cap = budget.step(256 * TEST_MIB, 256 * TEST_MIB, sample);
+        }
+        assert_eq!(cap, 512 * TEST_MIB);
+    }
+
+    #[test]
+    fn sixteen_gb_and_larger_cards_keep_the_2gb_pressure_floor() {
+        for total in [16 * TEST_GIB, 24 * TEST_GIB] {
+            let sample = pressured_sample(total, 100 * TEST_MIB);
+            let mut budget = DynamicCacheBudget::default();
+            let mut cap = budget.cap;
+            for _ in 0..16 {
+                cap = budget.step(512 * TEST_MIB, 512 * TEST_MIB, sample);
+            }
+            assert_eq!(cap, 2048 * TEST_MIB, "{total} byte card keeps the 2 GiB pressured floor");
+        }
+    }
 
     #[repr(align(32))]
     #[derive(Clone, Copy)]
@@ -6390,6 +6526,130 @@ mod tests {
         crate::d3d12x::release_slots::forget(&[id]);
     }
 
+    struct RecordedDirty {
+        blocks: Vec<u64>,
+        slots: Vec<u64>,
+        all: bool,
+    }
+
+    impl super::DirtySink for RecordedDirty {
+        fn block(&mut self, blk: u64) {
+            self.blocks.push(blk);
+        }
+        fn slot(&mut self, dst: u64) {
+            self.slots.push(dst);
+        }
+        fn all(&mut self) {
+            self.all = true;
+        }
+    }
+
+    fn fused_dirty_matches_old_prepass(prev_epoch_zero: bool, lossy: bool, lost: u64) {
+        let m = SlotMap::new();
+        m.next_id.store(40_000, Ordering::Relaxed);
+        let id = m.image_born_impl(0x40a1);
+        let tex = [0x4e06_40a1, 0x4e06_50a1, 0x4e06_60a1, 0x9000_0041, 1, 2, 3, 4];
+        let v = [0x1234_5678, 0, 64, 0x3000_0000, 0, 0, 0, 0];
+        crate::d3d12x::release_slots::view_written(&tex, 0x44_0000, 0, id);
+
+        let mut mem = vec![AlignedSlot([0u32; 8]); 1024];
+        let raw = mem.as_mut_ptr() as u64;
+        let k0 = (0..64)
+            .find(|&k| (raw + k * super::SLOT).is_multiple_of(2048))
+            .unwrap() as u64;
+        let pool = raw + k0 * super::SLOT;
+        let avail = (mem.len() as u64 - k0) * super::SLOT;
+        m.heap_made_impl(
+            pool,
+            Heap {
+                bytes: avail,
+                visible: true,
+                placed: false,
+            },
+        );
+
+        let pool_block = super::slot_block(pool);
+        let beyond = pool + crate::d3d12x::bindless_split::BINDLESS_POOL_BYTES + 2048 + 64;
+        let dsts = [
+            pool,                                     // keyed, block p
+            pool + 32,                                // keyed, same block p
+            pool + 64,                                // keyed, same block p
+            pool + 32,                                // duplicate keyed record in block p
+            pool + 1024 + 16,                         // unaligned (non-keyed), inside block p
+            pool + 2048,                              // keyed, block p + 1
+            pool + 2048 + 2016,                       // keyed, last slot of block p + 1
+            pool + 3 * 2048 - 16,                     // unaligned, straddles blocks p + 2 and p + 3
+            pool + 5 * 2048 + 64,                     // keyed, block p + 5
+            beyond,                                   // keyed, past the mirrored pool
+        ];
+        let words = [tex, tex, v, tex, v, tex, v, v, tex, tex];
+        let copies: Vec<(u64, [u32; 8])> = dsts.iter().copied().zip(words).collect();
+        let stragglers = [pool + 32, pool + 1024 + 16, pool + 2048];
+
+        if lossy {
+            m.loss_pending.store(true, Ordering::Release);
+        }
+        let prev_epoch = if prev_epoch_zero { 0 } else { super::begin_table_drain() };
+        let mut recorded = RecordedDirty {
+            blocks: Vec::new(),
+            slots: Vec::new(),
+            all: false,
+        };
+        m.table_copied_compact_marked(
+            &copies,
+            lost,
+            copies.len() as u64,
+            false,
+            lossy,
+            prev_epoch,
+            &stragglers,
+            &mut recorded,
+        );
+
+        let old = crate::d3d12x::bindless_split::dirty_blocks_for_slots(pool, &dsts, lost != 0);
+        let fused = crate::d3d12x::bindless_split::dirty_blocks_for_blocks_and_slots(
+            pool,
+            &recorded.blocks,
+            &recorded.slots,
+            recorded.all,
+        );
+        assert_eq!(
+            fused, old,
+            "fused dirty blocks must match the old per-record pre-pass (zero_epoch={prev_epoch_zero}, lossy={lossy}, lost={lost})"
+        );
+        assert_eq!(recorded.all, lost != 0);
+        assert_eq!(
+            recorded.blocks.iter().filter(|&&b| b == pool_block).count(),
+            1,
+            "multiple records in one 2 KiB block mark it once"
+        );
+        assert!(recorded.blocks.contains(&pool_block));
+        assert!(recorded.blocks.contains(&(pool_block + 1)));
+        assert!(recorded.blocks.contains(&(pool_block + 5)));
+        assert!(recorded.blocks.contains(&super::slot_block(beyond)));
+        assert!(recorded.slots.contains(&(pool + 1024 + 16)));
+        assert!(recorded.slots.contains(&(pool + 3 * 2048 - 16)));
+        for &straggler in &stragglers {
+            assert!(recorded.slots.contains(&straggler));
+        }
+        if lost == 0 {
+            assert!(!old.contains(&(pool_block + 6)), "past-pool block stays clean");
+        }
+        crate::d3d12x::release_slots::forget(&[id]);
+    }
+
+    #[test]
+    fn fused_dirty_block_marking_matches_the_old_prepass() {
+        for (prev_epoch_zero, lossy, lost) in [
+            (false, false, 0),
+            (false, false, 7),
+            (true, false, 0),
+            (false, true, 0),
+            (false, true, 3),
+        ] {
+            fused_dirty_matches_old_prepass(prev_epoch_zero, lossy, lost);
+        }
+    }
 }
 
 #[cfg(test)]

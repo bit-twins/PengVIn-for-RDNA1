@@ -8,6 +8,36 @@ const CORNERS: [[usize; 3]; 4] = [[0, 1, 2], [1, 3, 2], [2, 3, 4], [2, 4, 0]];
 const FUNC_CONTROL_INLINE: u32 = 1;
 
 impl LoweringCtx<'_> {
+    /// Loads the parts-off switch once, in the shader entry block, so the inlined per-node BVH
+    /// helper branches on a register instead of a global load on every node.
+    pub(crate) fn hoist_rq_part_off(&mut self) {
+        if self.harness.is_some() || self.opts.target.ray_nodes != super::RayNodes::Lowered {
+            return;
+        }
+        let Some((word_va, bit)) = self.opts.rq_part_off else {
+            return;
+        };
+        let uses_bvh = self.cfg.blocks.iter().flat_map(|block| &block.insts).any(|inst| {
+            matches!(
+                inst.name(),
+                Some("image_bvh64_intersect_ray" | "image_bvh_intersect_ray")
+            )
+        });
+        if !uses_bvh {
+            return;
+        }
+        let bool_ty = self.b.ty_bool();
+        let u32_ty = self.b.ty_u32();
+        let c0 = self.b.const_u32(0);
+        let at_word = self.b.const_u64(word_va);
+        let ptr = self.title_word(at_word);
+        let word = self.b.load_aligned(u32_ty, ptr, 4);
+        let mask = self.b.const_u32(bit);
+        let masked = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[word, mask]);
+        let disabled = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[masked, c0]);
+        self.rq_part_off_disabled = Some(disabled);
+    }
+
     pub(crate) fn lowered_intersect(
         &mut self,
         desc: [u32; 4],
@@ -16,9 +46,11 @@ impl LoweringCtx<'_> {
         origin: u32,
         dir: u32,
         inv_dir: u32,
+        part_disabled: Option<u32>,
     ) -> u32 {
         let u32_ty = self.b.ty_u32();
         let u64_ty = self.b.ty_u64();
+        let bool_ty = self.b.ty_bool();
         let f32_ty = self.b.ty_f32();
         let vec3_ty = self.b.ty_vec3_f32();
         let uvec4_ty = self.b.ty_uvec4();
@@ -29,13 +61,16 @@ impl LoweringCtx<'_> {
         let kind = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[low, seven]);
         let args = [at, kind, tmax, origin, dir, inv_dir];
         if self.harness.is_some() {
-            return self.lowered_node(args);
+            return self.lowered_node(args, None);
         }
         let function = match self.ray_nodes_fn {
             Some(function) => function,
             None => {
                 self.invalidate_cache();
-                let params = [u64_ty, u32_ty, f32_ty, vec3_ty, vec3_ty, vec3_ty];
+                let mut params = vec![u64_ty, u32_ty, f32_ty, vec3_ty, vec3_ty, vec3_ty];
+                if part_disabled.is_some() {
+                    params.push(bool_ty);
+                }
                 let control = if self.opts.target.gfx == super::HostGfx::Gfx10_1 {
                     FUNC_CONTROL_INLINE
                 } else {
@@ -44,7 +79,11 @@ impl LoweringCtx<'_> {
                 let (interrupted, params) =
                     self.b
                         .begin_helper_function("ray node", uvec4_ty, &params, control);
-                let found = self.lowered_node(params.try_into().expect("six parameters"));
+                let helper_disabled = params.get(6).copied();
+                let found = self.lowered_node(
+                    params[..6].try_into().expect("six parameters"),
+                    helper_disabled,
+                );
                 self.b.ret_val(found);
                 let function = self.b.end_helper_function(interrupted);
                 self.b.name(function, "ray_nodes_intersect");
@@ -53,10 +92,18 @@ impl LoweringCtx<'_> {
                 function
             }
         };
-        self.b.func_call(uvec4_ty, function, &args)
+        let mut call_args = args.to_vec();
+        if let Some(disabled) = part_disabled {
+            call_args.push(disabled);
+        }
+        self.b.func_call(uvec4_ty, function, &call_args)
     }
 
-    fn lowered_node(&mut self, [at, kind, tmax, origin, dir, inv_dir]: [u32; 6]) -> u32 {
+    fn lowered_node(
+        &mut self,
+        [at, kind, tmax, origin, dir, inv_dir]: [u32; 6],
+        part_disabled: Option<u32>,
+    ) -> u32 {
         let bool_ty = self.b.ty_bool();
         let u32_ty = self.b.ty_u32();
         let uvec4_ty = self.b.ty_uvec4();
@@ -70,16 +117,8 @@ impl LoweringCtx<'_> {
         let miss = self.b.const_u32(MISS);
         let missed = self.b.const_composite(uvec4_ty, &[miss, miss, miss, miss]);
 
-        if let Some((word_va, bit)) = self.opts.rq_part_off
-            && self.harness.is_none()
-        {
+        if let Some(is_off) = part_disabled {
             let c0 = self.b.const_u32(0);
-            let at_word = self.b.const_u64(word_va);
-            let ptr = self.title_word(at_word);
-            let off = self.b.load_aligned(u32_ty, ptr, 4);
-            let mask = self.b.const_u32(bit);
-            let masked = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[off, mask]);
-            let is_off = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[masked, c0]);
 
             let off_lbl = self.b.alloc_id();
             let trace_lbl = self.b.alloc_id();
