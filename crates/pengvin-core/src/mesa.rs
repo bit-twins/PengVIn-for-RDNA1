@@ -69,8 +69,8 @@ impl Driver {
         [
             "--buildtype",
             "release",
-            "-Dc_args=-march=native",
-            "-Dcpp_args=-march=native",
+            "-Dc_args=-march=x86-64-v3",
+            "-Dcpp_args=-march=x86-64-v3",
             "-Db_ndebug=true",
             vulkan,
             "-Dgallium-drivers=",
