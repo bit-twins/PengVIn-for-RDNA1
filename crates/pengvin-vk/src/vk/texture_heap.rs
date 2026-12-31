@@ -16,10 +16,9 @@ struct BudgetSample {
     at: Instant,
     /// Bytes available under `budget - usage - headroom`, or `None` when the driver reports no budget.
     available: Option<u64>,
-    /// True when free VRAM is below `accounts::vram_reserve_bytes(heap_size)`. That reserve
-    /// (896 MiB on an 8 GiB card with frame generation off) is deliberately not
-    /// `residency::reserve` (1280 MiB there, as used by `vram_low`/`HeapBudget`): this flag only
-    /// drives cross-class packing and empty-block reclaim in the heap, not pool expansion.
+    /// True when free VRAM is below `accounts::vram_reserve_bytes(heap_size)` (896 MiB on an 8 GiB
+    /// card with frame generation off, 1280 MiB with frame generation on). Drives cross-class
+    /// packing and empty-block reclaim in the heap.
     tight: bool,
 }
 

@@ -43,8 +43,9 @@ fn for_strays() -> u64 {
     STRAYS.load(Relaxed).min(STRAYS_AT_ONCE)
 }
 
-/// How much of the card's memory stays free. A 4 GB card keeps less: 1280 MiB is a third of it, and a run
-/// needs more than the rest, so memory would always count as low.
+/// How much of the card's memory stays free. Below 10 GiB with frame generation off, uses the
+/// 896 MiB (or `total / 8` on 4–6 GiB cards) reserve from `accounts::vram_reserve_bytes` instead of
+/// 1280 MiB so 8 GiB RADV cards keep GPU pager blocks in VRAM without starving `Ours`/`Images` pools.
 pub fn reserve(total: u64) -> u64 {
     let counted = if COUNTS_ALL.load(Relaxed) { FIRMWARE_AND_TABLES } else { 0 };
     plain_reserve(total).saturating_sub(counted).saturating_add(for_strays()).min(total)
@@ -57,14 +58,7 @@ fn plain_reserve(total: u64) -> u64 {
     if total < 15 * GIB && SLIM_RESERVE.on() {
         return (total / 12).max(512 * MIB);
     }
-    let least = if total >= 15 * GIB {
-        2 * GIB
-    } else if (3 * GIB..5 * GIB).contains(&total) {
-        512 * MIB
-    } else {
-        1280 * MIB
-    };
-    (total / 8).max(least)
+    crate::d3d12x::accounts::vram_reserve_bytes(total)
 }
 
 impl BudgetSample {
@@ -367,5 +361,16 @@ mod tests {
         for (name, total, want) in cases {
             assert_eq!(pressured_floor(total), want, "case {name}");
         }
+    }
+
+    #[test]
+    fn plain_reserve_matches_vram_reserve_bytes_for_8g_and_larger_cards() {
+        assert_eq!(plain_reserve(0), 0);
+        assert_eq!(plain_reserve(4 * GIB), 512 * MIB);
+        assert_eq!(plain_reserve(6 * GIB), 768 * MIB);
+        assert_eq!(plain_reserve(8176 * MIB), 896 * MIB);
+        assert_eq!(plain_reserve(12 * GIB), 1536 * MIB);
+        assert_eq!(plain_reserve(16 * GIB), 2048 * MIB);
+        assert_eq!(plain_reserve(24 * GIB), 3072 * MIB);
     }
 }
