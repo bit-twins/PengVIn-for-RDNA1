@@ -442,9 +442,9 @@ pub fn sizes() -> ((u32, u32), (u32, u32)) {
 ///
 /// Before GFX12, RADV keeps DCC keys in a colour image's binding. A discard `need` skips without that transition
 /// leaves them, so an aliased target reads keys another texture's bytes left behind (#2942 on RDNA 3; flashes and
-/// coloured blobs on RDNA 2). On GFX10.3 and GFX11 the transition resets them without the clear `fill` pays for.
+/// coloured blobs on RDNA 2). On GFX10.1, GFX10.3 and GFX11 the transition resets them without the clear `fill` pays for.
 pub fn resets_skipped(amd: Option<pengvin_shader::HostGfx>) -> bool {
-    matches!(amd, Some(pengvin_shader::HostGfx::Gfx10_3 | pengvin_shader::HostGfx::Gfx11))
+    matches!(amd, Some(pengvin_shader::HostGfx::Gfx10_1 | pengvin_shader::HostGfx::Gfx10_3 | pengvin_shader::HostGfx::Gfx11))
 }
 
 thread_local! {
@@ -702,6 +702,22 @@ mod tests {
         ];
         for (name, whole, at, bytes, want) in cases {
             assert_eq!(fill_span(whole, at, bytes), want, "case {name}");
+        }
+    }
+
+    #[test]
+    fn resets_skipped_covers_gfx10_1_gfx10_3_and_gfx11_only() {
+        use pengvin_shader::HostGfx;
+
+        let cases = [
+            ("gfx10_1", Some(HostGfx::Gfx10_1), true),
+            ("gfx10_3", Some(HostGfx::Gfx10_3), true),
+            ("gfx11", Some(HostGfx::Gfx11), true),
+            ("gfx12", Some(HostGfx::Gfx12), false),
+            ("not_amd", None, false),
+        ];
+        for (name, amd, want) in cases {
+            assert_eq!(resets_skipped(amd), want, "case {name}");
         }
     }
 }

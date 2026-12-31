@@ -219,7 +219,7 @@ impl ImageBudget {
             return 4 * GIB;
         }
         let align = |bytes| bytes / RESIDENCY_STEP * RESIDENCY_STEP;
-        let floor = (total / 4).clamp(GIB, 2 * GIB);
+        let floor = pressured_floor(total);
         let ceiling = if total < 15 * GIB {
             align(total * 2 / 5).clamp(floor, 5 * GIB)
         } else {
@@ -250,6 +250,17 @@ impl ImageBudget {
         } else {
             self.cap
         }
+    }
+}
+
+/// The lowest `ImageBudget::target` shrinks to under pressure. Cards up to 10 GiB keep an eighth
+/// (between 512 MiB and 1 GiB) rather than a quarter, so an 8 GB card still has room for the title's
+/// streaming images.
+fn pressured_floor(total: u64) -> u64 {
+    if total <= 10 * GIB {
+        (total / 8).clamp(512 * MIB, 1024 * MIB)
+    } else {
+        (total / 4).clamp(GIB, 2 * GIB)
     }
 }
 
@@ -337,5 +348,24 @@ impl Load {
             deepest = deepest.max(before.min(after[i]) - open);
         }
         deepest
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pressured_cache_floor_is_an_eighth_up_to_ten_gib_and_a_quarter_above() {
+        let cases = [
+            ("4 GB", 4 * GIB, 512 * MIB),
+            ("8 GB", 8 * GIB, GIB),
+            ("10 GB", 10 * GIB, GIB),
+            ("16 GB", 16 * GIB, 2 * GIB),
+            ("24 GB", 24 * GIB, 2 * GIB),
+        ];
+        for (name, total, want) in cases {
+            assert_eq!(pressured_floor(total), want, "case {name}");
+        }
     }
 }

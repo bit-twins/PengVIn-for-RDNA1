@@ -573,7 +573,16 @@ impl<'a> LoweringCtx<'a> {
         };
 
         let res_v4 = if self.opts.target.ray_nodes == RayNodes::Lowered {
-            self.lowered_intersect(descriptor, node_u64, tmax_f, origin, dir, inv_dir)
+            let part_disabled = self.rq_part_off_disabled;
+            self.lowered_intersect(
+                descriptor,
+                node_u64,
+                tmax_f,
+                origin,
+                dir,
+                inv_dir,
+                part_disabled,
+            )
         } else if self.opts.strip_custom_ext_for_validation {
             self.b.const_null(uvec4_ty)
         } else {

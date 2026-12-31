@@ -1,3 +1,4 @@
+use std::cell::UnsafeCell;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -222,32 +223,384 @@ pub fn remap_channels_f32(
     }
     frames
 }
-
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpatialPass {
     Quiet,
     Audible,
     PendingSilence,
 }
 
-pub struct PcmRing {
-    data: Vec<f32>,
+impl SpatialPass {
+    const fn as_u8(self) -> u8 {
+        match self {
+            Self::Quiet => 0,
+            Self::Audible => 1,
+            Self::PendingSilence => 2,
+        }
+    }
+
+    const fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Audible,
+            2 => Self::PendingSilence,
+            _ => Self::Quiet,
+        }
+    }
+}
+
+/// The producer/consumer side of the ring shared with PipeWire's realtime callback.
+///
+/// One producer at a time (serialised by `Mutex<PcmRing>`) publishes frames with a `Release` store to
+/// `write_pos`; the consumer reads up to a loaded `write_pos` and advances `read_pos` with `Release`.
+/// The data slots written and read never overlap: the producer bounds its room by the acknowledged
+/// `read_pos`, and the consumer copies published slots before acknowledging them.
+struct RingCore {
+    data: Box<[UnsafeCell<f32>]>,
     channels: usize,
+    physical_frames: usize,
     buffer_frames: usize,
-    period_frames: usize,
-    cycle_extra: usize,
-    read_frame: usize,
-    write_frame: usize,
-    len_frames: usize,
-    total_written: u64,
-    total_read: u64,
-    underruns: u64,
-    /// Frames kept beneath what the title sees ([`Self::padding_frames`]): playback starts once
-    /// they are queued, so a write that comes late plays from them instead of leaving a gap. The
-    /// title, told the queue is that much emptier, keeps writing as it would.
     reserve_frames: usize,
-    primed: bool,
-    spatial_pass: SpatialPass,
+    period_frames: usize,
+    max_extra_reserve: usize,
+    /// Temporary cushion above `reserve_frames`, grown by underruns and decayed after stability.
+    adaptive_reserve: AtomicUsize,
+    stable_frames: AtomicU64,
+    write_pos: AtomicU64,
+    read_pos: AtomicU64,
+    /// Frames dropped by `clear`; the consumer treats `max(read_pos, clear_pos)` as its cursor and
+    /// acknowledges the skipped span on its next read.
+    clear_pos: AtomicU64,
+    total_read: AtomicU64,
+    underruns: AtomicU64,
+    primed: AtomicBool,
+    cycle_extra: AtomicUsize,
+    spatial_pass: AtomicU8,
+    clearing: AtomicBool,
+    readers_active: AtomicUsize,
+    epoch: AtomicU64,
+}
+
+// SAFETY: the sample buffer is only touched by the producer (serialised outside by `Mutex<PcmRing>`)
+// within slots outside the published read window, and by the consumer within published slots. The
+// `clearing`/`readers_active` handshake keeps `clear` from resetting the cursors under a reader.
+unsafe impl Send for RingCore {}
+unsafe impl Sync for RingCore {}
+
+impl RingCore {
+    fn new(
+        buffer_frames: usize,
+        channels: usize,
+        reserve_frames: usize,
+        period_frames: usize,
+        physical_frames: usize,
+        max_extra_reserve: usize,
+    ) -> Self {
+        let ch = channels.max(1);
+        let physical_frames = physical_frames.max(1);
+        Self {
+            data: (0..physical_frames * ch).map(|_| UnsafeCell::new(0.0)).collect(),
+            channels: ch,
+            physical_frames,
+            buffer_frames,
+            reserve_frames,
+            period_frames,
+            max_extra_reserve,
+            adaptive_reserve: AtomicUsize::new(0),
+            stable_frames: AtomicU64::new(0),
+            write_pos: AtomicU64::new(0),
+            read_pos: AtomicU64::new(0),
+            clear_pos: AtomicU64::new(0),
+            total_read: AtomicU64::new(0),
+            underruns: AtomicU64::new(0),
+            primed: AtomicBool::new(reserve_frames == 0),
+            cycle_extra: AtomicUsize::new(0),
+            spatial_pass: AtomicU8::new(SpatialPass::Quiet.as_u8()),
+            clearing: AtomicBool::new(false),
+            readers_active: AtomicUsize::new(0),
+            epoch: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn data_ptr(&self) -> *mut f32 {
+        self.data.as_ptr().cast::<f32>().cast_mut()
+    }
+
+    #[inline]
+    fn effective_read(&self) -> u64 {
+        self.read_pos.load(Ordering::Acquire).max(self.clear_pos.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn queued_frames(&self) -> usize {
+        let write = self.write_pos.load(Ordering::Acquire);
+        write.saturating_sub(self.effective_read()).min(self.physical_frames as u64) as usize
+    }
+
+    fn cycle_extra(&self) -> usize {
+        self.cycle_extra.load(Ordering::Acquire)
+    }
+
+    fn adaptive_reserve(&self) -> usize {
+        self.adaptive_reserve.load(Ordering::Acquire)
+    }
+
+    fn effective_reserve(&self) -> usize {
+        self.reserve_frames + self.adaptive_reserve()
+    }
+
+    fn adaptive_step(&self) -> usize {
+        if self.period_frames > 0 {
+            self.period_frames
+        } else {
+            (self.reserve_frames / 4).max(1)
+        }
+    }
+
+    fn decay_threshold(&self) -> u64 {
+        self.reserve_frames
+            .saturating_mul(2)
+            .max(self.period_frames)
+            .max(1) as u64
+    }
+
+    fn grow_adaptive(&self) {
+        if self.max_extra_reserve == 0 {
+            return;
+        }
+        let step = self.adaptive_step();
+        let mut current = self.adaptive_reserve.load(Ordering::Acquire);
+        loop {
+            let next = (current + step).min(self.max_extra_reserve);
+            if next == current {
+                break;
+            }
+            match self.adaptive_reserve.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
+        self.stable_frames.store(0, Ordering::Release);
+    }
+
+    fn note_stable(&self, frames: usize) {
+        if self.max_extra_reserve == 0 || self.adaptive_reserve() == 0 {
+            return;
+        }
+        let threshold = self.decay_threshold();
+        let total = self.stable_frames.load(Ordering::Relaxed) + frames as u64;
+        if total < threshold {
+            self.stable_frames.store(total, Ordering::Release);
+            return;
+        }
+        let step = self.adaptive_step();
+        let mut current = self.adaptive_reserve.load(Ordering::Acquire);
+        loop {
+            let next = current.saturating_sub(step);
+            if next == current {
+                break;
+            }
+            match self.adaptive_reserve.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
+        self.stable_frames.store(total - threshold, Ordering::Release);
+    }
+
+    fn padding_frames(&self) -> usize {
+        self.queued_frames()
+            .saturating_sub(self.effective_reserve() + self.cycle_extra())
+            .min(self.buffer_frames)
+    }
+
+    fn visible_write_frames(&self) -> usize {
+        self.buffer_frames - self.padding_frames()
+    }
+
+    fn queue_limit(&self) -> usize {
+        self.buffer_frames + self.effective_reserve() + self.cycle_extra()
+    }
+
+    fn available_write_frames(&self) -> usize {
+        let write = self.write_pos.load(Ordering::Relaxed);
+        let ack = self.read_pos.load(Ordering::Acquire);
+        let safe_used = write.saturating_sub(ack) as usize;
+        let safe_free = self.physical_frames.saturating_sub(safe_used);
+        let logical_free = self.queue_limit().saturating_sub(self.queued_frames());
+        safe_free.min(logical_free)
+    }
+
+    fn primed(&self) -> bool {
+        self.primed.load(Ordering::Acquire)
+    }
+
+    fn frames_written(&self) -> u64 {
+        self.write_pos.load(Ordering::Acquire)
+    }
+
+    fn underruns(&self) -> u64 {
+        self.underruns.load(Ordering::Acquire)
+    }
+
+    fn spatial_pass(&self) -> SpatialPass {
+        SpatialPass::from_u8(self.spatial_pass.load(Ordering::Acquire))
+    }
+
+    fn write_frames(&self, samples: &[f32]) -> usize {
+        let incoming = samples.len() / self.channels;
+        if incoming == 0 {
+            return 0;
+        }
+        let write = self.write_pos.load(Ordering::Relaxed);
+        let ack = self.read_pos.load(Ordering::Acquire);
+        let safe_used = write.saturating_sub(ack) as usize;
+        let safe_free = self.physical_frames.saturating_sub(safe_used);
+        let queued = write
+            .saturating_sub(self.read_pos.load(Ordering::Acquire).max(self.clear_pos.load(Ordering::Acquire)))
+            .min(self.physical_frames as u64) as usize;
+        let limit_free = self.queue_limit().saturating_sub(queued);
+        let to_write = incoming.min(safe_free).min(limit_free);
+        if to_write == 0 {
+            return 0;
+        }
+        let ch = self.channels;
+        let start = (write % self.physical_frames as u64) as usize;
+        let first = to_write.min(self.physical_frames - start);
+        let second = to_write - first;
+        let src = samples.as_ptr();
+        let base = self.data_ptr();
+        // SAFETY: `[write, write+to_write)` lies outside the published read window (`ack <= read*`),
+        // so no reader can be copying these slots, and this producer is the only writer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, base.add(start * ch), first * ch);
+            if second > 0 {
+                std::ptr::copy_nonoverlapping(src.add(first * ch), base, second * ch);
+            }
+        }
+        self.write_pos.store(write + to_write as u64, Ordering::Release);
+        to_write
+    }
+
+    fn read_frames(&self, dst: &mut [f32], cycle_period: usize) -> usize {
+        let want = dst.len() / self.channels;
+        if want == 0 {
+            return 0;
+        }
+        if self.clearing.load(Ordering::SeqCst) {
+            dst[..want * self.channels].fill(0.0);
+            return 0;
+        }
+        self.readers_active.fetch_add(1, Ordering::SeqCst);
+        if self.clearing.load(Ordering::SeqCst) {
+            self.readers_active.fetch_sub(1, Ordering::SeqCst);
+            dst[..want * self.channels].fill(0.0);
+            return 0;
+        }
+        let result = self.read_frames_active(dst, want, cycle_period);
+        self.readers_active.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+
+    fn read_frames_active(&self, dst: &mut [f32], want: usize, cycle_period: usize) -> usize {
+        let ch = self.channels;
+        let epoch = self.epoch.load(Ordering::Acquire);
+        if cycle_period > 0 {
+            let extra = (want + cycle_period).saturating_sub(self.buffer_frames);
+            self.cycle_extra.store(extra, Ordering::Release);
+        }
+        let mut read = self.read_pos.load(Ordering::Acquire);
+        let clear = self.clear_pos.load(Ordering::Acquire);
+        if clear > read {
+            let previous = self.read_pos.fetch_max(clear, Ordering::AcqRel);
+            read = previous.max(clear);
+        }
+        let write = self.write_pos.load(Ordering::Acquire);
+        let queued = write.saturating_sub(read).min(self.physical_frames as u64) as usize;
+        if !self.primed() {
+            if queued < self.reserve_frames {
+                // Filling the reserve: silence, not an underrun.
+                dst[..want * ch].fill(0.0);
+                return 0;
+            }
+            if self.epoch.load(Ordering::Acquire) == epoch {
+                self.primed.store(true, Ordering::Release);
+            }
+        }
+        let to_read = want.min(queued);
+        if to_read > 0 {
+            let start = (read % self.physical_frames as u64) as usize;
+            let first = to_read.min(self.physical_frames - start);
+            let second = to_read - first;
+            let base = self.data.as_ptr().cast::<f32>() as *const f32;
+            let out = dst.as_mut_ptr();
+            // SAFETY: slots `[read, read+to_read)` are published (`read+to_read <= write`) and not
+            // yet acknowledged, so the producer will not overwrite them before our `read_pos` store.
+            unsafe {
+                std::ptr::copy_nonoverlapping(base.add(start * ch), out, first * ch);
+                if second > 0 {
+                    std::ptr::copy_nonoverlapping(base, out.add(first * ch), second * ch);
+                }
+            }
+            let next = read + to_read as u64;
+            self.read_pos.fetch_max(next, Ordering::Release);
+            self.total_read.fetch_add(to_read as u64, Ordering::Relaxed);
+        }
+        if to_read < want {
+            dst[to_read * ch..want * ch].fill(0.0);
+            self.underruns.fetch_add(1, Ordering::Relaxed);
+            if self.epoch.load(Ordering::Acquire) == epoch {
+                self.grow_adaptive();
+            }
+        } else if to_read > 0 && self.epoch.load(Ordering::Acquire) == epoch {
+            self.note_stable(to_read);
+        }
+        to_read
+    }
+
+    fn reset_after_clear(&self, deferred: bool) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        if deferred {
+            let write = self.write_pos.load(Ordering::Acquire);
+            self.clear_pos.fetch_max(write, Ordering::AcqRel);
+        } else {
+            let write = self.write_pos.load(Ordering::Acquire);
+            self.read_pos.store(write, Ordering::Release);
+            self.clear_pos.store(write, Ordering::Release);
+        }
+        self.cycle_extra.store(0, Ordering::Release);
+        self.adaptive_reserve.store(0, Ordering::Release);
+        self.stable_frames.store(0, Ordering::Release);
+        self.primed.store(self.reserve_frames == 0, Ordering::Release);
+        self.spatial_pass.store(SpatialPass::Quiet.as_u8(), Ordering::Release);
+    }
+
+    fn clear(&self) {
+        self.clearing.store(true, Ordering::SeqCst);
+        let mut spins = 0u32;
+        while self.readers_active.load(Ordering::SeqCst) != 0 && spins < 256 {
+            std::hint::spin_loop();
+            spins += 1;
+        }
+        let deferred = self.readers_active.load(Ordering::SeqCst) != 0;
+        self.reset_after_clear(deferred);
+        self.clearing.store(false, Ordering::SeqCst);
+    }
+}
+
+pub struct PcmRing {
+    core: Arc<RingCore>,
+    period_frames: usize,
 }
 
 impl PcmRing {
@@ -257,164 +610,145 @@ impl PcmRing {
 
     /// A ring for `capacity_frames` the title sees, with `reserve_frames` more kept beneath them.
     pub fn with_reserve(capacity_frames: usize, channels: usize, reserve_frames: usize) -> Self {
-        let cap = (capacity_frames + reserve_frames).max(1);
+        let physical = (capacity_frames + reserve_frames).max(1);
+        let buffer_frames = physical - reserve_frames;
+        Self::build(buffer_frames, channels, reserve_frames, 0, physical, 0)
+    }
+
+    fn build(
+        buffer_frames: usize,
+        channels: usize,
+        reserve_frames: usize,
+        period_frames: usize,
+        physical_frames: usize,
+        max_extra_reserve: usize,
+    ) -> Self {
         let ch = channels.max(1);
         Self {
-            data: vec![0.0; cap * ch],
-            channels: ch,
-            buffer_frames: cap - reserve_frames,
-            period_frames: 0,
-            cycle_extra: 0,
-            read_frame: 0,
-            write_frame: 0,
-            len_frames: 0,
-            total_written: 0,
-            total_read: 0,
-            underruns: 0,
-            reserve_frames,
-            primed: reserve_frames == 0,
-            spatial_pass: SpatialPass::Quiet,
+            core: Arc::new(RingCore::new(
+                buffer_frames,
+                ch,
+                reserve_frames,
+                period_frames,
+                physical_frames,
+                max_extra_reserve,
+            )),
+            period_frames,
         }
     }
 
     fn for_sink(spec: AudioSpec, native: bool) -> Self {
-        let mut ring = Self::with_reserve(
-            spec.buffer_frames as usize,
-            spec.channels as usize,
-            spec.reserve_frames as usize,
-        );
-        if native && ring.reserve_frames > 0 {
-            ring.period_frames = spec.period_frames as usize;
-            let frames = pw_native::SCRATCH_FRAMES + ring.period_frames + ring.reserve_frames;
-            ring.data.resize(ring.data.len().max(frames * ring.channels), 0.0);
+        let reserve = spec.reserve_frames as usize;
+        let base_physical = (spec.buffer_frames as usize + reserve).max(1);
+        let buffer_frames = base_physical - reserve;
+        let period = if reserve > 0 { spec.period_frames as usize } else { 0 };
+        let max_extra_reserve = reserve.saturating_mul(ADAPTIVE_EXTRA_FACTOR);
+        let mut physical_frames = base_physical.max(buffer_frames + reserve + max_extra_reserve);
+        if native && reserve > 0 {
+            physical_frames =
+                physical_frames.max(pw_native::SCRATCH_FRAMES + period + reserve);
         }
-        ring
+        Self::build(
+            buffer_frames,
+            spec.channels as usize,
+            reserve,
+            period,
+            physical_frames,
+            max_extra_reserve,
+        )
     }
 
-    fn read_cycle(&mut self, dst: &mut [f32]) -> usize {
-        if self.period_frames > 0 {
-            let frames = dst.len() / self.channels;
-            self.cycle_extra = (frames + self.period_frames).saturating_sub(self.buffer_frames);
-        }
-        self.read_frames(dst)
+    fn shared(&self) -> Arc<RingCore> {
+        Arc::clone(&self.core)
     }
 
     /// The frames queued as the title sees them: those above the reserve.
     pub fn padding_frames(&self) -> usize {
-        self.len_frames
-            .saturating_sub(self.reserve_frames + self.cycle_extra)
-            .min(self.buffer_frames)
+        self.core.padding_frames()
     }
 
     /// The room as the title sees it: its buffer less [`Self::padding_frames`]. Never more than the
     /// ring's own room, since the reserve's frames are held beneath the title's.
     pub fn visible_write_frames(&self) -> usize {
-        self.buffer_frames - self.padding_frames()
+        self.core.visible_write_frames()
     }
 
     fn queue_limit(&self) -> usize {
-        self.buffer_frames + self.reserve_frames + self.cycle_extra
+        self.core.queue_limit()
     }
 
     pub fn capacity_frames(&self) -> usize {
-        self.data.len() / self.channels
+        self.core.physical_frames
     }
 
     pub fn available_read_frames(&self) -> usize {
-        self.len_frames
+        self.core.queued_frames()
     }
 
     pub fn available_write_frames(&self) -> usize {
-        self.capacity_frames() - self.len_frames
+        self.core.available_write_frames()
     }
 
     pub fn frames_written(&self) -> u64 {
-        self.total_written
+        self.core.write_pos.load(Ordering::Acquire)
     }
 
     pub fn frames_read(&self) -> u64 {
-        self.total_read
+        self.core.total_read.load(Ordering::Acquire)
     }
 
     pub fn underruns(&self) -> u64 {
-        self.underruns
+        self.core.underruns.load(Ordering::Acquire)
+    }
+
+    fn adaptive_reserve_frames(&self) -> usize {
+        self.core.adaptive_reserve()
+    }
+
+    fn primed(&self) -> bool {
+        self.core.primed()
+    }
+
+    fn spatial_pass(&self) -> SpatialPass {
+        self.core.spatial_pass()
     }
 
     pub fn clear(&mut self) {
-        self.read_frame = 0;
-        self.write_frame = 0;
-        self.len_frames = 0;
-        self.cycle_extra = 0;
-        self.primed = self.reserve_frames == 0;
-        self.spatial_pass = SpatialPass::Quiet;
+        self.core.clear();
     }
 
-    fn spans(&self, at: usize, frames: usize) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
-        let first = frames.min(self.capacity_frames() - at);
-        let ch = self.channels;
-        (at * ch..(at + first) * ch, 0..(frames - first) * ch)
+    fn reset_native_state(&mut self) {
+        self.core.cycle_extra.store(0, Ordering::Release);
+        self.core
+            .spatial_pass
+            .store(SpatialPass::Quiet.as_u8(), Ordering::Release);
     }
 
     fn spatial_periods(&mut self, silent: bool) -> usize {
         if !silent {
-            self.spatial_pass = SpatialPass::Audible;
+            self.core.spatial_pass.store(SpatialPass::Audible.as_u8(), Ordering::Release);
             return 1;
         }
-        if self.spatial_pass == SpatialPass::Audible
-            && self.primed
-            && self.len_frames >= self.period_frames
+        if self.spatial_pass() == SpatialPass::Audible
+            && self.primed()
+            && self.available_read_frames() >= self.period_frames
             && self.visible_write_frames() >= 2 * self.period_frames
+            && self.queue_limit().saturating_sub(self.available_read_frames()) >= 2 * self.period_frames
         {
-            self.spatial_pass = SpatialPass::PendingSilence;
+            self.core.spatial_pass.store(SpatialPass::PendingSilence.as_u8(), Ordering::Release);
             return 0;
         }
-        let pending = self.spatial_pass == SpatialPass::PendingSilence;
-        self.spatial_pass = SpatialPass::Quiet;
+        let pending = self.spatial_pass() == SpatialPass::PendingSilence;
+        self.core.spatial_pass.store(SpatialPass::Quiet.as_u8(), Ordering::Release);
         if pending { 2 } else { 1 }
     }
 
     pub fn write_frames(&mut self, samples: &[f32]) -> usize {
-        let incoming = samples.len() / self.channels;
-        let to_write = incoming.min(self.available_write_frames());
-        if to_write == 0 {
-            return 0;
-        }
-        let (first, second) = self.spans(self.write_frame, to_write);
-        let (head, tail) = samples[..to_write * self.channels].split_at(first.len());
-        self.data[first].copy_from_slice(head);
-        self.data[second].copy_from_slice(tail);
-        self.write_frame = (self.write_frame + to_write) % self.capacity_frames();
-        self.len_frames += to_write;
-        self.total_written += to_write as u64;
-        to_write
+        self.core.write_frames(samples)
     }
 
     pub fn read_frames(&mut self, dst: &mut [f32]) -> usize {
-        let want = dst.len() / self.channels;
-        let ch = self.channels;
-        if !self.primed {
-            if self.len_frames < self.reserve_frames {
-                // Filling the reserve: silence, not an underrun.
-                dst[..want * ch].fill(0.0);
-                return 0;
-            }
-            self.primed = true;
-        }
-        let to_read = want.min(self.len_frames);
-        if to_read > 0 {
-            let (first, second) = self.spans(self.read_frame, to_read);
-            let (head, tail) = dst[..to_read * ch].split_at_mut(first.len());
-            head.copy_from_slice(&self.data[first]);
-            tail.copy_from_slice(&self.data[second]);
-            self.read_frame = (self.read_frame + to_read) % self.capacity_frames();
-            self.len_frames -= to_read;
-            self.total_read += to_read as u64;
-        }
-        if to_read < want {
-            dst[to_read * ch..want * ch].fill(0.0);
-            self.underruns += 1;
-        }
-        to_read
+        self.core.read_frames(dst, 0)
     }
 }
 
@@ -422,6 +756,10 @@ impl PcmRing {
 /// only a few ms queued ahead of the device; a write a few ms late was a gap (a crackle) before, and in
 /// a busy scene its mixing runs a few periods behind for a while, which 25 ms did not cover.
 const RESERVE_MS: u32 = 40;
+
+/// Headroom above the steady-state reserve that the adaptive cushion may grow into after
+/// underruns, in multiples of the base reserve (so the default stays at `RESERVE_MS`).
+const ADAPTIVE_EXTRA_FACTOR: usize = 2;
 
 pub(crate) fn reserve_frames(sample_rate: u32) -> usize {
     (u64::from(sample_rate) * u64::from(RESERVE_MS) / 1000) as usize
@@ -1009,6 +1347,8 @@ pub(super) struct SharedState {
     source: &'static str,
     opened_at: Instant,
     ring: Mutex<PcmRing>,
+    /// The lock-free consumer side of `ring`, read by PipeWire's realtime callback without locking.
+    rt_ring: Arc<RingCore>,
     ctrl_lock: Mutex<CtrlState>,
     ctrl_cv: Condvar,
     /// Mirrors `ctrl_lock.running && !paused` for the period wakes and native mixer, which do not take `ctrl_lock`.
@@ -1355,11 +1695,14 @@ impl AudioSink {
     ) -> Result<Self, SinkError> {
         let id = NEXT_SINK_ID.fetch_add(1, Ordering::Relaxed);
         let opened_at = Instant::now();
+        let ring = PcmRing::for_sink(spec, want_native);
+        let rt_ring = ring.shared();
         let shared = Arc::new(SharedState {
             id,
             source,
             opened_at,
-            ring: Mutex::new(PcmRing::for_sink(spec, want_native)),
+            ring: Mutex::new(ring),
+            rt_ring,
             ctrl_lock: Mutex::new(CtrlState {
                 running: false,
                 shutdown: false,
@@ -1467,11 +1810,7 @@ impl AudioSink {
                         drop(ctrl);
                         let lost = lock(&thread_native).take();
                         drop(lost);
-                        {
-                            let mut ring = lock(&thread_shared.ring);
-                            ring.cycle_extra = 0;
-                            ring.spatial_pass = SpatialPass::Quiet;
-                        }
+                        lock(&thread_shared.ring).reset_native_state();
                         next_reopen = Some(Instant::now());
                         *lock(&thread_shared.backend_kind) = SinkBackend::Null;
                         backend.flush();
@@ -1632,6 +1971,10 @@ impl AudioSink {
             .store(ctrl.running && !paused, Ordering::SeqCst);
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.shared.paused.load(Ordering::Acquire)
+    }
+
     /// Clears unread frames from the ring buffer without stopping playback.
     pub fn flush(&self) {
         lock(&self.shared.ring).clear();
@@ -1678,8 +2021,8 @@ impl AudioSink {
         let refill = spatial
             && !native
             && written > 0
-            && ring.primed
-            && ring.len_frames < ring.reserve_frames;
+            && ring.primed()
+            && ring.available_read_frames() < self.spec.reserve_frames as usize;
         drop(ring);
         if refill {
             self.shared.call_back();
@@ -1771,3 +2114,447 @@ impl Drop for AudioSink {
 }
 
 pub(crate) mod pw_native;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pcm_conversion_and_clamping() {
+        assert_eq!(f32_to_i16(0.0), 0);
+        assert_eq!(f32_to_i16(1.0), i16::MAX);
+        assert_eq!(f32_to_i16(2.5), i16::MAX);
+        assert_eq!(f32_to_i16(-1.0), i16::MIN);
+        assert_eq!(f32_to_i16(-3.0), i16::MIN);
+        assert_eq!(f32_to_i16(f32::NAN), 0);
+        assert_eq!(f32_to_i16(f32::INFINITY), 0);
+
+        let src_i16 = [-32768i16, -16384, 0, 16384, 32767];
+        let mut f32_buf = [0.0f32; 5];
+        convert_i16_to_f32(&src_i16, &mut f32_buf);
+        assert!((f32_buf[0] - (-1.0)).abs() < 1e-6);
+        assert!((f32_buf[1] - (-0.5)).abs() < 1e-6);
+        assert_eq!(f32_buf[2], 0.0);
+        assert!((f32_buf[3] - 0.5).abs() < 1e-6);
+        assert!(f32_buf[4] > 0.9999);
+
+        let mut roundtrip = [0i16; 5];
+        convert_f32_to_i16(&f32_buf, &mut roundtrip);
+        assert_eq!(roundtrip[0], i16::MIN);
+        assert_eq!(roundtrip[2], 0);
+        assert!((roundtrip[3] - 16384).abs() <= 1);
+        assert!((roundtrip[4] - 32767).abs() <= 1);
+    }
+
+    #[test]
+    fn channel_remapping_mono_stereo_surround() {
+        let mono = [0.25f32, -0.75];
+        let mut stereo = [0.0f32; 4];
+        assert_eq!(remap_channels_f32(&mono, 1, &mut stereo, 2), 2);
+        assert_eq!(stereo, [0.25, 0.25, -0.75, -0.75]);
+
+        let mut back_mono = [0.0f32; 2];
+        assert_eq!(remap_channels_f32(&[0.2, 0.6, -0.4, 0.4], 2, &mut back_mono, 1), 2);
+        assert!((back_mono[0] - 0.4).abs() < 1e-6);
+        assert!(back_mono[1].abs() < 1e-6);
+
+        let surround_51 = [0.2f32, 0.3, 0.4, 0.9, 0.1, 0.2];
+        let mut downmix = [0.0f32; 2];
+        assert_eq!(remap_channels_f32(&surround_51, 6, &mut downmix, 2), 1);
+        let expected_l = 0.2 + std::f32::consts::FRAC_1_SQRT_2 * (0.4 + 0.1);
+        let expected_r = 0.3 + std::f32::consts::FRAC_1_SQRT_2 * (0.4 + 0.2);
+        assert!((downmix[0] - expected_l).abs() < 1e-6);
+        assert!((downmix[1] - expected_r).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_reserve_plays_through_a_late_write() {
+        // 1 channel: a buffer of 4 the title sees, 3 more kept beneath it.
+        let mut ring = PcmRing::with_reserve(4, 1, 3);
+        assert_eq!(ring.available_write_frames(), 7);
+        assert_eq!(ring.visible_write_frames(), 4);
+        // Filling the reserve: the title sees nothing queued, playback is silence, no underrun.
+        assert_eq!(ring.write_frames(&[1.0, 2.0]), 2);
+        assert_eq!(ring.padding_frames(), 0);
+        let mut out = [9.0; 2];
+        assert_eq!(ring.read_frames(&mut out), 0);
+        assert_eq!(out, [0.0, 0.0]);
+        assert_eq!(ring.underruns(), 0);
+        // The title writes on (it sees an empty queue); the reserve is reached and playback starts.
+        assert_eq!(ring.write_frames(&[3.0, 4.0, 5.0]), 3);
+        assert_eq!(ring.padding_frames(), 2);
+        assert_eq!(ring.visible_write_frames(), 2);
+        assert_eq!(ring.read_frames(&mut out), 2);
+        assert_eq!(out, [1.0, 2.0]);
+        // A late write: the device takes two more frames from the reserve with no gap.
+        assert_eq!(ring.read_frames(&mut out), 2);
+        assert_eq!(out, [3.0, 4.0]);
+        assert_eq!(ring.underruns(), 0);
+        // Running dry counts once; the next write plays at once, with no wait for the reserve.
+        assert_eq!(ring.read_frames(&mut out), 1);
+        assert_eq!(ring.underruns(), 1);
+        assert_eq!(ring.padding_frames(), 0);
+        assert_eq!(ring.visible_write_frames(), 4);
+        assert_eq!(ring.write_frames(&[6.0, 7.0]), 2);
+        assert_eq!(ring.read_frames(&mut out), 2);
+        assert_eq!(out, [6.0, 7.0]);
+        assert_eq!(ring.underruns(), 1);
+        // Clearing (a stopped stream started again) waits for the reserve once more.
+        ring.clear();
+        assert_eq!(ring.write_frames(&[8.0, 9.0]), 2);
+        assert_eq!(ring.read_frames(&mut out), 0);
+    }
+
+    #[test]
+    fn ring_buffer_wraps_and_tracks_underruns() {
+        let mut ring = PcmRing::new(4, 2);
+        assert_eq!(ring.available_write_frames(), 4);
+        assert_eq!(ring.available_read_frames(), 0);
+
+        let w = ring.write_frames(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(w, 3);
+        assert_eq!(ring.available_read_frames(), 3);
+        assert_eq!(ring.available_write_frames(), 1);
+
+        let mut out = [0.0f32; 4];
+        assert_eq!(ring.read_frames(&mut out), 2);
+        assert_eq!(out, [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(ring.underruns(), 0);
+
+        let w2 = ring.write_frames(&[7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 99.0, 99.0]);
+        assert_eq!(w2, 3);
+        assert_eq!(ring.available_read_frames(), 4);
+
+        let mut all = [0.0f32; 8];
+        assert_eq!(ring.read_frames(&mut all), 4);
+        assert_eq!(all, [5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]);
+
+        let mut empty = [1.0f32; 4];
+        assert_eq!(ring.read_frames(&mut empty), 0);
+        assert_eq!(empty, [0.0; 4]);
+        assert_eq!(ring.underruns(), 1);
+    }
+
+    #[test]
+    fn stream_sink_reports_accepted_samples_and_queued_frames() {
+        use pengvin_runtime::mods::audio::StreamSink;
+
+        for (rate, channels, gain) in [
+            (7_999, 2, 1.0_f32),
+            (192_001, 2, 1.0),
+            (48_000, 0, 1.0),
+            (48_000, 3, 1.0),
+            (48_000, 2, f32::NAN),
+        ] {
+            assert!(open_mod_stream(rate, channels, gain).is_none());
+        }
+
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+            channel_mask: super::super::speakers::STEREO,
+            format: SampleFormat::F32,
+            period_frames: 2,
+            buffer_frames: 3,
+            reserve_frames: 0,
+        };
+        let sink = AudioSink::open_with_backend(spec, SinkBackend::Null).unwrap();
+        assert_eq!(
+            StreamSink::write(&sink, &[0.25, -0.25, 0.5, -0.5, 0.75, -0.75, 1.0, -1.0]),
+            6
+        );
+        assert_eq!(StreamSink::queued_frames(&sink), 3);
+        StreamSink::volume(&sink, 0.5);
+        assert_eq!(sink.volume(), 0.5);
+    }
+
+    #[test]
+    fn pause_preserves_ring_while_rendering_silence_and_flush_clears_to_idle() {
+        use std::sync::mpsc;
+        use pengvin_runtime::mods::audio::{Clip, StreamSink};
+
+        struct GatedBackend {
+            tx: mpsc::Sender<Vec<f32>>,
+            gate: mpsc::Receiver<()>,
+        }
+        impl AudioBackend for GatedBackend {
+            fn kind(&self) -> SinkBackend {
+                SinkBackend::Null
+            }
+            fn write_period(&mut self, samples: &[f32], frames: usize) -> Result<(), String> {
+                let _ = self.tx.send(samples[..frames * 2].to_vec());
+                let _ = self.gate.recv();
+                Ok(())
+            }
+            fn flush(&mut self) {}
+        }
+
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+            channel_mask: super::super::speakers::STEREO,
+            format: SampleFormat::F32,
+            period_frames: 2,
+            buffer_frames: 8,
+            reserve_frames: 0,
+        };
+        let (out_tx, out_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let sink = AudioSink::from_backend(
+            spec,
+            || {
+                Ok(Box::new(GatedBackend {
+                    tx: out_tx,
+                    gate: gate_rx,
+                }))
+            },
+            None,
+            false,
+            "test-pause-flush",
+        )
+        .unwrap();
+
+        assert!(sink.is_idle());
+        assert!(Clip::is_idle(&sink));
+
+        // Queue 4 stereo frames (2 periods).
+        let pcm = [0.5_f32, -0.5, 0.25, -0.25, 0.75, -0.75, 0.1, -0.1];
+        assert_eq!(StreamSink::write(&sink, &pcm), 8);
+        assert!(!sink.is_idle());
+        assert!(!Clip::is_idle(&sink));
+        assert_eq!(StreamSink::queued_frames(&sink), 4);
+
+        // Pause before starting: worker renders silence and preserves all 4 queued frames.
+        StreamSink::set_paused(&sink, true);
+        assert!(sink.is_paused());
+        sink.start();
+        let paused_period = out_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(paused_period, vec![0.0; 4]);
+        assert_eq!(StreamSink::queued_frames(&sink), 4);
+        assert!(!sink.is_idle());
+
+        // Resume: worker drains the first 2 frames intact.
+        StreamSink::set_paused(&sink, false);
+        assert!(!sink.is_paused());
+        gate_tx.send(()).unwrap();
+        let resumed_period = out_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(resumed_period, vec![0.5, -0.5, 0.25, -0.25]);
+        assert_eq!(StreamSink::queued_frames(&sink), 2);
+
+        // Flush clears remaining unread frames cleanly without stopping the sink.
+        StreamSink::flush(&sink);
+        assert_eq!(StreamSink::queued_frames(&sink), 0);
+        assert!(sink.is_idle());
+        assert!(Clip::is_idle(&sink));
+
+        // Next period renders silence after flush, then dropping unblocks gate cleanly.
+        gate_tx.send(()).unwrap();
+        let flushed_period = out_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(flushed_period, vec![0.0; 4]);
+        sink.stop();
+        drop(gate_tx);
+    }
+
+    #[test]
+    fn spatial_silence_writes_cap_at_queue_limit() {
+        let mut spec = AudioSpec::default();
+        spec.period_frames = 10;
+        spec.buffer_frames = 20;
+        spec.reserve_frames = 10;
+        let mut ring = PcmRing::for_sink(spec, true);
+        // priming: one period read with the reserve filled makes the ring primed.
+        let reserve_pcm = vec![0.0_f32; 10 * 2];
+        assert_eq!(ring.write_frames(&reserve_pcm), 10);
+        let mut out = [0.0_f32; 10 * 2];
+        assert_eq!(ring.read_frames(&mut out), 10);
+        assert!(ring.primed());
+        // Fill back to one period and mark the spatial stream audible, then quiet: it asks for a
+        // double silence write when there is room for two periods inside the queue limit.
+        assert_eq!(ring.write_frames(&reserve_pcm), 10);
+        assert_eq!(ring.spatial_periods(false), 1);
+        assert_eq!(ring.spatial_periods(true), 0, "one silent period is withheld first");
+        assert_eq!(ring.spatial_periods(true), 2, "then two silence periods are written");
+        let period_pcm = vec![0.25_f32; 10 * 2];
+        let limit = ring.queue_limit();
+        for _ in 0..2 {
+            assert_eq!(ring.write_frames(&period_pcm), 10);
+        }
+        assert_eq!(ring.available_read_frames(), limit.min(30));
+        // The oversized native backing store must stay inaccessible: more silence cannot push the
+        // queue past the limit into hidden extra latency.
+        assert_eq!(ring.write_frames(&period_pcm), 0);
+        assert_eq!(ring.available_read_frames(), 30);
+        assert_eq!(ring.padding_frames(), 20);
+        assert_eq!(ring.visible_write_frames(), 0);
+        assert!(ring.capacity_frames() > limit, "native ring keeps scratch headroom");
+    }
+
+    #[test]
+    fn producer_freeze_recovers_and_adaptive_cushion_grows_and_decays() {
+        const PERIOD: usize = 480;
+        const CH: usize = 1;
+        const RATE: u32 = 48_000;
+        let spec = AudioSpec {
+            sample_rate: RATE,
+            channels: CH as u16,
+            channel_mask: 0x4,
+            format: SampleFormat::F32,
+            period_frames: PERIOD as u32,
+            buffer_frames: PERIOD as u32 * 4,
+            reserve_frames: reserve_frames(RATE) as u32,
+        };
+        let mut ring = PcmRing::for_sink(spec, true);
+        let core = ring.shared();
+        let mut next_period = 0u32;
+        let mut out = vec![0.0_f32; PERIOD * CH];
+        let mut played = 0u32;
+
+        let fill_visible = |ring: &mut PcmRing, next: &mut u32| {
+            let mut filled = 0;
+            while ring.visible_write_frames() >= PERIOD {
+                let pcm = vec![*next as f32; PERIOD * CH];
+                let written = ring.write_frames(&pcm);
+                assert_eq!(written, PERIOD, "visible room must accept a whole period");
+                filled += written;
+                *next += 1;
+            }
+            filled
+        };
+
+        // Warm up to the steady-state cushion (40 ms buffer + 40 ms reserve = 80 ms).
+        for _ in 0..16 {
+            fill_visible(&mut ring, &mut next_period);
+            let read = core.read_frames(&mut out, PERIOD);
+            assert_eq!(read, PERIOD);
+            assert_eq!(out[0], played as f32);
+            assert_eq!(out[PERIOD - 1], played as f32);
+            played += 1;
+        }
+        assert_eq!(core.underruns(), 0);
+        assert_eq!(ring.adaptive_reserve_frames(), 0);
+
+        for stall_ms in [20u64, 40, 80, 120] {
+            // Reset to a fresh warm ring for each stall length so the measurement is independent.
+            ring = PcmRing::for_sink(spec, true);
+            let core = ring.shared();
+            next_period = 0;
+            played = 0;
+            for _ in 0..16 {
+                fill_visible(&mut ring, &mut next_period);
+                let read = core.read_frames(&mut out, PERIOD);
+                assert_eq!(read, PERIOD);
+                played += 1;
+            }
+            fill_visible(&mut ring, &mut next_period);
+            let before_underruns = core.underruns();
+            let stall_ticks = (stall_ms / 10) as usize;
+            for _ in 0..stall_ticks {
+                let read = core.read_frames(&mut out, PERIOD);
+                if read == PERIOD {
+                    assert_eq!(out[0], played as f32);
+                    played += 1;
+                } else {
+                    assert!(read < PERIOD);
+                }
+            }
+            let stall_underruns = core.underruns() - before_underruns;
+            if stall_ms <= 80 {
+                assert_eq!(stall_underruns, 0, "{stall_ms} ms stall fits the 80 ms cushion");
+            } else {
+                assert!(stall_underruns > 0, "120 ms stall must underrun the 80 ms cushion");
+                assert!(core.adaptive_reserve() > 0, "underrun expands the adaptive cushion");
+            }
+
+            // Producer resumes and refills the visible window; playback recovers without gaps and
+            // the adaptive cushion decays back once stable.
+            fill_visible(&mut ring, &mut next_period);
+            let after_stall = core.underruns();
+            let recovered_first = next_period;
+            for tick in 0..200 {
+                fill_visible(&mut ring, &mut next_period);
+                let read = core.read_frames(&mut out, PERIOD);
+                assert_eq!(read, PERIOD, "{stall_ms} ms stall recovery tick {tick}: no gap");
+                assert!(out[0].is_finite());
+            }
+            assert_eq!(core.underruns(), after_stall, "{stall_ms} ms stall: steady after recovery");
+            assert!(next_period > recovered_first, "{stall_ms} ms stall: producer kept playing");
+            assert_eq!(
+                core.adaptive_reserve(),
+                0,
+                "{stall_ms} ms stall: adaptive cushion decays back to the default reserve"
+            );
+        }
+    }
+
+    #[test]
+    fn lock_free_spsc_stress_has_no_silent_holes_or_reordered_frames() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        const CH: usize = 2;
+        const CAPACITY: usize = 8192;
+        const CHUNK: usize = 480;
+        const PREFILL: usize = 4800;
+        const TOTAL: usize = 120_000;
+        let mut ring = PcmRing::new(CAPACITY, CH);
+        let core = ring.shared();
+        let mut prefill = Vec::with_capacity(PREFILL * CH);
+        for frame in 0..PREFILL {
+            let value = (frame + 1) as f32;
+            prefill.push(value);
+            prefill.push(-value);
+        }
+        assert_eq!(ring.write_frames(&prefill), PREFILL);
+
+        let failed = Arc::new(AtomicBool::new(false));
+        let consumer_failed = Arc::clone(&failed);
+        let consumer_core = Arc::clone(&core);
+        let consumer = thread::spawn(move || {
+            let mut expected = 0usize;
+            let mut out = vec![0.0_f32; CHUNK * CH];
+            while expected < TOTAL {
+                let want = CHUNK.min(TOTAL - expected);
+                // Wait for enough published frames, as a real player with data available would.
+                while consumer_core.queued_frames() < want {
+                    thread::yield_now();
+                }
+                let read = consumer_core.read_frames(&mut out[..want * CH], 0);
+                if read != want {
+                    consumer_failed.store(true, AtomicOrdering::SeqCst);
+                    return;
+                }
+                for (offset, frame) in out[..want * CH].chunks_exact(CH).enumerate() {
+                    let index = expected + offset;
+                    let value = (index + 1) as f32;
+                    if frame[0] != value || frame[1] != -value {
+                        consumer_failed.store(true, AtomicOrdering::SeqCst);
+                        return;
+                    }
+                }
+                expected += want;
+            }
+        });
+
+        let producer = thread::spawn(move || {
+            let mut frame = PREFILL;
+            while frame < TOTAL {
+                let count = CHUNK.min(TOTAL - frame);
+                let mut pcm = Vec::with_capacity(count * CH);
+                for i in 0..count {
+                    let value = (frame + i + 1) as f32;
+                    pcm.push(value);
+                    pcm.push(-value);
+                }
+                let written = ring.write_frames(&pcm);
+                if written == 0 {
+                    std::hint::spin_loop();
+                }
+                frame += written;
+            }
+        });
+        producer.join().unwrap();
+        consumer.join().unwrap();
+        assert!(!failed.load(AtomicOrdering::SeqCst), "overtaken or torn frame detected");
+        assert_eq!(core.underruns(), 0, "no silent underruns in the lock-free path");
+        assert_eq!(core.total_read.load(Ordering::Acquire), TOTAL as u64);
+    }
+}

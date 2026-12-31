@@ -127,6 +127,14 @@ macro_rules! warn_once {
     }};
 }
 
+/// Zero-overhead title-address-space guard for raw GPU destination writes in this module.
+/// Delegates to the shared window check so sign-extended / bit-47-set destinations are skipped
+/// before any raw CPG write or copy is recorded.
+#[inline]
+fn raw_destination_in_title_space(dst: u64, len: u64) -> bool {
+    commands::title_destination_in_space(dst, len)
+}
+
 pub(crate) mod a8_copy;
 pub mod aside;
 pub(crate) mod boxes;
@@ -619,6 +627,98 @@ impl BoundAttachment {
             layerCount: self.layer_count.max(1),
         }
     }
+}
+
+fn native_image_handle_eq(a: &NativeImageHandle, b: &NativeImageHandle) -> bool {
+    a.image == b.image
+        && a.format == b.format
+        && a.width == b.width
+        && a.height == b.height
+        && a.depth == b.depth
+        && a.mip_levels == b.mip_levels
+        && a.array_layers == b.array_layers
+        && a.samples == b.samples
+        && a.dimension == b.dimension
+}
+
+fn opt_native_image_handle_eq(a: Option<&NativeImageHandle>, b: Option<&NativeImageHandle>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => native_image_handle_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn packed4_target_eq(a: &textures::Packed4Target, b: &textures::Packed4Target) -> bool {
+    native_image_handle_eq(&a.proxy, &b.proxy)
+        && a.view == b.view
+        && a.format == b.format
+        && a.scratch == b.scratch
+        && a.scratch_va == b.scratch_va
+        && a.packed_at == b.packed_at
+}
+
+fn opt_packed4_target_eq(a: Option<&textures::Packed4Target>, b: Option<&textures::Packed4Target>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => packed4_target_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+impl PartialEq for BoundAttachment {
+    fn eq(&self, other: &Self) -> bool {
+        self.va == other.va
+            && opt_native_image_handle_eq(self.native.as_ref(), other.native.as_ref())
+            && self.view == other.view
+            && self.width == other.width
+            && self.height == other.height
+            && self.dxgi_format == other.dxgi_format
+            && self.format == other.format
+            && self.mip == other.mip
+            && self.first_layer == other.first_layer
+            && self.layer_count == other.layer_count
+            && opt_native_image_handle_eq(self.twin.as_ref(), other.twin.as_ref())
+            && opt_native_image_handle_eq(self.stencil_twin.as_ref(), other.stencil_twin.as_ref())
+            && self.shared_shadow == other.shared_shadow
+            && self.tested_in_twin == other.tested_in_twin
+            && opt_packed4_target_eq(self.packed4.as_ref(), other.packed4.as_ref())
+    }
+}
+
+impl Eq for BoundAttachment {}
+
+fn identical_render_targets(
+    current_rtvs: &[Option<BoundAttachment>; 8],
+    current_count: usize,
+    current_dsv: Option<BoundAttachment>,
+    next_rtvs: &[Option<BoundAttachment>; 8],
+    next_count: usize,
+    next_dsv: Option<BoundAttachment>,
+) -> bool {
+    current_count == next_count && current_rtvs == next_rtvs && current_dsv == next_dsv
+}
+
+/// Raw inputs of `OMSetRenderTargets` plus every generation whose bump can change what they resolve to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RtvDsvCacheKey {
+    rtv_handles: [u64; 8],
+    count: usize,
+    dsv_handle: u64,
+    view_gen: u64,
+    store_gen: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RtvDsvCache {
+    key: RtvDsvCacheKey,
+    rtvs: [Option<BoundAttachment>; 8],
+    dsv: Option<BoundAttachment>,
+    has_rtv: bool,
+}
+
+fn rtv_dsv_cache_lookup(cache: Option<&RtvDsvCache>, key: &RtvDsvCacheKey) -> Option<RtvDsvCache> {
+    cache.filter(|c| c.key == *key).copied()
 }
 
 fn drawn_targets(rtvs: &[Option<BoundAttachment>], dsv: Option<BoundAttachment>) -> impl Iterator<Item = BoundAttachment> {
@@ -1693,6 +1793,7 @@ pub(crate) struct CommandList {
     rtv_count: usize,
     dsv: Option<BoundAttachment>,
     has_rtv: bool,
+    rtv_dsv_cache: Option<RtvDsvCache>,
     targets_dirty_cleared: bool,
 
     viewports: [VkViewport; 16],
@@ -2360,6 +2461,7 @@ impl CommandList {
         self.rtv_count = 0;
         self.dsv = None;
         self.has_rtv = false;
+        self.rtv_dsv_cache = None;
         self.targets_dirty_cleared = false;
         self.targets = pipeline::Targets::default();
         self.viewport_count = 0;
@@ -4798,6 +4900,18 @@ impl CommandList {
         if dst == 0 || src == 0 || bytes == 0 || self.cmd == 0 {
             return;
         }
+        if !raw_destination_in_title_space(dst, bytes) {
+            warn_once!(format!(
+                "skipping raw copy destination outside title memory: dst={dst:#x} len={bytes:#x} op=copy_memory"
+            ));
+            return;
+        }
+        if !raw_destination_in_title_space(src, bytes) {
+            warn_once!(format!(
+                "skipping raw copy source outside title memory: src={src:#x} len={bytes:#x} op=copy_memory"
+            ));
+            return;
+        }
         #[cfg(feature = "frame-work")]
         self.work(|| Input::Copy { src, dst, bytes });
         #[cfg(feature = "frame-work")]
@@ -4833,6 +4947,14 @@ impl CommandList {
         if dst == 0 || bytes < 4 || self.cmd == 0 || pattern.is_empty() {
             return;
         }
+        let unit = 4 * pattern.len() as u64;
+        let write_bytes = bytes / unit * unit;
+        if !raw_destination_in_title_space(dst, write_bytes) {
+            warn_once!(format!(
+                "skipping raw fill destination outside title memory: dst={dst:#x} len={write_bytes:#x} op=fill_memory"
+            ));
+            return;
+        }
         crate::um::used("a fill's destination", dst, bytes);
         crate::um::reach("a fill's destination", dst, bytes);
         let Some(vk) = self.outside_pass() else {
@@ -4841,8 +4963,7 @@ impl CommandList {
         self.stray();
         let cmd = self.cmd;
         self.own_site(InternalSite::FillMemory);
-        let unit = 4 * pattern.len() as u64;
-        let bytes = bytes / unit * unit;
+        let bytes = write_bytes;
         super::pass_time::about(|| sized(bytes));
         if pattern.iter().all(|&w| w == pattern[0]) {
             let range = VkDeviceAddressRange { address: to_gpu_va(dst), size: bytes };
@@ -4886,6 +5007,13 @@ impl CommandList {
 
     fn write_marker_after(&mut self, dst: u64, values: &[u32], stage: u64) {
         if dst == 0 {
+            return;
+        }
+        let len = 4 * values.len() as u64;
+        if !raw_destination_in_title_space(dst, len) {
+            warn_once!(format!(
+                "skipping raw marker write outside title memory: dst={dst:#x} len={len:#x} op=write_marker"
+            ));
             return;
         }
         if self.cmd == 0 {
@@ -5346,6 +5474,7 @@ impl CommandList {
             rtv_count: 0,
             dsv: None,
             has_rtv: false,
+            rtv_dsv_cache: None,
             targets_dirty_cleared: false,
             viewports: [VkViewport::default(); 16],
             viewport_count: 0,
@@ -5926,30 +6055,79 @@ fn screen_id(va: u64, mip: u32, layer: u32) -> u64 {
 extern "win64" fn targets(this: This, count: u32, rtv_handles: *const u64, single_range: u32, dsv_handle: *const u64) {
     let l = list(this);
     screen_finished(l);
-    l.pause_rendering_keep_clears();
-    l.rtvs = [None; 8];
     let n = (count as usize).min(8);
-    l.rtv_count = n;
-    let mut has_rtv = false;
+    let mut raw_rtv_handles = [0u64; 8];
     if !rtv_handles.is_null() && n > 0 {
-        let base = unsafe { *rtv_handles };
-        for (k, rtv) in l.rtvs[..n].iter_mut().enumerate() {
-            let handle = if single_range != 0 {
-                base.wrapping_add((k as u64) * u64::from(heap::RTV_INCREMENT))
-            } else {
-                unsafe { *rtv_handles.add(k) }
-            };
-            let att = bound_attachment(handle, false);
-            has_rtv |= att.is_some();
-            *rtv = att;
+        if single_range != 0 {
+            let base = unsafe { *rtv_handles };
+            for (k, handle) in raw_rtv_handles[..n].iter_mut().enumerate() {
+                *handle = base.wrapping_add((k as u64) * u64::from(heap::RTV_INCREMENT));
+            }
+        } else {
+            for (k, handle) in raw_rtv_handles[..n].iter_mut().enumerate() {
+                *handle = unsafe { *rtv_handles.add(k) };
+            }
         }
     }
-    l.has_rtv = has_rtv;
-    l.dsv = if dsv_handle.is_null() {
-        None
-    } else {
-        bound_attachment(unsafe { *dsv_handle }, true)
+    let raw_dsv_handle = if dsv_handle.is_null() { 0 } else { unsafe { *dsv_handle } };
+    let view_gen = views::rtv_dsv_generation();
+    let store_gen = textures::store_gen();
+    let key = RtvDsvCacheKey {
+        rtv_handles: raw_rtv_handles,
+        count: n,
+        dsv_handle: raw_dsv_handle,
+        view_gen,
+        store_gen,
     };
+    let (next_rtvs, next_dsv, has_rtv) = if let Some(cached) = rtv_dsv_cache_lookup(l.rtv_dsv_cache.as_ref(), &key) {
+        (cached.rtvs, cached.dsv, cached.has_rtv)
+    } else {
+        let mut resolved_rtvs = [None; 8];
+        let mut resolved_has_rtv = false;
+        for (k, rtv) in resolved_rtvs[..n].iter_mut().enumerate() {
+            let att = bound_attachment(raw_rtv_handles[k], false);
+            resolved_has_rtv |= att.is_some();
+            *rtv = att;
+        }
+        let resolved_dsv = if raw_dsv_handle == 0 {
+            None
+        } else {
+            bound_attachment(raw_dsv_handle, true)
+        };
+        let all_resolved = resolved_rtvs[..n]
+            .iter()
+            .all(|a| a.as_ref().is_some_and(|a| a.native.is_some() && a.view != VK_NULL_HANDLE))
+            && (raw_dsv_handle == 0
+                || resolved_dsv.as_ref().is_some_and(|d| d.native.is_some() && d.view != VK_NULL_HANDLE));
+        let unchanged = views::rtv_dsv_generation() == view_gen && textures::store_gen() == store_gen;
+        l.rtv_dsv_cache = (all_resolved && unchanged).then_some(RtvDsvCache {
+            key,
+            rtvs: resolved_rtvs,
+            dsv: resolved_dsv,
+            has_rtv: resolved_has_rtv,
+        });
+        (resolved_rtvs, resolved_dsv, resolved_has_rtv)
+    };
+    let identical = identical_render_targets(&l.rtvs, l.rtv_count, l.dsv, &next_rtvs, n, next_dsv);
+    // `screen_finished` above has already run for this bind. Coalesce a strictly identical
+    // rebind only while the current dynamic rendering pass can stay open: no pending clears,
+    // no timestamp clocks awaiting `close_pass`'s flush, no open predication/statistics state
+    // whose pass finalization would differ, and no C2 private pass awaiting publish. Clears
+    // were already flushed before the active pass began, so keeping it open preserves them.
+    let keep_open = identical
+        && l.rendering
+        && l.pending_clears.is_empty()
+        && !l.queries.has_pending_clocks()
+        && !l.predicating()
+        && !l.counting_statistics()
+        && l.c2_pass.is_none();
+    if !keep_open {
+        l.pause_rendering_keep_clears();
+    }
+    l.rtvs = next_rtvs;
+    l.rtv_count = n;
+    l.has_rtv = has_rtv;
+    l.dsv = next_dsv;
     let next_targets = rendering_targets(&l.rtvs[..l.rtv_count], l.dsv);
     #[cfg(feature = "frame-work")]
     l.work(|| Input::Targets(next_targets));
@@ -6895,6 +7073,13 @@ extern "win64" fn copy_texture_region(
                 refuse("the copy's end address overflows", native);
                 return;
             }
+            if !raw_destination_in_title_space(va, copy.size) {
+                warn_once!(format!(
+                    "skipping raw buffer/texture copy outside title memory: va={va:#x} len={:#x} op=copy_texture_region",
+                    copy.size
+                ));
+                return;
+            }
             crate::um::reach("the memory of a copy between a buffer and a texture", va, copy.size);
             let region = VkDeviceMemoryImageCopy {
                 sType: VK_STRUCTURE_TYPE_DEVICE_MEMORY_IMAGE_COPY_KHR,
@@ -7788,4 +7973,347 @@ pub(crate) fn recycled_upload_addresses(base: usize, output_bytes: usize, table_
     list_release(cmd);
     allocator_release(alloc);
     (output, table)
+}
+
+#[cfg(test)]
+mod target_coalesce_tests {
+    use super::*;
+
+    fn sample_native(image: u64) -> NativeImageHandle {
+        NativeImageHandle {
+            image,
+            format: 44,
+            width: 1920,
+            height: 1080,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            samples: 1,
+            dimension: 2,
+        }
+    }
+
+    fn sample_attachment(va: u64, view: u64) -> BoundAttachment {
+        BoundAttachment {
+            va,
+            native: Some(sample_native(0x1000)),
+            view,
+            width: 1920,
+            height: 1080,
+            dxgi_format: 28,
+            format: 44,
+            mip: 0,
+            first_layer: 0,
+            layer_count: 1,
+            twin: None,
+            stencil_twin: None,
+            shared_shadow: false,
+            tested_in_twin: false,
+            packed4: None,
+        }
+    }
+
+    fn sample_packed4() -> textures::Packed4Target {
+        textures::Packed4Target {
+            proxy: sample_native(0x2000),
+            view: 0x3001,
+            format: 28,
+            scratch: 0x4000,
+            scratch_va: 0x5000,
+            packed_at: 0x6000,
+        }
+    }
+
+    #[test]
+    fn raw_gpu_write_destination_guard_accepts_title_window_and_rejects_outside_addresses() {
+        let lo = crate::um::SPACE.0 as u64;
+        let hi = crate::um::SPACE.1 as u64;
+        let cases = [
+            ("title window start", lo, 4, true),
+            ("ordinary title buffer", 0x0000_0007_494000, 4, true),
+            ("last 8 bytes of title window", hi - 8, 8, true),
+            ("last 4 bytes of title window", hi - 4, 4, true),
+            ("zero address", 0, 4, false),
+            ("below title window", lo - 4, 4, false),
+            ("at exclusive title end", hi, 4, false),
+            ("straddling title end", hi - 4, 8, false),
+            ("title window overflow", u64::MAX - 3, 8, false),
+            ("bit-47-set corrupted destination", 0x8000_0749_4000, 4, false),
+            ("sign-extended corrupted destination", 0xffff_8000_0749_4000, 4, false),
+            ("bit-47-set right above title window", 1u64 << 47, 8, false),
+            ("all ones", u64::MAX & !3, 4, false),
+        ];
+        for (name, dst, len, want) in cases {
+            assert_eq!(
+                raw_destination_in_title_space(dst, len),
+                want,
+                "case {name}: dst={dst:#x} len={len}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_raw_marker_copy_and_fill_destinations_are_skipped_without_recording() {
+        let mut l = CommandList::new_boxed(0);
+        l.closed = false;
+        l.cmd = 0x4000_0001;
+        l.seg_work = false;
+        let bad = 0xffff_8000_0749_4000u64;
+        let good = 0x0000_0007_494000u64;
+
+        l.write_marker(bad, &[0x1234_5678], false);
+        assert!(!l.seg_work, "out-of-space marker must not start work");
+        assert!(l.readback.values.is_empty(), "out-of-space marker must not be read back");
+
+        l.copy_memory(bad, good, 16);
+        assert!(!l.seg_work, "out-of-space copy destination must not start work");
+        assert!(l.readback.values.is_empty());
+        l.copy_memory(good, bad, 16);
+        assert!(!l.seg_work, "out-of-space copy source must not start work");
+        assert!(l.readback.values.is_empty());
+
+        l.fill_memory(bad, 16, &[0xdead_beef]);
+        assert!(!l.seg_work, "out-of-space fill must not start work");
+        assert!(l.readback.values.is_empty());
+    }
+
+    #[test]
+    fn bound_attachment_identity_covers_every_field() {
+        let base = sample_attachment(0x7000, 0x8000);
+        assert_eq!(base, base);
+
+        let mut other = base;
+        other.va += 4;
+        assert_ne!(base, other);
+        let mut other = base;
+        other.view += 1;
+        assert_ne!(base, other);
+        let mut other = base;
+        other.width += 1;
+        assert_ne!(base, other);
+        let mut other = base;
+        other.height += 1;
+        assert_ne!(base, other);
+        let mut other = base;
+        other.dxgi_format += 1;
+        assert_ne!(base, other);
+        let mut other = base;
+        other.format += 1;
+        assert_ne!(base, other);
+        let mut other = base;
+        other.mip += 1;
+        assert_ne!(base, other);
+        let mut other = base;
+        other.first_layer += 1;
+        assert_ne!(base, other);
+        let mut other = base;
+        other.layer_count += 1;
+        assert_ne!(base, other);
+        let mut other = base;
+        other.shared_shadow = true;
+        assert_ne!(base, other);
+        let mut other = base;
+        other.tested_in_twin = true;
+        assert_ne!(base, other);
+        let mut other = base;
+        other.twin = Some(sample_native(0x1001));
+        assert_ne!(base, other);
+        let mut other = base;
+        other.stencil_twin = Some(sample_native(0x1002));
+        assert_ne!(base, other);
+        let mut other = base;
+        other.native = None;
+        assert_ne!(base, other);
+
+        for mutate in [
+            |n: &mut NativeImageHandle| n.image ^= 1,
+            |n: &mut NativeImageHandle| n.format += 1,
+            |n: &mut NativeImageHandle| n.width += 1,
+            |n: &mut NativeImageHandle| n.height += 1,
+            |n: &mut NativeImageHandle| n.depth += 1,
+            |n: &mut NativeImageHandle| n.mip_levels += 1,
+            |n: &mut NativeImageHandle| n.array_layers += 1,
+            |n: &mut NativeImageHandle| n.samples += 1,
+            |n: &mut NativeImageHandle| n.dimension += 1,
+        ] {
+            let mut other = base;
+            mutate(other.native.as_mut().unwrap());
+            assert_ne!(base, other);
+        }
+
+        let packed = sample_packed4();
+        let with_packed = BoundAttachment {
+            packed4: Some(packed),
+            ..base
+        };
+        assert_eq!(with_packed, with_packed);
+        for other_packed in [
+            textures::Packed4Target { proxy: sample_native(0x2001), ..packed },
+            textures::Packed4Target { view: packed.view + 1, ..packed },
+            textures::Packed4Target { format: packed.format + 1, ..packed },
+            textures::Packed4Target { scratch: packed.scratch + 1, ..packed },
+            textures::Packed4Target { scratch_va: packed.scratch_va + 1, ..packed },
+            textures::Packed4Target { packed_at: packed.packed_at + 1, ..packed },
+        ] {
+            let other = BoundAttachment {
+                packed4: Some(other_packed),
+                ..base
+            };
+            assert_ne!(with_packed, other);
+        }
+    }
+
+    #[test]
+    fn identical_render_targets_requires_same_count_dsv_and_full_attachment_identity() {
+        let a = sample_attachment(0x7000, 0x8000);
+        let b = sample_attachment(0x7004, 0x8004);
+        let mut current = [None; 8];
+        current[0] = Some(a);
+        let mut next = current;
+        assert!(identical_render_targets(&current, 1, None, &next, 1, None));
+        assert!(identical_render_targets(&current, 1, Some(a), &next, 1, Some(a)));
+
+        assert!(!identical_render_targets(&current, 1, Some(a), &next, 1, None));
+        assert!(!identical_render_targets(&current, 1, None, &next, 2, None));
+        next[1] = Some(b);
+        assert!(!identical_render_targets(&current, 1, None, &next, 1, None));
+        next[1] = None;
+        next[0] = Some(b);
+        assert!(!identical_render_targets(&current, 1, None, &next, 1, None));
+
+        let mut dsv_changed = a;
+        dsv_changed.mip += 1;
+        assert!(!identical_render_targets(&current, 1, Some(a), &current, 1, Some(dsv_changed)));
+    }
+
+    #[test]
+    fn targets_keeps_rendering_open_for_identical_bind_and_closes_otherwise() {
+        let mut l = CommandList::new_boxed(0);
+        l.cmd = 0;
+        l.rendering = true;
+        let this: This = std::ptr::from_mut(&mut *l).cast();
+
+        targets(this, 0, std::ptr::null(), 0, std::ptr::null());
+        assert!(l.rendering, "identical OMSetRenderTargets must keep the active pass open");
+
+        l.rendering = true;
+        l.pending_clears.push(PendingClear {
+            att: sample_attachment(0x7000, 0x8000),
+            depth: false,
+            aspect: VK_IMAGE_ASPECT_COLOR_BIT,
+            value: VkClearValue::default(),
+        });
+        targets(this, 0, std::ptr::null(), 0, std::ptr::null());
+        assert!(!l.rendering, "a pending clear must still close the active pass");
+        l.pending_clears.clear();
+
+        l.rendering = true;
+        targets(this, 1, std::ptr::null(), 0, std::ptr::null());
+        assert!(!l.rendering, "a different target count must close the active pass");
+
+        l.rendering = true;
+        targets(this, 1, std::ptr::null(), 0, std::ptr::null());
+        assert!(l.rendering, "the same all-null target count must coalesce again");
+    }
+
+    #[test]
+    fn rtv_dsv_cache_lookup_requires_exact_raw_handles_count_dsv_and_both_generations() {
+        let base = RtvDsvCacheKey {
+            rtv_handles: [0x1000, 0x2000, 0, 0, 0, 0, 0, 0],
+            count: 2,
+            dsv_handle: 0x3000,
+            view_gen: 11,
+            store_gen: 13,
+        };
+        let cache = RtvDsvCache {
+            key: base,
+            rtvs: [None; 8],
+            dsv: None,
+            has_rtv: false,
+        };
+        assert!(rtv_dsv_cache_lookup(Some(&cache), &base).is_some());
+        assert!(rtv_dsv_cache_lookup(None, &base).is_none());
+        for slot in 0..8 {
+            let mut handles = base.rtv_handles;
+            handles[slot] ^= 0x40;
+            let other = RtvDsvCacheKey { rtv_handles: handles, ..base };
+            assert_ne!(base, other, "slot {slot}");
+            assert!(rtv_dsv_cache_lookup(Some(&cache), &other).is_none(), "slot {slot}");
+        }
+        for other in [
+            RtvDsvCacheKey { count: 1, ..base },
+            RtvDsvCacheKey { count: 3, ..base },
+            RtvDsvCacheKey { dsv_handle: 0, ..base },
+            RtvDsvCacheKey { dsv_handle: 0x3004, ..base },
+            RtvDsvCacheKey { view_gen: 12, ..base },
+            RtvDsvCacheKey { store_gen: 14, ..base },
+        ] {
+            assert_ne!(base, other);
+            assert!(rtv_dsv_cache_lookup(Some(&cache), &other).is_none());
+        }
+    }
+
+    #[test]
+    fn targets_rtv_cache_reuses_identical_raw_handles_and_misses_on_count_and_generation_changes() {
+        let mut l = CommandList::new_boxed(0);
+        l.cmd = 0;
+        let this: This = std::ptr::from_mut(&mut *l).cast();
+
+        targets(this, 0, std::ptr::null(), 0, std::ptr::null());
+        let first = l.rtv_dsv_cache.expect("an all-null bind is cacheable");
+        assert_eq!(first.key.rtv_handles, [0; 8]);
+        assert_eq!(first.key.count, 0);
+        assert_eq!(first.key.dsv_handle, 0);
+        assert_eq!(first.key.view_gen, views::rtv_dsv_generation());
+        assert_eq!(first.key.store_gen, textures::store_gen());
+
+        // A repeated identical bind is a cache hit: replacing the cached resolution proves the
+        // cached entry is reused verbatim instead of re-running `bound_attachment`.
+        let marker = sample_attachment(0x7010, 0x8010);
+        l.rtv_dsv_cache.as_mut().unwrap().rtvs[0] = Some(marker);
+        l.rendering = false;
+        targets(this, 0, std::ptr::null(), 0, std::ptr::null());
+        assert_eq!(l.rtvs[0], Some(marker), "cache hit must reuse the cached attachment");
+        assert_eq!(l.rtv_dsv_cache.unwrap().key, first.key);
+
+        // A count change is a miss; invalid/unresolved handles are never cached.
+        targets(this, 1, std::ptr::null(), 0, std::ptr::null());
+        assert_eq!(l.rtv_count, 1);
+        assert!(l.rtvs[0].is_none());
+        assert!(l.rtv_dsv_cache.is_none(), "an unresolved bind must not populate the cache");
+
+        // Back to a cacheable bind, then a view-write generation bump invalidates it.
+        targets(this, 0, std::ptr::null(), 0, std::ptr::null());
+        let before_view = l.rtv_dsv_cache.expect("null bind recaches").key;
+        let bumped_view = views::rtv_dsv_generation();
+        views::bump_rtv_dsv_generation_for_test();
+        assert!(views::rtv_dsv_generation() > bumped_view);
+        targets(this, 0, std::ptr::null(), 0, std::ptr::null());
+        let after_view = l.rtv_dsv_cache.expect("view bump recaches").key;
+        assert_ne!(after_view.view_gen, before_view.view_gen);
+        assert_eq!(after_view.store_gen, before_view.store_gen);
+
+        // A texture store generation bump invalidates it too.
+        let desc = crate::resource::ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 16,
+            height: 16,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let texture = textures::created_with_size(0x1234_5000, &desc, None).expect("texture creation");
+        let store_after_create = textures::store_gen();
+        targets(this, 0, std::ptr::null(), 0, std::ptr::null());
+        let after_store = l.rtv_dsv_cache.expect("store bump recaches").key;
+        assert_ne!(after_store.store_gen, after_view.store_gen);
+        assert_eq!(after_store.store_gen, store_after_create);
+        assert_eq!(after_store.view_gen, after_view.view_gen);
+        textures::destroyed(texture);
+    }
 }

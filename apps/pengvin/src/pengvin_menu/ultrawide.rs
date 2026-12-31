@@ -8,6 +8,7 @@ use pengvin_hle::modules::fidelityfx;
 use pengvin_game::raw_reflections;
 use pengvin_game::resolution::{self, Fsr4Preset, Scaling, Upscaler};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 const FN_SET_VIEWPORT_RVA: usize = 0x13CBCA0;
 const MOVIE_TABLE_RVA: usize = 0x74E4070;
@@ -160,6 +161,44 @@ pub(crate) fn internal_scale(backend: i32, quality: i32) -> f32 {
 
 static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
 
+/// Serializes the live upscaler switches: the settings poll (`flush_upscaler`) and the FidelityFX size hook
+/// (`apply_selection`) both read and patch title state and ask the title's reset, so they must not interleave.
+static SWITCH_LOCK: Mutex<()> = Mutex::new(());
+
+const DEVICE_RESET_RVA: usize = 0x75DE420;
+
+/// Whether the title's device reset asked by a live switch is still under way.
+pub fn device_reset_in_flight() -> bool {
+    let base = GAME_BASE.load(Ordering::Acquire);
+    // SAFETY: a byte of the image's data, read as `sync_upscaler_scale`'s write below stores it.
+    base != 0 && unsafe { std::ptr::read_volatile((base + DEVICE_RESET_RVA) as *const u8) } != 0
+}
+
+fn now_ms() -> u64 {
+    (super::elapsed_s() * 1000.0) as u64
+}
+
+/// Why a live switch cannot run right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwitchGate {
+    Proceed,
+    PageActive,
+    Resetting,
+    Settling,
+}
+
+fn switch_gate(page_active: bool, resetting: bool, now_ms: u64, last_switch_ms: u64) -> SwitchGate {
+    if page_active {
+        SwitchGate::PageActive
+    } else if resetting {
+        SwitchGate::Resetting
+    } else if now_ms < last_switch_ms.saturating_add(SWITCH_SETTLE_MS) {
+        SwitchGate::Settling
+    } else {
+        SwitchGate::Proceed
+    }
+}
+
 fn refresh_request() -> Option<(extern "win64" fn(usize), usize)> {
     let base = GAME_BASE.load(Ordering::Acquire);
     let renderer = base + 0x75de450;
@@ -176,14 +215,27 @@ fn refresh_request() -> Option<(extern "win64" fn(usize), usize)> {
 }
 
 fn apply_selection() {
-    if !REFRESH_PENDING.load(Ordering::Acquire) || super::page::is_active() || menu_settling()
-        || !REFRESH_PENDING.swap(false, Ordering::AcqRel)
-    {
+    if !REFRESH_PENDING.load(Ordering::Acquire) || super::page::is_active() || menu_settling() {
+        return;
+    }
+    // Another switch is running: keep the ask pending and retry on the next size query.
+    let Ok(_guard) = SWITCH_LOCK.try_lock() else { return };
+    if !REFRESH_PENDING.swap(false, Ordering::AcqRel) {
         return;
     }
     let picked = config::upscaler_backend();
     let level = config::upscaler_quality();
     if !picked_upscaler_swaps_live(picked, level) {
+        return;
+    }
+    let gate = switch_gate(
+        super::page::is_active(),
+        device_reset_in_flight(),
+        now_ms(),
+        LAST_SWITCH_MS.load(Ordering::Acquire),
+    );
+    if gate != SwitchGate::Proceed {
+        REFRESH_PENDING.store(true, Ordering::Release);
         return;
     }
     let quality = super::shared::quality_of(level);
@@ -202,11 +254,10 @@ fn apply_selection() {
     if let Some((request, renderer)) = refresh {
         pengvin_gpu::external::finish_submitted();
         pengvin_gpu::um::reclaim_vram_for_resize();
+        LAST_SWITCH_MS.store(now_ms(), Ordering::Release);
         request(renderer);
     }
 }
-
-const DEVICE_RESET_RVA: usize = 0x75DE420;
 
 fn external(backend: i32) -> bool {
     matches!(gpu_caps::upscaler(backend), Upscaler::Fsr3 | Upscaler::Fsr4 | Upscaler::Dlss | Upscaler::Xess)
@@ -267,15 +318,18 @@ fn menu_settling() -> bool {
 }
 
 /// Switches to the menu's upscaler once settings have closed and the menu behind them has settled: called on the
-/// title's settings poll.
-pub fn flush_upscaler() {
-    if UPSCALER_ASKED.load(Ordering::Acquire)
-        && !super::page::is_active()
-        && !menu_settling()
-        && UPSCALER_ASKED.swap(false, Ordering::AcqRel)
-    {
-        sync_upscaler_scale();
+/// title's settings poll. Returns true when an ask was pending and a switch was attempted (or deferred because
+/// another switch holds the lock), so the caller does not also apply a settings block in the same call.
+pub fn flush_upscaler() -> bool {
+    if !UPSCALER_ASKED.load(Ordering::Acquire) || super::page::is_active() || menu_settling() {
+        return false;
     }
+    let Ok(_guard) = SWITCH_LOCK.try_lock() else { return true };
+    if !UPSCALER_ASKED.swap(false, Ordering::AcqRel) {
+        return false;
+    }
+    sync_upscaler_scale();
+    true
 }
 
 fn live_selection() -> Option<(i32, i32)> {
@@ -364,10 +418,14 @@ fn sync_upscaler_scale() {
     let base = GAME_BASE.load(Ordering::Relaxed);
     // One switch per settings visit, and never into a reset still under way: a second switch 1.2 s after the
     // first (TAAU then FSR, paused) faulted the title's workers at +0x5387616.
-    let now_ms = (super::elapsed_s() * 1000.0) as u64;
-    // SAFETY: a byte of the image's data, read as `sync_upscaler_scale`'s write below stores it.
-    let resetting = unsafe { std::ptr::read_volatile((base + DEVICE_RESET_RVA) as *const u8) } != 0;
-    if super::page::is_active() || resetting || now_ms < LAST_SWITCH_MS.load(Ordering::Acquire) + SWITCH_SETTLE_MS {
+    let now = now_ms();
+    let gate = switch_gate(
+        super::page::is_active(),
+        device_reset_in_flight(),
+        now,
+        LAST_SWITCH_MS.load(Ordering::Acquire),
+    );
+    if gate != SwitchGate::Proceed {
         UPSCALER_ASKED.store(true, Ordering::Release);
         return;
     }
@@ -389,7 +447,7 @@ fn sync_upscaler_scale() {
     if config::taa_mode() == 0 {
         super::engine::mark_engine_dirty(config::TAA);
     }
-    LAST_SWITCH_MS.store(now_ms, Ordering::Release);
+    LAST_SWITCH_MS.store(now, Ordering::Release);
     // SAFETY: a byte of the image's data; the title's own setter (`+0x2473670`) stores the same.
     unsafe { std::ptr::write_volatile((base + DEVICE_RESET_RVA) as *mut u8, 1) };
     super::log(&format!("ultrawide: upscaler switched live to {} (scale {scale:.4}); title reset asked", names()));
@@ -644,5 +702,24 @@ mod tests {
         assert!(!native((3840, 2160), 4));
         assert!(native((2560, 1440), 4));
         assert!(native((3840, 2160), 0));
+    }
+
+    #[test]
+    fn live_switches_wait_for_the_page_reset_and_settle_window() {
+        use SwitchGate as G;
+        let cases = [
+            ("settings page is open", true, false, 10_000, 0, G::PageActive),
+            ("reset in flight", false, true, 10_000, 0, G::Resetting),
+            ("page wins over reset", true, true, 4_999, 0, G::PageActive),
+            ("reset wins over settle", false, true, 4_999, 0, G::Resetting),
+            ("before the settle window ends", false, false, 4_999, 0, G::Settling),
+            ("the settle window ends", false, false, 5_000, 0, G::Proceed),
+            ("4.999 s after a switch", false, false, 9_999, 5_000, G::Settling),
+            ("5 s after a switch", false, false, 10_000, 5_000, G::Proceed),
+            ("last switch in the future never overflows", false, false, 10_000, u64::MAX, G::Settling),
+        ];
+        for (case, page, resetting, now, last, want) in cases {
+            assert_eq!(switch_gate(page, resetting, now, last), want, "case {case}");
+        }
     }
 }

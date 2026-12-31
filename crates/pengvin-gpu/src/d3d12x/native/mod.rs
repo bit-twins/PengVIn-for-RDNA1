@@ -115,25 +115,34 @@ macro_rules! modules {
 }
 
 mod animated_foliage;
+mod animated_foliage_rdna1;
 mod antialias;
 mod cascade;
+mod cloud_density_rdna1;
 mod compute;
 mod deferred_textured_alpha_clip_mesh;
 mod deferred_textured_alpha_clip_pixel;
 mod deferred_textured_terrain_normal_tint_mesh;
 mod final_gather_rdna1;
 mod fluid_projection;
+mod fluid_projection_rdna1;
 mod foliage;
 mod foliage_meshlets;
 mod foliage_pixels;
+mod foliage_rdna1;
 mod irradiance_cache_shade_verify_rdna1;
 mod prop_foliage_deferred_mesh_gfx103;
 mod radix_scatter;
+mod radix_scatter_rdna1;
 mod ray_bin_offsets;
+mod ray_bin_offsets_rdna1;
 mod s13;
+mod s13_rdna1;
 mod shadow_dilate;
 mod temporal_resolve;
+mod temporal_resolve_rdna1;
 mod terrain_material;
+mod terrain_material_rdna1;
 mod tiled_lighting;
 mod transmission_blur;
 mod vehicle;
@@ -401,6 +410,15 @@ fn rdna1_native_allowlist_only_enables_lossless_non_rt_non_mesh_shaders() {
             "rigid_skinning_velocity_gfx103",
             "final_gather_rdna1",
             "irradiance_cache_shade_verify_rdna1",
+            "temporal_resolve_rdna1",
+            "cloud_density_rdna1",
+            "fluid_projection_rdna1",
+            "s13_rdna1",
+            "ray_bin_offsets_rdna1",
+            "radix_scatter_rdna1",
+            "foliage_rdna1",
+            "animated_foliage_rdna1",
+            "terrain_material_rdna1",
         ]
     );
 }

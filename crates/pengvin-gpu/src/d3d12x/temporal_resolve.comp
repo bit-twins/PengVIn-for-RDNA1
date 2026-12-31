@@ -19,6 +19,16 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Tab
 
 #define TSharp spirv_type(id = 23, uint, 8)
 spirv_instruction(id = 80) TSharp makeImage(uint a, uint b, uint c, uint d, uint e, uint f, uint g, uint h);
+#ifdef PENGVIN_GFX101
+TSharp makeCheckedImage(uint a0, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6, uint a7) {
+    bool is_image = (a3 >> 28u) >= 8u;
+    return makeImage(
+        is_image ? a0 : 0u, is_image ? a1 : 0u, is_image ? a2 : 0u, is_image ? a3 : 0u,
+        is_image ? a4 : 0u, is_image ? a5 : 0u, is_image ? a6 : 0u, is_image ? a7 : 0u
+    );
+}
+#define makeImage makeCheckedImage
+#endif
 spirv_instruction(set = "RADV.raw_desc", id = 1) vec4 sample2D(uint flags, TSharp desc, uvec4 s, vec4 uv, vec4 aux, vec4 dx, vec4 dy, uint off);
 spirv_instruction(set = "RADV.raw_desc", id = 4) vec4 read2D(uint flags, TSharp desc, ivec4 pixel, int lod);
 spirv_instruction(set = "RADV.raw_desc", id = 5) void write2D(uint flags, TSharp desc, ivec4 pixel, int lod, vec4 value);
@@ -39,7 +49,7 @@ Table table(uint slot, uint off) {
 
 uvec4 constants(uint slot, uint off) {
     uvec4 d = table(slot, off).data[0];
-#ifdef PENGVIN_GFX103
+#if defined(PENGVIN_GFX103) || defined(PENGVIN_GFX101)
     return uvec4(d.x, d.y & 0x3fffffffu, d.z, 0x31016facu);
 #else
     return uvec4(d.x, d.y & 0x3fffffffu, d.z, 0x30016facu);
@@ -86,7 +96,7 @@ void zero(uint off, ivec2 pixel) {
 #ifdef PENGVIN_GFX11
 const uvec4 nearestClamp = uvec4(0x92u, 0x01800000u, 0x04000000u, 0);
 const uvec4 linearClamp = uvec4(0x92u, 0x01800000u, 0x04500000u, 0);
-#elif defined(PENGVIN_GFX103)
+#elif defined(PENGVIN_GFX103) || defined(PENGVIN_GFX101)
 const uvec4 nearestClamp = uvec4(0x92u, 0x00c00000u, 0x14000000u, 0);
 const uvec4 linearClamp = uvec4(0x92u, 0x00c00000u, 0x14500000u, 0);
 #else

@@ -1923,6 +1923,57 @@ fn map() -> &'static SlotMap {
     })
 }
 
+trait DirtySink {
+    fn block(&mut self, blk: u64);
+    fn slot(&mut self, dst: u64);
+    fn all(&mut self);
+}
+
+struct BindlessDirty {
+    enabled: bool,
+}
+
+impl DirtySink for BindlessDirty {
+    #[inline]
+    fn block(&mut self, blk: u64) {
+        if self.enabled {
+            crate::d3d12x::bindless_split::mark_dirty_block(blk);
+        }
+    }
+
+    #[inline]
+    fn slot(&mut self, dst: u64) {
+        if self.enabled {
+            crate::d3d12x::bindless_split::mark_dirty_slot(dst);
+        }
+    }
+
+    #[inline]
+    fn all(&mut self) {
+        if self.enabled {
+            crate::d3d12x::bindless_split::mark_all_dirty();
+        }
+    }
+}
+
+fn mark_sorted_dirty<S: DirtySink>(dirty: &[u64], stragglers: &[u64], sink: &mut S) {
+    let mut last = None;
+    for &dst in dirty {
+        if keyed(dst) {
+            let blk = slot_block(dst);
+            if last != Some(blk) {
+                sink.block(blk);
+                last = Some(blk);
+            }
+        } else {
+            sink.slot(dst);
+        }
+    }
+    for &dst in stragglers {
+        sink.slot(dst);
+    }
+}
+
 impl SlotMap {
     #[cfg(test)]
     fn new() -> Box<Self> {
@@ -2878,8 +2929,24 @@ impl SlotMap {
         prev_epoch: u64,
         stragglers: &[u64],
     ) -> usize {
+        let mut sink = BindlessDirty { enabled: false };
+        self.table_copied_impl_with(copies, plain, lost, next, prev_epoch, stragglers, &mut sink)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn table_copied_impl_with<S: DirtySink>(
+        &self,
+        copies: &[(u64, Tsharp)],
+        plain: &[u64],
+        lost: u64,
+        next: u64,
+        prev_epoch: u64,
+        stragglers: &[u64],
+        sink: &mut S,
+    ) -> usize {
         let started = pengvin_probe::ON.then(Instant::now);
         if lost != 0 {
+            sink.all();
             self.tallies.table_lost.fetch_add(lost, Ordering::Relaxed);
             self.owed.whole();
             wake();
@@ -2888,7 +2955,7 @@ impl SlotMap {
             0
         } else {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-            self.drain(copies, plain, prev_epoch, stragglers, &mut scratch)
+            self.drain(copies, plain, prev_epoch, stragglers, &mut scratch, sink)
         };
         self.drained.store(next, Ordering::Release);
         if let Some(started) = started {
@@ -2903,16 +2970,21 @@ impl SlotMap {
         reread
     }
 
-    fn drain(
+    fn drain<S: DirtySink>(
         &self,
         copies: &[(u64, Tsharp)],
         plain: &[u64],
         prev_epoch: u64,
         stragglers: &[u64],
         scratch: &mut DrainScratch,
+        sink: &mut S,
     ) -> usize {
         scratch.again.clear();
         if prev_epoch == 0 {
+            let mut dirty: Vec<u64> = copies.iter().map(|copy| copy.0).chain(plain.iter().copied()).collect();
+            dirty.sort_unstable();
+            dirty.dedup();
+            mark_sorted_dirty(&dirty, stragglers, sink);
             scratch.again.extend(
                 copies
                     .iter()
@@ -2921,7 +2993,7 @@ impl SlotMap {
                     .chain(stragglers.iter().copied()),
             );
         } else {
-            self.apply_copies(copies, plain, prev_epoch, stragglers, scratch);
+            self.apply_copies(copies, plain, prev_epoch, stragglers, scratch, sink);
         }
         let DrainScratch {
             again,
@@ -2937,13 +3009,14 @@ impl SlotMap {
         again.len()
     }
 
-    fn apply_copies(
+    fn apply_copies<S: DirtySink>(
         &self,
         copies: &[(u64, Tsharp)],
         plain: &[u64],
         prev_epoch: u64,
         stragglers: &[u64],
         scratch: &mut DrainScratch,
+        sink: &mut S,
     ) {
         let DrainScratch {
             blocks,
@@ -2960,13 +3033,15 @@ impl SlotMap {
         let indexed = heaps_hold_indexed();
         let mut opened = |blocks: &mut Buckets<BlockWrites>, at: u64| {
             let (blk, s) = (slot_block(at), self.slot_shard(at));
+            let mut fresh = false;
             let index = *block_index.entry(blk).or_insert_with(|| {
+                fresh = true;
                 if let Some(block) = self.blocks.block(blk) {
                     ahead(block);
                 }
                 blocks.push(s, BlockWrites::new(blk))
             });
-            (s, index)
+            (s, index, fresh)
         };
         let (mut blk, mut place) = (u64::MAX, (0, 0));
         let mut last_words: Option<Tsharp> = None;
@@ -2982,12 +3057,17 @@ impl SlotMap {
             }
             for ((at, words), &(hash, idx)) in together.iter().zip(&hashed) {
                 if !keyed(*at) {
+                    sink.slot(*at);
                     again.push(*at);
                     continue;
                 }
                 if slot_block(*at) != blk {
                     blk = slot_block(*at);
-                    place = opened(blocks, *at);
+                    let (s, index, fresh) = opened(blocks, *at);
+                    if fresh {
+                        sink.block(blk);
+                    }
+                    place = (s, index);
                 }
                 let resolved = if idx == usize::MAX {
                     None
@@ -3009,13 +3089,20 @@ impl SlotMap {
                 off |= at & (SLOT - 1);
             }
             if off != 0 || slot_block(run[0]) >= INDEX_BLOCKS {
+                for &at in run {
+                    sink.slot(at);
+                }
                 again.extend_from_slice(run);
                 continue;
             }
-            let (s, index) = opened(blocks, run[0]);
+            let (s, index, fresh) = opened(blocks, run[0]);
+            if fresh {
+                sink.block(slot_block(run[0]));
+            }
             blocks.shards[s][index].plain(mask);
         }
         for &dst in stragglers {
+            sink.slot(dst);
             match block_index.get(&slot_block(dst)) {
                 Some(&i) if keyed(dst) => {
                     blocks.shards[self.slot_shard(dst)][i].retry |= slot_bit(dst)
@@ -3923,16 +4010,11 @@ pub(crate) fn table_copied_compact(
     prev_epoch: u64,
     stragglers: &[u64],
 ) {
-    use crate::d3d12x::bindless_split;
-    if bindless_split::followed() && !bindless_split::uses_direct_table_scan() {
-        if lost != 0 {
-            bindless_split::mark_all_dirty();
-        }
-        bindless_split::mark_dirty_slots(
-            copies.iter().map(|r| r.0).chain(plain.iter().copied()).chain(stragglers.iter().copied()),
-        );
-    }
-    map().table_copied_impl(copies, plain, lost, next, prev_epoch, stragglers);
+    let mut sink = BindlessDirty {
+        enabled: crate::d3d12x::bindless_split::followed()
+            && !crate::d3d12x::bindless_split::uses_direct_table_scan(),
+    };
+    map().table_copied_impl_with(copies, plain, lost, next, prev_epoch, stragglers, &mut sink);
 }
 
 fn next_rescan_delay(streak: u32, pressured: bool) -> Duration {
@@ -4144,4 +4226,142 @@ fn tell_residency_diagnostics(m: &SlotMap, r: &Res) {
         husks_empty = r.husks_empty,
         "texture residency, diagnostics: slots the map holds, copies naming destroyed images, images a slot names taken out and why, and the title's releases and husks by outcome"
     );
+}
+
+#[cfg(test)]
+mod fused_dirty_tests {
+    use super::*;
+    use crate::d3d12x::release_slots::forget;
+
+    #[repr(align(32))]
+    #[derive(Clone, Copy)]
+    struct AlignedSlot([u32; 8]);
+
+    struct RecordedDirty {
+        blocks: Vec<u64>,
+        slots: Vec<u64>,
+        all: bool,
+    }
+
+    impl DirtySink for RecordedDirty {
+        fn block(&mut self, blk: u64) {
+            self.blocks.push(blk);
+        }
+        fn slot(&mut self, dst: u64) {
+            self.slots.push(dst);
+        }
+        fn all(&mut self) {
+            self.all = true;
+        }
+    }
+
+    fn fused_dirty_matches_old_prepass(prev_epoch_zero: bool, lost: u64) {
+        let m = SlotMap::new();
+        m.next_id.store(40_000, Ordering::Relaxed);
+        let id = m.image_born_impl(0x40a1);
+        let tex = [0x4e06_40a1, 0x4e06_50a1, 0x4e06_60a1, 0x9000_0041, 1, 2, 3, 4];
+        let v = [0x1234_5678, 0, 64, 0x3000_0000, 0, 0, 0, 0];
+        crate::d3d12x::release_slots::view_written(&tex, 0x44_0000, 0, id);
+
+        let mut mem = vec![AlignedSlot([0u32; 8]); 1024];
+        let raw = mem.as_mut_ptr() as u64;
+        let k0 = (0..64)
+            .find(|&k| (raw + k * super::SLOT).is_multiple_of(2048))
+            .unwrap() as u64;
+        let pool = raw + k0 * super::SLOT;
+        let avail = (mem.len() as u64 - k0) * super::SLOT;
+        m.heap_made_impl(
+            pool,
+            Heap {
+                bytes: avail,
+                visible: true,
+                placed: false,
+            },
+        );
+
+        let pool_block = super::slot_block(pool);
+        let beyond = pool + crate::d3d12x::bindless_split::BINDLESS_POOL_BYTES + 2048 + 64;
+        let dsts = [
+            pool,                         // keyed, block p
+            pool + 32,                    // keyed, same block p
+            pool + 64,                    // keyed, same block p
+            pool + 32,                    // duplicate keyed record in block p
+            pool + 1024 + 16,             // unaligned (non-keyed), inside block p
+            pool + 2048,                  // keyed, block p + 1
+            pool + 2048 + 2016,           // keyed, last slot of block p + 1
+            pool + 3 * 2048 - 16,         // unaligned, straddles blocks p + 2 and p + 3
+            pool + 5 * 2048 + 64,         // keyed, block p + 5
+            beyond,                       // keyed, past the mirrored pool
+        ];
+        let words = [tex, tex, v, tex, v, tex, v, v, tex, tex];
+        let copies: Vec<(u64, Tsharp)> = dsts.iter().copied().zip(words).collect();
+        let plain = [
+            pool + 96,                    // keyed, already seen block p
+            pool + 4 * 2048,              // keyed, block p + 4
+            pool + 4 * 2048 + 32,         // keyed, same block p + 4
+            pool + 6 * 2048 + 16,         // unaligned, block p + 6
+        ];
+        let stragglers = [pool + 32, pool + 1024 + 16, pool + 2048];
+
+        let prev_epoch = if prev_epoch_zero { 0 } else { super::begin_table_drain() };
+        let mut recorded = RecordedDirty {
+            blocks: Vec::new(),
+            slots: Vec::new(),
+            all: false,
+        };
+        m.table_copied_impl_with(
+            &copies,
+            &plain,
+            lost,
+            copies.len() as u64,
+            prev_epoch,
+            &stragglers,
+            &mut recorded,
+        );
+
+        let mut old_handles = dsts.to_vec();
+        old_handles.extend_from_slice(&plain);
+        old_handles.extend_from_slice(&stragglers);
+        let old = crate::d3d12x::bindless_split::dirty_blocks_for_slots(pool, &old_handles, lost != 0);
+        let fused = crate::d3d12x::bindless_split::dirty_blocks_for_blocks_and_slots(
+            pool,
+            &recorded.blocks,
+            &recorded.slots,
+            recorded.all,
+        );
+        assert_eq!(
+            fused, old,
+            "fused dirty blocks must match the old per-record pre-pass (zero_epoch={prev_epoch_zero}, lost={lost})"
+        );
+        assert_eq!(recorded.all, lost != 0);
+        assert_eq!(
+            recorded.blocks.iter().filter(|&&b| b == pool_block).count(),
+            1,
+            "multiple records in one 2 KiB block mark it once"
+        );
+        assert!(recorded.blocks.contains(&pool_block));
+        assert!(recorded.blocks.contains(&(pool_block + 1)));
+        assert!(recorded.blocks.contains(&(pool_block + 4)));
+        assert!(recorded.blocks.contains(&(pool_block + 5)));
+        assert!(recorded.blocks.contains(&super::slot_block(beyond)));
+        assert!(recorded.slots.contains(&(pool + 1024 + 16)));
+        assert!(recorded.slots.contains(&(pool + 3 * 2048 - 16)));
+        assert!(recorded.slots.contains(&(pool + 6 * 2048 + 16)));
+        for &straggler in &stragglers {
+            assert!(recorded.slots.contains(&straggler));
+        }
+        forget(&[id]);
+    }
+
+    #[test]
+    fn fused_dirty_block_marking_matches_the_old_prepass() {
+        for (prev_epoch_zero, lost) in [
+            (false, 0),
+            (false, 7),
+            (true, 0),
+            (true, 7),
+        ] {
+            fused_dirty_matches_old_prepass(prev_epoch_zero, lost);
+        }
+    }
 }

@@ -53,8 +53,10 @@ impl Drop for LivingTop {
     }
 }
 
-/// Mask switching off all three ray-tracing parts when `load_ray_tracing = false` on `Lowered`
-/// (matching `RayNodes::Structures`, which builds an empty 0-instance TLAS in that mode).
+/// Mask switching off all three ray-tracing parts when `load_ray_tracing = false` on `Structures`
+/// (which builds an empty 0-instance TLAS in that mode). `Lowered` never forces this mask: it
+/// preserves the requested parts so indoor Lighting/Reflections keep working without ray tracing
+/// loaded.
 const ALL_PARTS_OFF: u32 = crate::host_rt::parts::Part::Reflections.bit()
     | crate::host_rt::parts::Part::Lighting.bit()
     | crate::host_rt::parts::Part::Shadows.bit();
@@ -137,7 +139,7 @@ fn effective_parts_off(
     loaded: bool,
     parts_mask: u32,
 ) -> u32 {
-    if ray_nodes == pengvin_shader::RayNodes::Lowered && !loaded {
+    if ray_nodes == pengvin_shader::RayNodes::Structures && !loaded {
         ALL_PARTS_OFF
     } else {
         parts_mask
@@ -224,16 +226,28 @@ mod tests {
     use crate::host_rt::parts::Part;
 
     #[test]
-    fn lowered_effective_parts_off_matches_structures_without_sky_leak() {
+    fn lowered_preserves_parts_and_structures_keeps_empty_tlas_semantics() {
         let shadows = Part::Shadows.bit();
         let refl_only = Part::Lighting.bit() | Part::Shadows.bit();
-        // load_ray_tracing = false: Lowered disables all 3 parts (matches empty 0-instance TLAS).
+        // load_ray_tracing = false: Lowered preserves the exact parts_mask so Off (= Shadows only)
+        // keeps Reflections & Lighting working on indoor geometry with zero bright-sky leak.
+        assert_eq!(
+            effective_parts_off(pengvin_shader::RayNodes::Lowered, false, 0),
+            0
+        );
         assert_eq!(
             effective_parts_off(pengvin_shader::RayNodes::Lowered, false, shadows),
+            shadows
+        );
+        assert_eq!(
+            effective_parts_off(pengvin_shader::RayNodes::Lowered, false, refl_only),
+            refl_only
+        );
+        assert_eq!(
+            effective_parts_off(pengvin_shader::RayNodes::Lowered, false, ALL_PARTS_OFF),
             ALL_PARTS_OFF
         );
-        // load_ray_tracing = true: exact parts_mask preserved so Off (= Shadows only) keeps
-        // Reflections & Lighting tracing indoor geometry with zero bright-sky leak.
+        // load_ray_tracing = true: Lowered also preserves the exact parts_mask.
         assert_eq!(
             effective_parts_off(pengvin_shader::RayNodes::Lowered, true, 0),
             0
@@ -250,14 +264,23 @@ mod tests {
             effective_parts_off(pengvin_shader::RayNodes::Lowered, true, ALL_PARTS_OFF),
             ALL_PARTS_OFF
         );
-        // Structures path is completely unchanged.
+        // Structures with load_ray_tracing = false carries empty-TLAS semantics: all parts off.
         assert_eq!(
             effective_parts_off(pengvin_shader::RayNodes::Structures, false, shadows),
-            shadows
+            ALL_PARTS_OFF
         );
+        assert_eq!(
+            effective_parts_off(pengvin_shader::RayNodes::Structures, false, 0),
+            ALL_PARTS_OFF
+        );
+        // Structures with rays loaded keeps the caller's mask unchanged.
         assert_eq!(
             effective_parts_off(pengvin_shader::RayNodes::Structures, true, 0),
             0
+        );
+        assert_eq!(
+            effective_parts_off(pengvin_shader::RayNodes::Structures, true, refl_only),
+            refl_only
         );
     }
 

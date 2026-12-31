@@ -132,29 +132,40 @@ unsafe extern "win64" fn hk_needs_update(manager: usize) -> u8 {
             }
         });
 
-        let busy = || pengvin_game::hdr_calibration::holding()
+        // A block held for the renderer's listeners is busy too: its flag drops for a moment inside each update,
+        // and a set then would put the current block over the held profile. A live device reset is likewise busy:
+        // neither the upscaler flush nor a settings write may run while it is in flight.
+        let busy = pengvin_game::hdr_calibration::holding()
+            || super::ultrawide::device_reset_in_flight()
             || unsafe {
                 *((manager + OFF_PENDING_FLAG) as *const u8) != 0
                     || *((manager + OFF_RESTART_FLAG) as *const u8) != 0
             };
-        crate::run::console::poll(|| !busy() && PENDING_APPLY.load(Ordering::Acquire) == 0);
-        super::ultrawide::flush_upscaler();
+        crate::run::console::poll(|| !busy && PENDING_APPLY.load(Ordering::Acquire) == 0);
 
         // Flush SettingsManager::set only once PengVIn Settings has closed (or at boot): avoids hitching while cycling AA
-        // and the title's "Save Settings?" modal on exit.
-        if PENDING_APPLY.load(Ordering::Acquire) != 0 && !super::page::is_active() {
-            // A block held for the renderer's listeners is busy too: its flag drops for a moment inside each update,
-            // and a set then would put the current block over the held profile.
-            if !busy() {
-                let fields = PENDING_APPLY.swap(0, Ordering::AcqRel);
-                apply_block_now(manager, fields, boot);
-            }
+        // and the title's "Save Settings?" modal on exit. Never flush the upscaler and apply a block in the same call.
+        let upscaler_flushed = !busy && super::ultrawide::flush_upscaler();
+        if apply_pending_block(
+            busy,
+            upscaler_flushed,
+            PENDING_APPLY.load(Ordering::Acquire) != 0,
+            super::page::is_active(),
+        ) {
+            let fields = PENDING_APPLY.swap(0, Ordering::AcqRel);
+            apply_block_now(manager, fields, boot);
         }
     }
 
     let orig: extern "win64" fn(usize) -> u8 =
         unsafe { std::mem::transmute(ORIG_NEEDS_UPDATE.load(Ordering::Acquire)) };
     orig(manager)
+}
+
+/// Whether a pending settings block may be applied on this `needs_update` call: never while the title is busy,
+/// and never in the same call that flushed an upscaler switch.
+fn apply_pending_block(busy: bool, upscaler_flushed: bool, pending: bool, page_active: bool) -> bool {
+    !busy && !upscaler_flushed && pending && !page_active
 }
 
 fn apply_block_now(manager: usize, fields: u32, boot: &BootBlock) {
@@ -254,4 +265,24 @@ pub fn install(base: usize) {
         &ORIG_NEEDS_UPDATE,
     );
     INSTALLED.store(installed, Ordering::Release);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_block_never_applies_while_busy_or_in_the_same_call_as_an_upscaler_flush() {
+        let cases = [
+            ("idle apply", false, false, true, false, true),
+            ("nothing pending", false, false, false, false, false),
+            ("page open", false, false, true, true, false),
+            ("title busy", true, false, true, false, false),
+            ("upscaler flushed", false, true, true, false, false),
+            ("busy and flushed", true, true, true, false, false),
+        ];
+        for (case, busy, flushed, pending, page, want) in cases {
+            assert_eq!(apply_pending_block(busy, flushed, pending, page), want, "case {case}");
+        }
+    }
 }

@@ -1,9 +1,12 @@
-//! The realtime callback never blocks and never calls out: every shared lock is `try_lock`ed and gives silence on contention.
+//! The realtime callback never blocks, never locks and never calls out: PCM comes from a lock-free
+//! SPSC ring and the sink list is an atomic snapshot protected by a hazard pointer.
 //! `SPA_PARAM_EnumFormat` = 3: a fixed `SPA_PARAM_Format` pod stalls the stream in PAUSED.
 
 use std::cell::UnsafeCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::ops::Deref;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, TryLockError, Weak};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -33,8 +36,6 @@ static QUANTUM: AtomicU32 = AtomicU32::new(0);
 /// What [`notify_loop`] sleeps on: a quantum went by, or the title finished a pass late.
 static NOTIFY: AtomicU32 = AtomicU32::new(0);
 static LATE_PASSES: AtomicU64 = AtomicU64::new(0);
-static RT_SKIPS: AtomicU64 = AtomicU64::new(0);
-const RT_LOCK_SPINS: u32 = 256;
 
 struct StreamStatus {
     generation: u64,
@@ -60,7 +61,169 @@ static STREAM_STATE: (Mutex<StreamStatus>, Condvar) = (
     Condvar::new(),
 );
 
-static HUB: Mutex<Option<Weak<StreamGuard>>> = Mutex::new(None);
+struct SinksSnapshot {
+    sinks: Vec<Arc<SharedState>>,
+}
+
+struct WriterState {
+    sinks: Vec<Arc<SharedState>>,
+    retired: Vec<usize>,
+}
+
+/// The sink list published to the realtime thread as an immutable snapshot behind an atomic
+/// pointer. Only attach/detach mutate it, under `writer`; the realtime reader takes a hazard
+/// pointer so retirement never frees a snapshot it is still walking.
+struct SinkRegistry {
+    head: AtomicPtr<SinksSnapshot>,
+    hazard: AtomicPtr<SinksSnapshot>,
+    writer: Mutex<WriterState>,
+}
+
+impl SinkRegistry {
+    fn new() -> Self {
+        let head = Box::into_raw(Box::new(SinksSnapshot { sinks: Vec::new() }));
+        Self {
+            head: AtomicPtr::new(head),
+            hazard: AtomicPtr::new(null_mut()),
+            writer: Mutex::new(WriterState {
+                sinks: Vec::new(),
+                retired: Vec::new(),
+            }),
+        }
+    }
+
+    fn attach(&self, shared: Arc<SharedState>) -> usize {
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        writer.sinks.push(shared);
+        let count = writer.sinks.len();
+        self.publish(&mut writer);
+        count
+    }
+
+    fn attach_if_live(&self, shared: Arc<SharedState>, failed: &AtomicBool) -> Option<usize> {
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if failed.load(Ordering::Acquire) {
+            return None;
+        }
+        writer.sinks.push(shared);
+        let count = writer.sinks.len();
+        self.publish(&mut writer);
+        Some(count)
+    }
+
+    fn detach(&self, id: u64) {
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        writer.sinks.retain(|s| s.id != id);
+        self.publish(&mut writer);
+    }
+
+    fn snapshot(&self) -> Vec<Arc<SharedState>> {
+        self.writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sinks
+            .clone()
+    }
+
+    fn take_all(&self) -> Vec<Arc<SharedState>> {
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let detached = std::mem::take(&mut writer.sinks);
+        self.publish(&mut writer);
+        detached
+    }
+
+    fn publish(&self, writer: &mut WriterState) {
+        let snapshot = Box::into_raw(Box::new(SinksSnapshot {
+            sinks: writer.sinks.clone(),
+        }));
+        let old = self.head.swap(snapshot, Ordering::SeqCst);
+        if !old.is_null() {
+            writer.retired.push(old as usize);
+        }
+        self.collect(writer);
+    }
+
+    fn collect(&self, writer: &mut WriterState) {
+        let hazard = self.hazard.load(Ordering::SeqCst) as usize;
+        let mut i = 0;
+        while i < writer.retired.len() {
+            if writer.retired[i] == hazard {
+                i += 1;
+            } else {
+                let addr = writer.retired.swap_remove(i);
+                // SAFETY: retired snapshots are unlinked and the hazard pointer is the only reader
+                // that can still hold this address; it is not this one.
+                unsafe { drop(Box::from_raw(addr as *mut SinksSnapshot)) };
+            }
+        }
+    }
+
+    /// Lock-free realtime read side: publishes the snapshot pointer in the hazard slot and
+    /// validates it is still current before returning a guard. Bounded to a handful of attempts so
+    /// a realtime callback cannot spin against a burst of attaches.
+    fn protect(&self) -> Option<SnapshotGuard<'_>> {
+        for _ in 0..4 {
+            let head = self.head.load(Ordering::Acquire);
+            if head.is_null() {
+                return None;
+            }
+            self.hazard.store(head, Ordering::SeqCst);
+            if self.head.load(Ordering::SeqCst) == head {
+                return Some(SnapshotGuard {
+                    registry: self,
+                    ptr: head,
+                });
+            }
+        }
+        self.hazard.store(null_mut(), Ordering::Release);
+        None
+    }
+}
+
+impl Drop for SinkRegistry {
+    fn drop(&mut self) {
+        let head = *self.head.get_mut();
+        if !head.is_null() {
+            // SAFETY: the registry is being dropped, so no reader or writer holds these snapshots.
+            unsafe { drop(Box::from_raw(head)) };
+        }
+        let writer = self.writer.get_mut().unwrap_or_else(|e| e.into_inner());
+        for addr in writer.retired.drain(..) {
+            // SAFETY: as above, the registry is gone and no reader can reach the retired snapshots.
+            unsafe { drop(Box::from_raw(addr as *mut SinksSnapshot)) };
+        }
+    }
+}
+
+struct SnapshotGuard<'a> {
+    registry: &'a SinkRegistry,
+    ptr: *const SinksSnapshot,
+}
+
+impl Deref for SnapshotGuard<'_> {
+    type Target = [Arc<SharedState>];
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: the guard announced `ptr` in the hazard slot and validated it was still the
+        // published head; the writer keeps any snapshot named by the hazard alive.
+        unsafe { &(*self.ptr).sinks }
+    }
+}
+
+impl Drop for SnapshotGuard<'_> {
+    fn drop(&mut self) {
+        self.registry.hazard.store(null_mut(), Ordering::Release);
+    }
+}
+
+struct HubEntry {
+    rate: u32,
+    channel_mask: u32,
+    sinks: Arc<SinkRegistry>,
+    stream: Weak<StreamGuard>,
+}
+
+static HUB: Mutex<Option<HubEntry>> = Mutex::new(None);
 
 pub(crate) fn native_active() -> bool {
     ACTIVE.load(Ordering::Acquire)
@@ -126,18 +289,17 @@ impl Pacer {
         if !shared.wakes() || now < self.next {
             return false;
         }
-        let ring = lock(&shared.ring);
+        let ring = &shared.rt_ring;
         let drained = shared.pw_drained_frames.load(Ordering::Acquire);
         let cycle = u64::from(shared.pw_last_cycle_frames.load(Ordering::Acquire));
-        let pass = ring.spatial_pass;
+        let pass = ring.spatial_pass();
         let progress = (drained, ring.frames_written(), pass);
-        let padding = ring.available_read_frames() as u64;
+        let padding = ring.queued_frames() as u64;
         let capacity = ring.queue_limit() as u64;
-        let reserve = ring.reserve_frames as u64;
+        let reserve = ring.effective_reserve() as u64;
         let refill = reserve > 0 && padding < reserve + cycle.saturating_sub(self.period_frames);
         // A dry reserve is a gap: the title then mixes as fast as it can.
-        let behind = ring.primed && padding < reserve / 2;
-        drop(ring);
+        let behind = ring.primed() && padding < reserve / 2;
         if progress == self.last_request {
             return false;
         }
@@ -170,24 +332,9 @@ impl Pacer {
     }
 }
 
-fn sync_sinks(
-    sinks: &Mutex<Vec<Arc<SharedState>>>,
-    sinks_gen: &AtomicU64,
-    seen_gen: &mut u64,
-    snapshot: &mut Vec<Arc<SharedState>>,
-) {
-    if sinks_gen.load(Ordering::Acquire) == *seen_gen {
-        return;
-    }
-    let list = lock(sinks);
-    snapshot.clone_from(&list);
-    *seen_gen = sinks_gen.load(Ordering::Relaxed);
-}
-
 fn notify_loop(
     generation: u64,
-    sinks: Arc<Mutex<Vec<Arc<SharedState>>>>,
-    sinks_gen: Arc<AtomicU64>,
+    sinks: Arc<SinkRegistry>,
     stop: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
 ) {
@@ -195,13 +342,10 @@ fn notify_loop(
     let mut seen_notify = NOTIFY.load(Ordering::Acquire);
     let mut seen_quantum = QUANTUM.load(Ordering::Acquire);
     let mut ticks: u32 = 0;
-    let mut reported_skips = RT_SKIPS.load(Ordering::Relaxed);
     let mut reported_late = LATE_PASSES.load(Ordering::Relaxed);
     let mut playing = false;
     let mut check = clock::monotonic() + STREAMING_TIMEOUT;
     let mut deadline = check;
-    let mut snapshot: Vec<Arc<SharedState>> = Vec::with_capacity(4);
-    let mut seen_sinks_gen: u64 = 0;
     while !stop.load(Ordering::Acquire) && !failed.load(Ordering::Acquire) {
         futex::wait(&NOTIFY, seen_notify, clock::Deadline::Monotonic(deadline));
         seen_notify = NOTIFY.load(Ordering::Acquire);
@@ -209,7 +353,7 @@ fn notify_loop(
         if stop.load(Ordering::Acquire) || failed.load(Ordering::Acquire) {
             break;
         }
-        sync_sinks(&sinks, &sinks_gen, &mut seen_sinks_gen, &mut snapshot);
+        let snapshot = sinks.snapshot();
         let active = snapshot.iter().any(|sink| sink.wakes());
         let now = clock::monotonic();
         if now_quantum != seen_quantum || !active || !playing {
@@ -230,15 +374,6 @@ fn notify_loop(
             seen_quantum = now_quantum;
             ticks = ticks.wrapping_add(1);
             if ticks.is_multiple_of(500) {
-                let skips = RT_SKIPS.load(Ordering::Relaxed);
-                if skips != reported_skips {
-                    tracing::info!(
-                        contended = skips - reported_skips,
-                        total = skips,
-                        "audio pw-native: quanta mixed with a contended lock"
-                    );
-                    reported_skips = skips;
-                }
                 let late = LATE_PASSES.load(Ordering::Relaxed);
                 if late != reported_late {
                     tracing::info!(
@@ -265,12 +400,7 @@ fn notify_loop(
         }
     }
     if failed.load(Ordering::Acquire) {
-        let detached = {
-            let mut list = lock(&sinks);
-            let detached = std::mem::take(&mut *list);
-            sinks_gen.fetch_add(1, Ordering::Release);
-            detached
-        };
+        let detached = sinks.take_all();
         for shared in detached {
             let _ctrl = lock(&shared.ctrl_lock);
             shared.ctrl_cv.notify_all();
@@ -313,20 +443,6 @@ fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
         Err(TryLockError::WouldBlock) => None,
     }
 }
-
-/// Realtime-side `try_lock` with a short bounded spin: the other holders keep these locks for
-/// microseconds, so a brief retry avoids dropping a whole quantum to silence.
-fn try_lock_rt<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
-    for _ in 0..RT_LOCK_SPINS {
-        if let Some(guard) = try_lock(m) {
-            return Some(guard);
-        }
-        std::hint::spin_loop();
-    }
-    RT_SKIPS.fetch_add(1, Ordering::Relaxed);
-    None
-}
-
 type PwInit = unsafe extern "C" fn(*mut c_int, *mut *mut *mut c_char);
 type PwThreadLoopNew = unsafe extern "C" fn(*const c_char, *const c_void) -> *mut c_void;
 type PtrToPtr = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
@@ -428,7 +544,7 @@ static FUNCS: OnceLock<Funcs> = OnceLock::new();
 
 /// Realtime state the process callback mutates. Owned by `CallbackData`, freed after the stream is destroyed.
 struct RtState {
-    sinks: Arc<Mutex<Vec<Arc<SharedState>>>>,
+    sinks: Arc<SinkRegistry>,
     stream: *mut c_void,
     channels: usize,
     quantum: usize,
@@ -449,8 +565,7 @@ struct CallbackData {
 }
 
 struct StreamGuard {
-    sinks: Arc<Mutex<Vec<Arc<SharedState>>>>,
-    sinks_gen: Arc<AtomicU64>,
+    sinks: Arc<SinkRegistry>,
     rate: u32,
     channel_mask: u32,
     generation: u64,
@@ -493,11 +608,8 @@ impl Handle {
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        let mut list = lock(&self.stream.sinks);
-        list.retain(|s| s.id != self.sink_id);
-        self.stream.sinks_gen.fetch_add(1, Ordering::Release);
-        let remaining = list.len();
-        drop(list);
+        self.stream.sinks.detach(self.sink_id);
+        let remaining = self.stream.sinks.snapshot().len();
         tracing::debug!(id = self.sink_id, remaining, "audio pw-native: detached sink");
     }
 }
@@ -593,20 +705,23 @@ fn mix_sinks(sinks: &[Arc<SharedState>], frames: usize, ch: usize, scratch: &mut
         if !sink.running.load(Ordering::Acquire) {
             continue;
         }
-        let Some(mut ring) = try_lock_rt(&sink.ring) else {
-            continue;
-        };
+        let ring = &sink.rt_ring;
         let priming = sink.source == "spatial"
-            && !ring.primed
+            && !ring.primed()
             && frames < ring.period_frames
-            && ring.available_read_frames() < ring.reserve_frames + ring.period_frames;
-        let read = if priming { 0 } else { ring.read_cycle(&mut scratch[..samples]) };
+            && ring.queued_frames() < ring.reserve_frames + ring.period_frames;
+        let read = if priming {
+            0
+        } else {
+            ring.read_frames(&mut scratch[..samples], ring.period_frames)
+        };
         sink.pw_last_cycle_frames
             .store(frames as u32, Ordering::Release);
+        // Advance the PipeWire quantum clock by `frames` so Pacer wakes priming/starved streams;
+        // `frames_played` below tracks only actual PCM frames consumed (`read`).
         sink.pw_drained_frames.fetch_add(frames as u64, Ordering::Release);
-        drop(ring);
         scratch[read * ch..samples].fill(0.0);
-        sink.frames_played.fetch_add(frames as u64, Ordering::Relaxed);
+        sink.frames_played.fetch_add(read as u64, Ordering::Relaxed);
         let volume = f32::from_bits(sink.volume_bits.load(Ordering::Relaxed));
         let muted = sink.muted.load(Ordering::Relaxed) || super::muted();
         apply_volume_and_mute(&mut scratch[..samples], volume, muted);
@@ -657,8 +772,8 @@ unsafe fn fill(st: &mut RtState, buf: *mut PwBuffer) -> bool {
     let samples = frames * ch;
     st.callbacks += 1;
 
-    if let Some(sinks) = try_lock_rt(&st.sinks) {
-        mix_sinks(&sinks, frames, ch, &mut st.scratch, &mut st.mix);
+    if let Some(snapshot) = st.sinks.protect() {
+        mix_sinks(&snapshot, frames, ch, &mut st.scratch, &mut st.mix);
     } else {
         st.mix[..samples].fill(0.0);
     }
@@ -750,10 +865,7 @@ pub(super) fn open(spec: AudioSpec, shared: Arc<SharedState>) -> Result<Handle, 
 fn open_with(
     spec: AudioSpec,
     shared: Arc<SharedState>,
-    make_stream: impl FnOnce(
-        AudioSpec,
-        Arc<Mutex<Vec<Arc<SharedState>>>>,
-    ) -> Result<StreamGuard, String>,
+    make_stream: impl FnOnce(AudioSpec, Arc<SinkRegistry>) -> Result<StreamGuard, String>,
 ) -> Result<Handle, String> {
     connect(spec, lock(&HUB), make_stream)?.attach(shared)
 }
@@ -764,14 +876,9 @@ impl Connection {
     pub(super) fn attach(self, shared: Arc<SharedState>) -> Result<Handle, String> {
         let stream = self.0;
         let sink_id = shared.id;
-        let mut list = lock(&stream.sinks);
-        if stream.failed.load(Ordering::Acquire) {
+        let Some(sinks) = stream.sinks.attach_if_live(shared, &stream.failed) else {
             return Err("stream stopped before attaching the sink".into());
-        }
-        list.push(shared);
-        stream.sinks_gen.fetch_add(1, Ordering::Release);
-        let sinks = list.len();
-        drop(list);
+        };
         tracing::info!(id = sink_id, sinks, "audio pw-native: attached sink");
         Ok(Handle { sink_id, stream })
     }
@@ -786,29 +893,35 @@ pub(super) fn retry(spec: AudioSpec) -> Option<JoinHandle<Option<Connection>>> {
 
 fn connect(
     spec: AudioSpec,
-    mut hub: MutexGuard<'_, Option<Weak<StreamGuard>>>,
-    make_stream: impl FnOnce(
-        AudioSpec,
-        Arc<Mutex<Vec<Arc<SharedState>>>>,
-    ) -> Result<StreamGuard, String>,
+    mut hub: MutexGuard<'_, Option<HubEntry>>,
+    make_stream: impl FnOnce(AudioSpec, Arc<SinkRegistry>) -> Result<StreamGuard, String>,
 ) -> Result<Connection, String> {
     if !(1..=8).contains(&spec.channels) {
         return Err(format!("{} channels: up to 8 are native", spec.channels));
     }
-    if !native_failed()
-        && let Some(stream) = hub.as_ref().and_then(Weak::upgrade)
-    {
-        drop(hub);
-        format_matches(stream.rate, stream.channel_mask, spec)?;
-        return Ok(Connection(stream));
+    if !native_failed() {
+        let existing = hub.as_ref().and_then(|entry| {
+            Some((entry.rate, entry.channel_mask, entry.stream.upgrade()?))
+        });
+        if let Some((rate, channel_mask, stream)) = existing {
+            drop(hub);
+            format_matches(rate, channel_mask, spec)?;
+            return Ok(Connection(stream));
+        }
     }
     *hub = None;
-    let stream = Arc::new(make_stream(spec, Arc::new(Mutex::new(Vec::new())))?);
-    *hub = Some(Arc::downgrade(&stream));
+    let sinks = Arc::new(SinkRegistry::new());
+    let stream = Arc::new(make_stream(spec, Arc::clone(&sinks))?);
+    *hub = Some(HubEntry {
+        rate: spec.sample_rate,
+        channel_mask: spec.channel_mask,
+        sinks,
+        stream: Arc::downgrade(&stream),
+    });
     Ok(Connection(stream))
 }
 
-fn open_stream(spec: AudioSpec, sinks: Arc<Mutex<Vec<Arc<SharedState>>>>) -> Result<StreamGuard, String> {
+fn open_stream(spec: AudioSpec, sinks: Arc<SinkRegistry>) -> Result<StreamGuard, String> {
     static LIB: OnceLock<usize> = OnceLock::new();
     let lib = *LIB.get_or_init(|| unsafe {
         libc::dlopen(c"libpipewire-0.3.so.0".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) as usize
@@ -919,10 +1032,8 @@ fn open_stream(spec: AudioSpec, sinks: Arc<Mutex<Vec<Arc<SharedState>>>>) -> Res
         }
     };
 
-    let sinks_gen = Arc::new(AtomicU64::new(1));
     let mut guard = StreamGuard {
         sinks: Arc::clone(&sinks),
-        sinks_gen: Arc::clone(&sinks_gen),
         rate: spec.sample_rate,
         channel_mask: spec.channel_mask,
         generation,
@@ -950,13 +1061,10 @@ fn open_stream(spec: AudioSpec, sinks: Arc<Mutex<Vec<Arc<SharedState>>>>) -> Res
     let notifier = {
         let stop = Arc::clone(&stop);
         let notify_sinks = Arc::clone(&sinks);
-        let notify_sinks_gen = Arc::clone(&sinks_gen);
         let notify_failed = Arc::clone(&failed);
         std::thread::Builder::new()
             .name("pengvin audio notify".into())
-            .spawn(move || {
-                notify_loop(generation, notify_sinks, notify_sinks_gen, stop, notify_failed)
-            })
+            .spawn(move || notify_loop(generation, notify_sinks, stop, notify_failed))
             .map_err(|e| format!("notifier thread: {e}"))?
     };
     guard.notifier = Some((stop, notifier));
@@ -1017,7 +1125,7 @@ impl Drop for StreamGuard {
         if let Some(hub) = hub.as_mut()
             && hub
                 .as_ref()
-                .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self))
+                .is_some_and(|entry| std::ptr::eq(entry.stream.as_ptr(), self))
         {
             **hub = None;
         }
@@ -1027,6 +1135,8 @@ impl Drop for StreamGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::{CtrlState, PcmRing, SinkBackend};
+    use std::time::Instant;
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1041,11 +1151,14 @@ mod tests {
         use super::super::{CtrlState, PcmRing, SinkBackend};
         use std::time::Instant;
 
+        let ring = PcmRing::new(1920, 2);
+        let rt_ring = ring.shared();
         Arc::new(SharedState {
             id,
             source: "test",
             opened_at: Instant::now(),
-            ring: Mutex::new(PcmRing::new(1920, 2)),
+            ring: Mutex::new(ring),
+            rt_ring,
             ctrl_lock: Mutex::new(CtrlState {
                 running: true,
                 shutdown: false,
@@ -1067,7 +1180,7 @@ mod tests {
     fn make_test_state(
         generation: u64,
         failed: Arc<AtomicBool>,
-        sinks: Arc<Mutex<Vec<Arc<SharedState>>>>,
+        sinks: Arc<SinkRegistry>,
     ) -> *mut CallbackData {
         Box::into_raw(Box::new(CallbackData {
             generation,
@@ -1088,13 +1201,12 @@ mod tests {
 
     fn make_test_guard(
         generation: u64,
-        sinks: Arc<Mutex<Vec<Arc<SharedState>>>>,
+        sinks: Arc<SinkRegistry>,
     ) -> StreamGuard {
         let failed = Arc::new(AtomicBool::new(false));
         let state = make_test_state(generation, Arc::clone(&failed), Arc::clone(&sinks));
         StreamGuard {
             sinks,
-            sinks_gen: Arc::new(AtomicU64::new(1)),
             rate: AudioSpec::default().sample_rate,
             channel_mask: AudioSpec::default().channel_mask,
             generation,
@@ -1126,7 +1238,7 @@ mod tests {
             ..spec48
         };
 
-        let start_fake = |_: AudioSpec, sinks: Arc<Mutex<Vec<Arc<SharedState>>>>| {
+        let start_fake = |_: AudioSpec, sinks: Arc<SinkRegistry>| {
             let generation = claim_generation();
             {
                 let mut status = lock(&STREAM_STATE.0);
@@ -1188,7 +1300,10 @@ mod tests {
         let current = Arc::as_ptr(&h2.stream);
         drop(h1);
         assert!(native_active());
-        assert_eq!(lock(&HUB).as_ref().map(Weak::as_ptr), Some(current));
+        assert_eq!(
+            lock(&HUB).as_ref().map(|entry| entry.stream.as_ptr()),
+            Some(current)
+        );
 
         // 3) Failed replacement clears ACTIVE and HUB cleanly even when old handle drops after.
         FAILED.store(true, Ordering::Release);
@@ -1232,5 +1347,301 @@ mod tests {
             assert!(lock(&HUB).is_none());
             assert!(!native_active());
         }
+    }
+
+    fn test_shared(spec: AudioSpec, ring: PcmRing, source: &'static str, running: bool) -> Arc<SharedState> {
+        use super::super::{CtrlState, SinkBackend};
+        use std::time::Instant;
+
+        let rt_ring = ring.shared();
+        Arc::new(SharedState {
+            id: 1,
+            source,
+            opened_at: Instant::now(),
+            ring: Mutex::new(ring),
+            rt_ring,
+            ctrl_lock: Mutex::new(CtrlState {
+                running,
+                shutdown: false,
+            }),
+            ctrl_cv: Condvar::new(),
+            running: AtomicBool::new(running),
+            paused: AtomicBool::new(false),
+            volume_bits: AtomicU32::new(1.0_f32.to_bits()),
+            muted: AtomicBool::new(false),
+            frames_played: AtomicU64::new(0),
+            backend_kind: Mutex::new(SinkBackend::Null),
+            period_callback: Mutex::new(None),
+            pw_pacer: Mutex::new(Pacer::new(spec)),
+            pw_drained_frames: AtomicU64::new(0),
+            pw_last_cycle_frames: AtomicU32::new(0),
+        })
+    }
+    #[test]
+    fn format_pod_declares_planar_f32_with_rate_and_channels() {
+        let pod = format_pod(48_000, 0x3);
+        // Header size is the object body in bytes: object type and param id, then the properties.
+        assert_eq!(pod[0] as usize, (pod.len() - 2) * 4);
+        assert_eq!(pod[1], SPA_TYPE_OBJECT);
+        assert_eq!(pod[2], SPA_TYPE_OBJECT_FORMAT);
+        assert_eq!(pod[3], SPA_PARAM_ENUM_FORMAT);
+        // Property key, value type word and value for: F32P format, rate, channels.
+        assert_eq!(pod[16], 0x10001);
+        assert_eq!(pod[20], 0x206);
+        assert_eq!(pod[22], 0x10003);
+        assert_eq!(pod[26], 48_000);
+        assert_eq!(pod[28], 0x10004);
+        assert_eq!(pod[32], 2);
+    }
+
+    /// `SPA_FORMAT_AUDIO_position`: an Array pod of Id children naming each channel's speaker in the Windows
+    /// order (FL FR FC LFE, then the back pair, then the side pair), with no position for stereo.
+    #[test]
+    fn format_pod_names_each_surround_channel() {
+        // SPA ids: FL 3, FR 4, FC 5, LFE 6, SL 7, SR 8, RL 12, RR 13.
+        let cases: [(u32, &[u32]); 3] = [
+            (0x3, &[]),
+            (0x3f, &[3, 4, 5, 6, 12, 13]),
+            (0x63f, &[3, 4, 5, 6, 12, 13, 7, 8]),
+        ];
+        for (mask, want) in cases {
+            let channels = mask.count_ones();
+            let pod = format_pod(48_000, mask);
+            assert_eq!(pod[0] as usize, (pod.len() - 2) * 4, "{channels} channels: object size");
+            let position = &pod[34..];
+            if want.is_empty() {
+                assert!(position.is_empty(), "{channels} channels: no position");
+                continue;
+            }
+            let n = want.len();
+            assert_eq!(&position[..6], [0x10005, 0, 8 + 4 * n as u32, 13, 4, 3], "{channels} channels: array header");
+            assert_eq!(&position[6..6 + n], want, "{channels} channels: positions");
+            assert_eq!(pod.len() % 2, 0, "{channels} channels: 8-byte aligned");
+        }
+    }
+
+    #[test]
+    fn paced_requests_keep_up_across_cycles_shorter_and_longer_than_period() {
+        let cases = [
+            ("256_below_period", 256usize, 500usize),
+            ("512_above_period", 512, 469),
+            ("1024_above_period", 1024, 235),
+        ];
+        const PERIOD: usize = 480;
+        const CH: usize = 2;
+        const BUF_FRAMES: usize = 1920;
+
+        for (name, cycle, cycles) in cases {
+            let ring = PcmRing::new(BUF_FRAMES, CH);
+            let rt_ring = ring.shared();
+            let shared = Arc::new(SharedState {
+                id: 1,
+                source: "test",
+                opened_at: Instant::now(),
+                ring: Mutex::new(ring),
+                rt_ring,
+                ctrl_lock: Mutex::new(CtrlState {
+                    running: true,
+                    shutdown: false,
+                }),
+                ctrl_cv: Condvar::new(),
+                running: AtomicBool::new(true),
+                paused: AtomicBool::new(false),
+                volume_bits: AtomicU32::new(1.0_f32.to_bits()),
+                muted: AtomicBool::new(false),
+                frames_played: AtomicU64::new(0),
+                backend_kind: Mutex::new(SinkBackend::Null),
+                period_callback: Mutex::new(None),
+                pw_pacer: Mutex::new(Pacer::new(AudioSpec::default())),
+                pw_drained_frames: AtomicU64::new(0),
+                pw_last_cycle_frames: AtomicU32::new(0),
+            });
+
+            let period_pcm = vec![0.25_f32; PERIOD * CH];
+            // Title pre-fills two 480-frame periods (matching WASAPI's initial cushion) before start.
+            shared.ring.lock().unwrap().write_frames(&period_pcm);
+            shared.ring.lock().unwrap().write_frames(&period_pcm);
+            let mut scratch = vec![0.0_f32; cycle * CH];
+            let mut mix = vec![0.0_f32; cycle * CH];
+            let sinks = [Arc::clone(&shared)];
+
+            let mut total_written = (2 * PERIOD) as u64;
+            let mut total_played = 0u64;
+            let mut steady_underruns = 0u64;
+
+            let at = |n: usize| {
+                let frames = (n * cycle) as u64;
+                Duration::from_secs(1) + Duration::from_nanos(frames * 1_000_000_000 / 48_000)
+            };
+            let mut last = Duration::ZERO;
+            for step in 0..cycles {
+                let before_underruns = shared.ring.lock().unwrap().underruns();
+                mix_sinks(&sinks, cycle, CH, &mut scratch, &mut mix);
+                total_played += cycle as u64;
+                if step > 0 || cycle <= 2 * PERIOD {
+                    steady_underruns += shared.ring.lock().unwrap().underruns() - before_underruns;
+                }
+
+                let mut now = at(step);
+                let mut pacer = shared.pw_pacer.lock().unwrap();
+                while now < at(step + 1) {
+                    if pacer.request(&shared, now) {
+                        assert!(now >= last + Duration::from_millis(9), "case {name}: burst");
+                        last = now;
+                        let next = pacer.next;
+                        assert!(
+                            !pacer.request(&shared, next),
+                            "case {name}: unanswered wake"
+                        );
+                        let w = shared.ring.lock().unwrap().write_frames(&period_pcm);
+                        assert_eq!(w, PERIOD, "case {name}: ring must accept a full period");
+                        total_written += w as u64;
+                    }
+                    if pacer.next <= now {
+                        break;
+                    }
+                    now = pacer.next;
+                }
+            }
+
+            assert_eq!(steady_underruns, 0, "case {name}: steady-state underruns");
+            assert!(
+                total_written >= total_played,
+                "case {name}: frames_written ({total_written}) fell behind frames_played ({total_played})"
+            );
+            assert!(
+                total_written - total_played <= BUF_FRAMES as u64,
+                "case {name}: frames_written ({total_written}) ran too far ahead of frames_played ({total_played})"
+            );
+        }
+    }
+
+    #[test]
+    fn mix_sinks_accounts_only_frames_actually_consumed() {
+        const CH: usize = 2;
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+            channel_mask: 0x3,
+            period_frames: 480,
+            buffer_frames: 1920,
+            reserve_frames: 0,
+            ..AudioSpec::default()
+        };
+        let shared = test_shared(spec, PcmRing::new(1920, CH), "test", true);
+        let sinks = [Arc::clone(&shared)];
+        let mut scratch = vec![0.0_f32; 480 * CH];
+        let mut mix = vec![0.0_f32; 480 * CH];
+
+        let mut partial = Vec::with_capacity(100 * CH);
+        for _ in 0..100 {
+            partial.push(0.5_f32);
+            partial.push(-0.25_f32);
+        }
+        assert_eq!(shared.ring.lock().unwrap().write_frames(&partial), 100);
+
+        mix_sinks(&sinks, 480, CH, &mut scratch, &mut mix);
+        assert_eq!(shared.pw_drained_frames.load(Ordering::Acquire), 480);
+        assert_eq!(shared.frames_played.load(Ordering::Relaxed), 100);
+        assert_eq!(&mix[..4], &[0.5, -0.25, 0.5, -0.25]);
+        assert_eq!(&mix[100 * CH..], vec![0.0; 380 * CH].as_slice());
+
+        // A zero read advances the PipeWire quantum clock (so Pacer wakes the producer),
+        // does not advance `frames_played`, and counts one underrun.
+        let before = shared.ring.lock().unwrap().underruns();
+        mix_sinks(&sinks, 480, CH, &mut scratch, &mut mix);
+        assert_eq!(shared.pw_drained_frames.load(Ordering::Acquire), 960);
+        assert_eq!(shared.frames_played.load(Ordering::Relaxed), 100);
+        assert_eq!(shared.ring.lock().unwrap().underruns(), before + 1);
+        assert!(mix.iter().all(|&sample| sample == 0.0));
+
+        // A short write is accounted in `frames_played` by exactly the frames it held.
+        let mut partial = Vec::with_capacity(300 * CH);
+        for _ in 0..300 {
+            partial.push(0.125_f32);
+            partial.push(0.25_f32);
+        }
+        assert_eq!(shared.ring.lock().unwrap().write_frames(&partial), 300);
+        mix_sinks(&sinks, 480, CH, &mut scratch, &mut mix);
+        assert_eq!(shared.pw_drained_frames.load(Ordering::Acquire), 1440);
+        assert_eq!(shared.frames_played.load(Ordering::Relaxed), 400);
+    }
+
+    #[test]
+    fn mix_sinks_does_not_account_priming_silence_as_played() {
+        const CH: usize = 2;
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+            channel_mask: 0x3,
+            period_frames: 480,
+            buffer_frames: 1920,
+            reserve_frames: 1920,
+            ..AudioSpec::default()
+        };
+        let ring = PcmRing::for_sink(spec, true);
+        let shared = test_shared(spec, ring, "spatial", true);
+        let sinks = [Arc::clone(&shared)];
+        let mut scratch = vec![0.0_f32; 256 * CH];
+        let mut mix = vec![0.0_f32; 256 * CH];
+        let mut pcm = vec![0.5_f32; 100 * CH];
+        pcm[1] = -0.5;
+        assert_eq!(shared.ring.lock().unwrap().write_frames(&pcm), 100);
+        mix_sinks(&sinks, 256, CH, &mut scratch, &mut mix);
+        assert_eq!(shared.pw_drained_frames.load(Ordering::Acquire), 256);
+        assert_eq!(shared.frames_played.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.ring.lock().unwrap().underruns(), 0);
+        assert!(mix.iter().all(|&sample| sample == 0.0));
+    }
+
+    #[test]
+    fn pacer_wakes_empty_priming_stream_on_first_quantum() {
+        const CH: usize = 2;
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+            channel_mask: 0x3,
+            period_frames: 480,
+            buffer_frames: 1920,
+            reserve_frames: 1920,
+            ..AudioSpec::default()
+        };
+        let shared = test_shared(spec, PcmRing::for_sink(spec, true), "spatial", true);
+        let sinks = [Arc::clone(&shared)];
+        let mut scratch = vec![0.0_f32; 512 * CH];
+        let mut mix = vec![0.0_f32; 512 * CH];
+
+        // Even with 0 frames written (freshly opened spatial stream), the first quantum must
+        // advance `pw_drained_frames` so `Pacer::request` wakes the producer to fill the reserve.
+        mix_sinks(&sinks, 512, CH, &mut scratch, &mut mix);
+        assert_eq!(shared.frames_played.load(Ordering::Relaxed), 0);
+        let mut pacer = shared.pw_pacer.lock().unwrap();
+        assert!(
+            pacer.request(&shared, Duration::from_millis(10)),
+            "pacer must wake an empty priming spatial stream instead of deadlocking at (0, 0)"
+        );
+    }
+
+    #[test]
+    fn sink_registry_snapshot_survives_detach_while_rt_guard_is_held() {
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+            channel_mask: 0x3,
+            period_frames: 480,
+            buffer_frames: 1920,
+            reserve_frames: 0,
+            ..AudioSpec::default()
+        };
+        let shared = test_shared(spec, PcmRing::new(1920, 2), "test", true);
+        let registry = SinkRegistry::new();
+        assert_eq!(registry.attach(Arc::clone(&shared)), 1);
+        let guard = registry.protect().expect("snapshot guard");
+        assert_eq!(guard.len(), 1);
+        registry.detach(shared.id);
+        // The reader's hazard keeps the older snapshot alive until the guard drops.
+        assert_eq!(guard.len(), 1);
+        drop(guard);
+        assert!(registry.protect().expect("snapshot guard").is_empty());
     }
 }

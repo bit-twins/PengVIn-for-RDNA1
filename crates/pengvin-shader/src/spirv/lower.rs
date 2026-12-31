@@ -368,6 +368,8 @@ pub(crate) struct LoweringCtx<'a> {
     pub(crate) barriers_left_out: HashSet<usize>,
     pub(crate) resource_barrier_memory: u32,
     pub(crate) ray_nodes_fn: Option<u32>,
+    /// The parts-off switch bit loaded once in the entry block, as a bool: true when BVH hits must be skipped.
+    pub(crate) rq_part_off_disabled: Option<u32>,
     pub(crate) formatted_load_x_fn: [Option<u32>; 3],
     pub(crate) turns_fn: Option<u32>,
     num_workgroups_var: Option<u32>,
@@ -596,17 +598,25 @@ struct ComputeProgram {
 
 impl ComputeProgram {
     fn is(&self, program: &[u8], opts: &ShaderOptions) -> bool {
-        use sha2::Digest;
-
         opts.variants.is_none()
             && self.matches_abi(program, opts)
-            && sha2::Sha256::digest(program)[..] == self.sha256
+            && self.matches_hash(program)
+    }
+
+    fn matches_hash(&self, program: &[u8]) -> bool {
+        use sha2::Digest;
+
+        sha2::Sha256::digest(program)[..] == self.sha256
     }
 
     fn matches_abi(&self, program: &[u8], opts: &ShaderOptions) -> bool {
+        self.matches_abi_len(program.len(), opts)
+    }
+
+    fn matches_abi_len(&self, len: usize, opts: &ShaderOptions) -> bool {
         use crate::native::{ResourceType, RootType, UsedResource};
 
-        program.len() == self.len
+        len == self.len
             && opts.stage == ShaderStage::Compute
             && opts.workgroup_size == self.workgroup_size
             && opts.compute_rsrc2 == self.rsrc2
@@ -752,17 +762,7 @@ const S28_GRID: ComputeProgram = ComputeProgram {
 };
 
 fn is_s28_grid(program: &[u8], opts: &ShaderOptions) -> bool {
-    opts.target.fast_shaders
-        && fast_lds_ray_nodes(&opts.target)
-        && matches!(opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
-        && opts.target.native_lanes()
-        && !opts.target.nvidia_shapes
-        && opts.wave64
-        && opts.harness.is_none()
-        && opts.probe.is_none()
-        && opts.card_range.is_none()
-        && opts.card_check.is_none()
-        && S28_GRID.is(program, opts)
+    s28_grid_abi(program.len(), opts) && S28_GRID.matches_hash(program)
 }
 
 // None of the three fast LDS compute programs contains a BVH instruction.
@@ -770,7 +770,86 @@ fn is_s28_grid(program: &[u8], opts: &ShaderOptions) -> bool {
 // while NVIDIA uses Lowered for console BVH and Structures for host RT.
 pub(super) fn fast_lds_ray_nodes(target: &super::Target) -> bool {
     target.ray_nodes == super::RayNodes::Structures
-        || (target.nvidia_shapes && target.ray_nodes == super::RayNodes::Lowered)
+        || ((target.nvidia_shapes || target.gfx == super::HostGfx::Gfx10_1)
+            && target.ray_nodes == super::RayNodes::Lowered)
+}
+
+fn fast_lds_target(target: &super::Target) -> bool {
+    target.fast_shaders
+        && fast_lds_ray_nodes(target)
+        && (target.gfx != super::HostGfx::Gfx11 || target.nvidia_shapes)
+}
+
+pub(crate) fn s49_injection_abi(program_len: usize, opts: &ShaderOptions) -> bool {
+    fast_lds_target(&opts.target)
+        && opts.variants.is_none()
+        && S49_INJECTION.matches_abi_len(program_len, opts)
+}
+
+fn is_s49_injection(program: &[u8], opts: &ShaderOptions) -> bool {
+    s49_injection_abi(program.len(), opts) && S49_INJECTION.matches_hash(program)
+}
+
+pub(crate) fn s83_bloom_abi(program_len: usize, opts: &ShaderOptions) -> bool {
+    fast_lds_target(&opts.target)
+        && opts.variants.is_none()
+        && S83_BLOOM.matches_abi_len(program_len, opts)
+}
+
+fn is_s83_bloom(program: &[u8], opts: &ShaderOptions) -> bool {
+    s83_bloom_abi(program.len(), opts) && S83_BLOOM.matches_hash(program)
+}
+
+#[cfg(test)]
+pub(crate) fn s46_raymarch_abi(program_len: usize, opts: &ShaderOptions) -> bool {
+    fast_lds_target(&opts.target)
+        && opts.variants.is_none()
+        && S46_RAYMARCH.matches_abi_len(program_len, opts)
+}
+
+pub(crate) fn s28_grid_abi(program_len: usize, opts: &ShaderOptions) -> bool {
+    opts.target.fast_shaders
+        && fast_lds_ray_nodes(&opts.target)
+        && matches!(
+            opts.target.gfx,
+            super::HostGfx::Gfx10_1 | super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12
+        )
+        && opts.target.native_lanes()
+        && !opts.target.nvidia_shapes
+        && opts.wave64
+        && opts.harness.is_none()
+        && opts.probe.is_none()
+        && opts.card_range.is_none()
+        && opts.card_check.is_none()
+        && opts.variants.is_none()
+        && S28_GRID.matches_abi_len(program_len, opts)
+}
+
+pub(crate) const FORCE_S28: u8 = 1;
+pub(crate) const FORCE_S46: u8 = 2;
+pub(crate) const FORCE_S83: u8 = 4;
+pub(crate) const FORCE_S49: u8 = 8;
+pub(crate) const FORCE_S46_CODE: u8 = 16;
+
+#[cfg(test)]
+thread_local! {
+    static FORCED_FAST_PATHS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn force_fast_paths(bits: u8) {
+    FORCED_FAST_PATHS.with(|forced| forced.set(bits));
+}
+
+#[cfg(test)]
+fn fast_path_forced(bit: u8) -> bool {
+    FORCED_FAST_PATHS.with(|forced| forced.get() & bit != 0)
+}
+
+#[cfg(not(test))]
+#[inline]
+fn fast_path_forced(_bit: u8) -> bool {
+    false
 }
 
 pub(super) fn clean_lanes(
@@ -1065,9 +1144,7 @@ pub(crate) fn lower_program<'a>(
         super::tsharp::Tsharps::default()
     };
 
-    let fast_lds = opts.target.fast_shaders
-        && fast_lds_ray_nodes(&opts.target)
-        && (opts.target.gfx != super::HostGfx::Gfx11 || opts.target.nvidia_shapes);
+    let fast_lds = fast_lds_target(&opts.target);
     let (fast_lds_wave32, fast_lds_bloom) = fast_lds_gates(
         &opts.target,
         clean_lanes,
@@ -1133,9 +1210,18 @@ pub(crate) fn lower_program<'a>(
         s45_material: (native_lanes && !nvidia_shapes && !wave_halves || wave_halves && opts.target.nvk_ir)
             && is_s45_material(&plan.program, opts),
         material_table: None,
-        s46_raymarch: fast_lds_wave32 && lds_dwords == 512 && S46_RAYMARCH.is(&plan.program, opts),
-        s83_bloom: fast_lds && fast_lds_bloom && lds_dwords == 2048 && opts.wave64 && S83_BLOOM.is(&plan.program, opts),
-        s49_injection: fast_lds && fast_lds_wave32 && lds_dwords == 768 && S49_INJECTION.is(&plan.program, opts),
+        s46_raymarch: fast_lds_wave32
+            && lds_dwords == 512
+            && (S46_RAYMARCH.is(&plan.program, opts) || fast_path_forced(FORCE_S46)),
+        s83_bloom: fast_lds
+            && fast_lds_bloom
+            && lds_dwords == 2048
+            && opts.wave64
+            && (is_s83_bloom(&plan.program, opts) || fast_path_forced(FORCE_S83)),
+        s49_injection: fast_lds
+            && fast_lds_wave32
+            && lds_dwords == 768
+            && (is_s49_injection(&plan.program, opts) || fast_path_forced(FORCE_S49)),
         lds_sink: if opts.null_window() {
             lds_dwords.max(1).next_multiple_of(4) + 4 <= max_lds_bytes / 4
         } else {
@@ -1177,6 +1263,7 @@ pub(crate) fn lower_program<'a>(
         barriers_left_out: if opts.stage == ShaderStage::Mesh { cfg.barriers_left_out() } else { HashSet::new() },
         resource_barrier_memory: resource_barrier_memory(cfg, opts, wg),
         ray_nodes_fn: None,
+        rq_part_off_disabled: None,
         formatted_load_x_fn: [None; 3],
         turns_fn: None,
         num_workgroups_var: None,
@@ -1514,6 +1601,7 @@ pub(crate) fn lower_program<'a>(
         }
         ctx.start_masks();
     }
+    ctx.hoist_rq_part_off();
     if cfg.modifies_exec {
         ctx.exec_in = super::execflow::analyze_with_masks(
             cfg,
@@ -5786,7 +5874,9 @@ impl<'a> LoweringCtx<'a> {
         } else {
             None
         };
-        if self.loops.is_empty() && is_s28_grid(&self.plan.program, self.opts) {
+        if self.loops.is_empty()
+            && (is_s28_grid(&self.plan.program, self.opts) || fast_path_forced(FORCE_S28))
+        {
             self.preload_s28_exposure()?;
         }
         let preload_gather = self.loops.is_empty() && self.gather_entry.is_some();
@@ -7614,7 +7704,8 @@ impl<'a> LoweringCtx<'a> {
                 _ => {}
             }
         }
-        if self.s46_raymarch && self.code_space
+        if self.s46_raymarch
+            && (self.code_space || fast_path_forced(FORCE_S46_CODE))
             && matches!(inst.offset, 0x400 | 0x408 | 0x444 | 0x44c)
         {
             self.s46_offset(inst.offset);
