@@ -1297,12 +1297,19 @@ impl Um {
         let Some(kind) = self.vram else {
             return false;
         };
+        let Ok(ctx) = crate::vk::VkContext::global() else {
+            return false;
+        };
+        let heap = ctx.memory_properties.memoryTypes[kind as usize].heapIndex;
+        let headroom = ctx.heap_headroom(heap);
         let need = bytes.saturating_add(spare);
-        let physical = crate::d3d12x::accounts::refresh_budget();
-        let physical_fits = physical.vram_total == 0
-            || physical.vram_total.saturating_sub(physical.vram_used) >= need;
-        let fits = physical_fits
-            && crate::vk::VkContext::global().is_ok_and(|ctx| ctx.device_local_fits(kind, need));
+        let mut physical = crate::d3d12x::accounts::refresh_budget();
+        if !physical_card_fits(bytes, headroom, physical.vram_total, physical.vram_used) {
+            physical = crate::d3d12x::accounts::refresh_budget_sample(std::time::Duration::ZERO);
+        }
+        let physical_fits =
+            physical_card_fits(bytes, headroom, physical.vram_total, physical.vram_used);
+        let fits = physical_fits && ctx.device_local_fits(kind, need);
         if !fits {
             static LEFT: [AtomicU64; ORIGINS.len()] = [const { AtomicU64::new(0) }; ORIGINS.len()];
             let k = ORIGINS.iter().position(|&o| o == origin).unwrap_or(0);
@@ -2423,6 +2430,11 @@ pub fn gpu_only_keep_cpu_intact(at: usize) -> Option<bool> {
     um.state().kept.get(&at).map(|kept| !kept.broken)
 }
 
+fn physical_card_fits(bytes: u64, headroom: u64, physical_total: u64, physical_used: u64) -> bool {
+    physical_total == 0
+        || physical_total.saturating_sub(physical_used) >= bytes.saturating_add(headroom)
+}
+
 fn capped_free_vram(driver_free: u64, physical_total: u64, physical_used: u64) -> u64 {
     if physical_total == 0 {
         return driver_free;
@@ -2431,10 +2443,17 @@ fn capped_free_vram(driver_free: u64, physical_total: u64, physical_used: u64) -
 }
 
 fn settle_reserve(headroom: u64, burst: u64, vram_total: u64) -> u64 {
-    headroom
+    let base = headroom
         .saturating_add(burst)
-        .clamp(2 * headroom, 4 * headroom)
-        .max(crate::d3d12x::accounts::vram_reserve_bytes(vram_total))
+        .clamp(2 * headroom, 4 * headroom);
+    // Keep Tier 2 residency eviction below Tier 1 (`pager_vram` / `slot_map` at `vram_reserve_bytes`)
+    // on <= 10 GiB cards so `KEEP_FREE` / `card_reserve()` stays at 256..512 MiB instead of inflating
+    // past 1.5 GiB and stranding `Ours`/`Images` pools in system RAM over PCIe.
+    if vram_total <= 10 * (1 << 30) {
+        base
+    } else {
+        base.max(crate::d3d12x::accounts::vram_reserve_bytes(vram_total))
+    }
 }
 
 pub struct PagerHeap {
@@ -2444,7 +2463,7 @@ pub struct PagerHeap {
     pub headroom: u64,
 }
 
-pub fn pager_heap() -> Option<PagerHeap> {
+fn pager_heap_with_fresh(fresh: bool) -> Option<PagerHeap> {
     let um = get()?;
     let heap = um.ctx.memory_properties.memoryTypes[um.vram? as usize].heapIndex;
     let size = um.ctx.memory_properties.memoryHeaps[heap as usize].size;
@@ -2453,13 +2472,21 @@ pub fn pager_heap() -> Option<PagerHeap> {
         return None;
     }
     let headroom = um.ctx.heap_headroom(heap);
-    let physical = crate::d3d12x::accounts::refresh_budget();
+    let physical = if fresh {
+        crate::d3d12x::accounts::refresh_budget_sample(std::time::Duration::ZERO)
+    } else {
+        crate::d3d12x::accounts::refresh_budget()
+    };
     Some(PagerHeap {
         rdna: um.ctx.host().menu.rdna,
         free: capped_free_vram(budget.min(size).saturating_sub(used), physical.vram_total, physical.vram_used),
         reserve: crate::d3d12x::accounts::vram_reserve_bytes(size).max(headroom),
         headroom,
     })
+}
+
+pub fn pager_heap() -> Option<PagerHeap> {
+    pager_heap_with_fresh(false)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2472,7 +2499,10 @@ pub enum PagerAllocError {
 
 pub fn pager_memory_checked(bytes: usize) -> Result<(u64, usize), PagerAllocError> {
     let um = get().ok_or(PagerAllocError::NoMemory)?;
-    let room = pager_heap().ok_or(PagerAllocError::Budget)?;
+    let mut room = pager_heap_with_fresh(false).ok_or(PagerAllocError::Budget)?;
+    if room.free.saturating_sub(room.reserve) < bytes as u64 {
+        room = pager_heap_with_fresh(true).ok_or(PagerAllocError::Budget)?;
+    }
     if room.free.saturating_sub(room.reserve) < bytes as u64 {
         return Err(PagerAllocError::Budget);
     }
@@ -5179,11 +5209,26 @@ mod tests {
     }
 
     #[test]
-    fn settle_reserve_keeps_the_8gb_physical_reserve_floor() {
+    fn physical_card_fits_guards_real_oom_without_blocking_normal_8gb_pools() {
         let vram_total = 8176 * TEST_MIB;
-        let reserve = settle_reserve(128 * TEST_MIB, 0, vram_total);
-        assert_eq!(reserve, crate::d3d12x::accounts::vram_reserve_bytes(vram_total));
-        assert!(reserve >= 896 * TEST_MIB, "the old 4*headroom 512 MiB clamp no longer undercuts 8 GB");
+        let headroom = 128 * TEST_MIB;
+        // 7.1 GiB used -> ~906 MiB free: 4 MiB Ours and 64 MiB Images must stay on card.
+        assert!(physical_card_fits(4 * TEST_MIB, headroom, vram_total, 7270 * TEST_MIB));
+        assert!(physical_card_fits(64 * TEST_MIB, headroom, vram_total, 7270 * TEST_MIB));
+        // Only 150 MiB free: 64 MiB + 128 MiB headroom = 192 MiB -> spills to avoid OOM.
+        assert!(!physical_card_fits(64 * TEST_MIB, headroom, vram_total, 8026 * TEST_MIB));
+        // Unknown physical total falls back to allowing driver-side check.
+        assert!(physical_card_fits(64 * TEST_MIB, headroom, 0, 8026 * TEST_MIB));
+    }
+
+    #[test]
+    fn settle_reserve_stays_below_pager_tier_on_8gb_and_keeps_floor_on_large_cards() {
+        let vram_total = 8176 * TEST_MIB;
+        // On 8 GB (<= 10 GiB), Tier 2 stays at 2..4 * headroom (256..512 MiB) so Tier 1
+        // (`pager_vram` / `slot_map` at 896 MiB) yields first and `KEEP_FREE` does not inflate.
+        assert_eq!(settle_reserve(128 * TEST_MIB, 0, vram_total), 256 * TEST_MIB);
+        assert_eq!(settle_reserve(128 * TEST_MIB, 512 * TEST_MIB, vram_total), 512 * TEST_MIB);
+        // On > 10 GiB cards, keep the physical reserve floor.
         assert!(settle_reserve(128 * TEST_MIB, 0, 24 * TEST_GIB) >= 2048 * TEST_MIB);
         assert_eq!(
             settle_reserve(768 * TEST_MIB, 0, 8 * TEST_GIB),

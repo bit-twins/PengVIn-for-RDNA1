@@ -229,16 +229,54 @@ impl PoolPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueueFacts {
     pub extra_groups_costly: bool,
+    /// Concurrent submissions across more than one active compute queue on RDNA 2 under RADV
+    /// (or when explicitly opted in via `PENGVIN_SINGLE_COMPUTE_QUEUE=1` on RDNA 1 kernels
+    /// hitting `Fence fallback timer expired on ring comp_1.1.1`) collapse compute submissions
+    /// to one active queue to avoid MEC1 dropped EOP interrupts.
+    pub single_active_compute_queue: bool,
     pub provider_takes_a_queue: bool,
 }
 
 impl QueueFacts {
-    pub(super) fn of(driver: u32, arena: bool, compute_lanes: bool) -> Self {
+    pub(super) fn of(
+        driver: u32,
+        vendor: u32,
+        device: u32,
+        name: &str,
+        arena: bool,
+        compute_lanes: bool,
+    ) -> Self {
+        let opt_in = std::env::var("PENGVIN_SINGLE_COMPUTE_QUEUE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+        Self::of_with_opt_in(driver, vendor, device, name, arena, compute_lanes, opt_in)
+    }
+
+    pub(super) fn of_with_opt_in(
+        driver: u32,
+        vendor: u32,
+        device: u32,
+        name: &str,
+        arena: bool,
+        compute_lanes: bool,
+        single_compute_opt_in: bool,
+    ) -> Self {
         // Named for what the host does, never for who made it. Extra channel groups were
-        // proved costly on NVIDIA's GSP firmware (#755 U70, the plan `kowalski` made); the
-        // arena's sparse binds need a queue wherever the arena is the provider.
+        // proved costly on NVIDIA's GSP firmware (#755 U70, the plan `kowalski` made);
+        // RDNA 2 under RADV uses a single active compute queue to avoid MEC1 pipes 2–3 EOP drops;
+        // RDNA 1 keeps all 4 compute queues (3 title compute + urgent lane) by default because
+        // fewer queues regress 1% lows/p99 on Navi 10/12, while honoring an opt-in override for
+        // systems experiencing frequent `comp_1.1.1` kernel fence fallback stalls; the arena's
+        // sparse binds need a queue wherever the arena is the provider.
+        let rdna = MenuFacts::resolve(vendor, device, name).rdna;
+        let single_active_compute_queue = driver == VK_DRIVER_ID_MESA_RADV
+            && (rdna == Rdna::Rdna2
+                || (single_compute_opt_in
+                    && vendor == MenuFacts::VENDOR_AMD
+                    && MenuFacts::discrete_rdna1(device)));
         Self {
             extra_groups_costly: driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY || !compute_lanes,
+            single_active_compute_queue,
             provider_takes_a_queue: arena,
         }
     }
@@ -832,6 +870,11 @@ impl MenuFacts {
             return false;
         }
         device >= 0x2680
+    }
+
+    pub fn discrete_rdna1(device: u32) -> bool {
+        // Navi 10 (RX 5600/5700), Navi 14 (RX 5300/5500), Navi 12 (V520/BC-160/5600M).
+        matches!(device, 0x7310..=0x731F | 0x7340..=0x734F | 0x7360..=0x736F)
     }
 
     pub fn discrete_rdna2(device: u32) -> bool {

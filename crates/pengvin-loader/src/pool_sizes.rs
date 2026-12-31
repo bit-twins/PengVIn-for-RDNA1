@@ -22,6 +22,10 @@ pub const POOL_2_LARGEST_MB: u64 = 4095;
 /// allocator, the heap can reserve more than 4 GiB (only committing 64 MiB chunks as used).
 const POOL_2_DEMAND_LARGEST_MB: u64 = 8192;
 
+/// Extra virtual Pool 2 reservation under `slot2_demand` to absorb 64 MiB chunk fragmentation;
+/// backed lazily only when committed, so unused headroom costs zero VRAM.
+const SLOT2_ROOM_MB: u64 = 512;
+
 /// Extra Pool 2 headroom when high graphics settings combine with renders above 1440p: the
 /// `slot2_demand` allocator uses 64 MiB chunks, and 4K Native + full Ultra overrides exceeds
 /// 4,095 MiB. Rounding up to 64 MiB multiples keeps the whole reservation chunk-aligned.
@@ -202,12 +206,36 @@ pub struct BootSizing {
     pub slot2_demand: bool,
 }
 
+/// Resolved Pool 2 target size (MiB) when `slot2_demand` is active: always reserves at least
+/// `SERIES_X_POOL_2_MB + SLOT2_ROOM_MB` (2,711 MiB) on Series S as well as Series X so 64 MiB
+/// chunk fragmentation and interior/exterior streaming transitions (e.g. Chapter 4 exit door,
+/// `#21` / `#11`) cannot exhaust the 1,277 MiB Series S virtual heap and assert at `+0x2219650`.
+/// Because `slot2_demand` commits 64 MiB chunks lazily on demand, unused virtual headroom costs
+/// zero physical VRAM.
+fn demand_pool_2_mb(base_mb: u64) -> u64 {
+    base_mb
+        .max(SERIES_X_POOL_2_MB)
+        .saturating_add(SLOT2_ROOM_MB)
+        .min(POOL_2_DEMAND_LARGEST_MB)
+}
+
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its code yet.
 pub unsafe fn apply(base: usize, size: usize, sizing: BootSizing) {
     let Some((pool_2_mb, transient_mb, why)) =
         target_sizes(sizing.render, sizing.heavy_graphics, sizing.slot2_demand)
     else {
+        if sizing.slot2_demand {
+            let mb = demand_pool_2_mb(SERIES_X_POOL_2_MB);
+            let code = pool_2_code(mb);
+            // SAFETY: the caller's promise.
+            if unsafe { write_all(base, size, "pool 2", &[(&POOL_2[0], code.clone()), (&POOL_2[1], code)]) } {
+                println!(
+                    "pool 2: {mb} MiB on either console for slot 2's 64 MiB chunks (backed only when used), in place of 2199 (Series X) and 1277 (Series S)"
+                );
+            }
+            return;
+        }
         let code = pool_2_code(SERIES_X_POOL_2_MB);
         // SAFETY: the caller's promise.
         if let Some(why) =
@@ -217,6 +245,11 @@ pub unsafe fn apply(base: usize, size: usize, sizing: BootSizing) {
             println!("pool 2: {SERIES_X_POOL_2_MB} MiB as a Series S too {why}, in place of 1277");
         }
         return;
+    };
+    let pool_2_mb = if sizing.slot2_demand {
+        demand_pool_2_mb(pool_2_mb)
+    } else {
+        pool_2_mb
     };
     let code = pool_2_code(pool_2_mb);
     // SAFETY: the caller's promise.
@@ -290,6 +323,11 @@ mod tests {
         assert_eq!(p_4k_heavy_64 % POOL_2_CHUNK_MB, 0);
         assert!(p_4k_heavy_64 <= POOL_2_DEMAND_LARGEST_MB);
         assert_eq!(t_4k_heavy_64, t_4k_stock);
+
+        // With slot2_demand, Series S also gets Series X + 512 MiB chunk-fragmentation virtual room.
+        assert_eq!(demand_pool_2_mb(1277), SERIES_X_POOL_2_MB + SLOT2_ROOM_MB);
+        assert_eq!(demand_pool_2_mb(SERIES_X_POOL_2_MB), SERIES_X_POOL_2_MB + SLOT2_ROOM_MB);
+        assert_eq!(demand_pool_2_mb(POOL_2_DEMAND_LARGEST_MB), POOL_2_DEMAND_LARGEST_MB);
     }
 
     #[test]

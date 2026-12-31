@@ -353,6 +353,7 @@ pub struct VkContext {
     compute_queue: VkQueueHandle,
     transfer_queue: VkQueueHandle,
     lanes: Vec<VkQueueHandle>,
+    kept_lane: Option<usize>,
     urgent_lane: Option<usize>,
     framegen_present: Option<VkQueueHandle>,
     framegen_acquire: Option<VkQueueHandle>,
@@ -1544,12 +1545,22 @@ impl VkContext {
         };
 
         let compute_lanes = crate::settings::settings().compute_lanes;
+        let framegen_present_wanted = super::framegen::wanted();
+        let queue_facts = QueueFacts::of(
+            driver_props.driverID,
+            props.vendorID,
+            props.deviceID,
+            &device_name,
+            arena_wanted,
+            compute_lanes,
+        );
         let mut queue_plan = plan_queues(
             physical_device,
             &inst,
-            QueueFacts::of(driver_props.driverID, arena_wanted, compute_lanes),
+            queue_facts,
+            framegen_present_wanted,
         )?;
-        let framegen_acquire_family = queue_plan.spare.filter(|_| compute_lanes && super::framegen::wanted());
+        let framegen_acquire_family = queue_plan.spare.filter(|_| compute_lanes && framegen_present_wanted);
         if let Some(family) = framegen_acquire_family {
             queue_plan.family_counts.push((family, 1));
         }
@@ -1617,8 +1628,15 @@ impl VkContext {
         let compute_queue = get_or_fetch_queue(queue_plan.compute.0, queue_plan.compute.1);
         let transfer_queue = get_or_fetch_queue(queue_plan.transfer.0, queue_plan.transfer.1);
         let lane_keys = lane_queues(&queue_plan);
-        let framegen_key = super::framegen::wanted()
-            .then(|| urgent_lane_of(&lane_keys, queue_plan.graphics.0, queue_plan.compute.0))
+        let kept_lane = kept_lane_of(
+            &lane_keys,
+            queue_plan.graphics.0,
+            queue_plan.compute.0,
+            queue_facts.single_active_compute_queue,
+            framegen_present_wanted,
+        );
+        let framegen_key = framegen_present_wanted
+            .then_some(kept_lane)
             .flatten()
             .map(|l| lane_keys[l]);
         let framegen_acquire = framegen_acquire_family.map(|family| get_or_fetch_queue(family, 0));
@@ -1629,7 +1647,7 @@ impl VkContext {
         let framegen_present = framegen_key.map(|(family, index)| get_or_fetch_queue(family, index));
         super::framegen::device_made(framegen_present.is_some());
         let sparse_queue = queue_plan.arena.map(|(family, index)| get_or_fetch_queue(family, index));
-        let urgent_lane = urgent_lane_of(&lane_keys, queue_plan.graphics.0, queue_plan.compute.0);
+        let urgent_lane = (!queue_facts.single_active_compute_queue).then_some(kept_lane).flatten();
 
         let cache_info = VkPipelineCacheCreateInfo {
             sType: VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
@@ -1876,6 +1894,7 @@ impl VkContext {
             compute_queue,
             transfer_queue,
             lanes,
+            kept_lane,
             urgent_lane,
             framegen_present,
             framegen_acquire,
@@ -1916,7 +1935,7 @@ impl VkContext {
     }
 
     pub fn kept_lane(&self) -> Option<usize> {
-        self.urgent_lane
+        self.kept_lane
     }
 
     pub(crate) fn framegen_present_queue(&self) -> Option<&VkQueueHandle> {
@@ -2836,6 +2855,7 @@ fn plan_queues(
     physical: VkPhysicalDevice,
     inst: &VkInstanceFns,
     facts: QueueFacts,
+    framegen_present_wanted: bool,
 ) -> Result<QueuePlan, VkError> {
     let mut count = 0u32;
     unsafe {
@@ -2849,12 +2869,13 @@ fn plan_queues(
             families.as_mut_ptr(),
         )
     };
-    plan_from_families(&families, facts)
+    plan_from_families(&families, facts, framegen_present_wanted)
 }
 
 fn plan_from_families(
     families: &[VkQueueFamilyProperties],
     facts: QueueFacts,
+    framegen_present_wanted: bool,
 ) -> Result<QueuePlan, VkError> {
     let gfx_family = families
         .iter()
@@ -2884,7 +2905,12 @@ fn plan_from_families(
     let graphics = (gfx_family, 0);
     let compute = match dedicated_compute {
         Some(f) => {
-            family_counts.push((f as u32, families[f].queueCount.min(MAX_FAMILY_QUEUES)));
+            let cap = if facts.single_active_compute_queue {
+                1 + u32::from(framegen_present_wanted)
+            } else {
+                MAX_FAMILY_QUEUES
+            };
+            family_counts.push((f as u32, families[f].queueCount.min(cap)));
             (f as u32, 0)
         }
         None => graphics,
@@ -2945,6 +2971,25 @@ pub const URGENT_MIN_COMPUTE_QUEUES: usize = URGENT_QUEUE_INDEX as usize + 1;
 /// This only changes *new* urgent admission; the separate kept-lane clock and queue plan remain intact.
 fn admitted_urgent_lane(kept: Option<usize>, enabled: bool) -> Option<usize> {
     if enabled { kept } else { None }
+}
+
+fn kept_lane_of(
+    lanes: &[(u32, u32)],
+    graphics_family: u32,
+    compute_family: u32,
+    single_active_compute_queue: bool,
+    framegen_present_wanted: bool,
+) -> Option<usize> {
+    if compute_family == graphics_family {
+        return None;
+    }
+    let count = lanes.iter().filter(|&&(f, _)| f == compute_family).count();
+    if single_active_compute_queue {
+        return (framegen_present_wanted && count >= 2)
+            .then(|| lanes.iter().position(|&q| q == (compute_family, 1)))
+            .flatten();
+    }
+    urgent_lane_of(lanes, graphics_family, compute_family)
 }
 
 fn urgent_lane_of(lanes: &[(u32, u32)], graphics_family: u32, compute_family: u32) -> Option<usize> {
@@ -3390,7 +3435,12 @@ mod title_submission_tests {
 
 #[cfg(test)]
 mod lane_plan_tests {
-    use super::{QueuePlan, URGENT_QUEUE_INDEX, admitted_urgent_lane, lane_queues, shared_queue, urgent_lane_of};
+    use super::{
+        QueueFacts, QueuePlan, URGENT_QUEUE_INDEX, VkExtent3D, VkQueueFamilyProperties,
+        VK_DRIVER_ID_MESA_RADV, VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT, VK_QUEUE_TRANSFER_BIT,
+        admitted_urgent_lane, kept_lane_of, lane_queues, plan_from_families, shared_queue,
+        urgent_lane_of,
+    };
 
 
     use std::sync::{Arc, Mutex};
@@ -3466,6 +3516,69 @@ mod lane_plan_tests {
         assert!(lane_4.try_lock().is_ok());
         drop(_held);
         assert_eq!(made, 2);
+    }
+
+    #[test]
+    fn rdna1_keeps_four_compute_queues_by_default_and_honors_single_queue_opt_in() {
+        let families = [
+            VkQueueFamilyProperties {
+                queueFlags: VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
+                queueCount: 1,
+                timestampValidBits: 64,
+                minImageTransferGranularity: VkExtent3D { width: 1, height: 1, depth: 1 },
+            },
+            VkQueueFamilyProperties {
+                queueFlags: VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
+                queueCount: 4,
+                timestampValidBits: 64,
+                minImageTransferGranularity: VkExtent3D { width: 1, height: 1, depth: 1 },
+            },
+            VkQueueFamilyProperties {
+                queueFlags: VK_QUEUE_TRANSFER_BIT,
+                queueCount: 2,
+                timestampValidBits: 64,
+                minImageTransferGranularity: VkExtent3D { width: 1, height: 1, depth: 1 },
+            },
+        ];
+        // RDNA 1 (Navi 10/14/12): 4 compute queues + urgent lane by default; single active when opted in.
+        for (device, name) in [
+            (0x731f, "AMD Radeon RX 5700 XT (RADV NAVI10)"),
+            (0x7340, "AMD Radeon RX 5500 XT (RADV NAVI14)"),
+            (0x7360, "AMD Radeon Pro V520 (RADV NAVI12)"),
+        ] {
+            let def = QueueFacts::of_with_opt_in(VK_DRIVER_ID_MESA_RADV, 0x1002, device, name, false, true, false);
+            assert!(!def.single_active_compute_queue, "RDNA 1 defaults to full compute queues for {name}");
+            let planned = plan_from_families(&families, def, false).unwrap();
+            let planned_lanes = lane_queues(&planned);
+            assert_eq!(planned_lanes.iter().filter(|&&(f, _)| f == COMPUTE).count(), 4);
+            let kept = kept_lane_of(&planned_lanes, GFX, COMPUTE, false, false);
+            assert_eq!(kept.map(|i| planned_lanes[i]), Some((COMPUTE, URGENT_QUEUE_INDEX)));
+
+            let opt = QueueFacts::of_with_opt_in(VK_DRIVER_ID_MESA_RADV, 0x1002, device, name, false, true, true);
+            assert!(opt.single_active_compute_queue, "RDNA 1 honors single-queue opt-in for {name}");
+            let opt_no_fg = plan_from_families(&families, opt, false).unwrap();
+            assert_eq!(lane_queues(&opt_no_fg).iter().filter(|&&(f, _)| f == COMPUTE).count(), 1);
+            let opt_fg = plan_from_families(&families, opt, true).unwrap();
+            assert_eq!(lane_queues(&opt_fg).iter().filter(|&&(f, _)| f == COMPUTE).count(), 2);
+        }
+        // RDNA 2: single active compute queue (+1 kept only when FG is wanted).
+        let rdna2 = QueueFacts::of_with_opt_in(VK_DRIVER_ID_MESA_RADV, 0x1002, 0x73bf, "AMD Radeon RX 6800 XT (RADV NAVI21)", false, true, false);
+        assert!(rdna2.single_active_compute_queue);
+        let no_fg = plan_from_families(&families, rdna2, false).unwrap();
+        let no_fg_lanes = lane_queues(&no_fg);
+        assert_eq!(no_fg_lanes.iter().filter(|&&(f, _)| f == COMPUTE).count(), 1);
+        assert_eq!(kept_lane_of(&no_fg_lanes, GFX, COMPUTE, true, false), None);
+        let with_fg = plan_from_families(&families, rdna2, true).unwrap();
+        let with_fg_lanes = lane_queues(&with_fg);
+        assert_eq!(with_fg_lanes.iter().filter(|&&(f, _)| f == COMPUTE).count(), 2);
+        let fg_kept = kept_lane_of(&with_fg_lanes, GFX, COMPUTE, true, true);
+        assert_eq!(fg_kept.map(|i| with_fg_lanes[i]), Some((COMPUTE, 1)));
+
+        // RDNA 3 keeps full compute queues even if opt-in is set.
+        let rdna3 = QueueFacts::of_with_opt_in(VK_DRIVER_ID_MESA_RADV, 0x1002, 0x744c, "AMD Radeon RX 7900 XTX", false, true, true);
+        assert!(!rdna3.single_active_compute_queue);
+        let p3 = plan_from_families(&families, rdna3, false).unwrap();
+        assert_eq!(lane_queues(&p3).iter().filter(|&&(f, _)| f == COMPUTE).count(), 4);
     }
 }
 
