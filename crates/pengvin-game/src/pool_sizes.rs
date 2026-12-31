@@ -172,7 +172,8 @@ impl Plan {
 
     pub fn capacity(&self, demand: bool) -> Capacity {
         let limit = if demand { POOL_2_DEMAND_LARGEST_MB } else { POOL_2_LARGEST_MB };
-        Capacity { pool: self.wanted.pool.min(limit), ..self.wanted }
+        let floor = if demand { SERIES_X_POOL_2_MB } else { 0 };
+        Capacity { pool: self.wanted.pool.max(floor).min(limit), ..self.wanted }
     }
 
     #[allow(clippy::missing_safety_doc)]

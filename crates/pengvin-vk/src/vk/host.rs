@@ -251,9 +251,10 @@ pub fn driver_mesh_batches(driver: u32) -> MeshBatches {
 pub struct QueueFacts {
     /// The most queues to take from a compute-only family.
     pub compute_queues: u32,
-    /// Concurrent submissions across more than one active compute queue on this host spill the
-    /// kernel scheduler onto hardware pipes that intermittently drop EOP fence interrupts
-    /// (~500 ms fallback timer stalls on RDNA 2 MEC1 pipes 2–3 under RADV).
+    /// Concurrent submissions across more than one active compute queue on RDNA 2 under RADV
+    /// (or when explicitly opted in via `PENGVIN_SINGLE_COMPUTE_QUEUE=1` on RDNA 1 kernels
+    /// hitting `Fence fallback timer expired on ring comp_1.1.1`) collapse compute submissions
+    /// to one active queue to avoid MEC1 dropped EOP interrupts.
     pub single_active_compute_queue: bool,
     pub provider_takes_a_queue: bool,
 }
@@ -272,11 +273,33 @@ impl QueueFacts {
         shared: bool,
         compute_lanes: bool,
     ) -> Self {
-        // Concurrent compute-queue submits on RDNA 2 under RADV spill amdgpu's scheduler onto MEC1
-        // pipes 2–3, whose dropped EOP interrupts hit the 500 ms fence fallback timer; the arena's
+        let opt_in = std::env::var("PENGVIN_SINGLE_COMPUTE_QUEUE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+        Self::of_with_opt_in(driver, vendor, device, name, arena, shared, compute_lanes, opt_in)
+    }
+
+    pub(super) fn of_with_opt_in(
+        driver: u32,
+        vendor: u32,
+        device: u32,
+        name: &str,
+        arena: bool,
+        shared: bool,
+        compute_lanes: bool,
+        single_compute_opt_in: bool,
+    ) -> Self {
+        // RDNA 2 under RADV uses a single active compute queue to avoid MEC1 pipes 2–3 EOP drops;
+        // RDNA 1 keeps all 4 compute queues (3 title compute + urgent lane) by default because
+        // fewer queues regress 1% lows/p99 on Navi 10/12, while honoring an opt-in override for
+        // systems experiencing frequent `comp_1.1.1` kernel fence fallback stalls; the arena's
         // sparse binds need a queue wherever the arena is the provider.
-        let single_active_compute_queue =
-            driver == VK_DRIVER_ID_MESA_RADV && MenuFacts::resolve(vendor, device, name).rdna == Rdna::Rdna2;
+        let rdna = MenuFacts::resolve(vendor, device, name).rdna;
+        let single_active_compute_queue = driver == VK_DRIVER_ID_MESA_RADV
+            && (rdna == Rdna::Rdna2
+                || (single_compute_opt_in
+                    && vendor == MenuFacts::VENDOR_AMD
+                    && MenuFacts::discrete_rdna1(device)));
         Self {
             compute_queues: if compute_lanes { driver::rules(driver).compute_queues[usize::from(shared || COMPUTE_QUEUE.on())] } else { 0 },
             single_active_compute_queue,
@@ -827,6 +850,10 @@ impl MenuFacts {
             return false;
         }
         device >= 0x2680
+    }
+
+    pub fn discrete_rdna1(device: u32) -> bool {
+        matches!(device, 0x7310..=0x731F | 0x7340..=0x734F | 0x7360..=0x736F)
     }
 
     pub fn discrete_rdna2(device: u32) -> bool {

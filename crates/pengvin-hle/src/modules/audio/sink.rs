@@ -357,9 +357,16 @@ impl RingCore {
         }
     }
 
+    fn grow_step(&self) -> usize {
+        self.adaptive_step().saturating_mul(2)
+    }
+
     fn decay_threshold(&self) -> u64 {
+        // Hold a grown adaptive cushion for ~4 s of underrun-free playback before stepping down,
+        // so intermittent CPU hitches (e.g. Zen+ frame spikes every few hundred ms) stay absorbed
+        // instead of collapsing the cushion back to 0 between spikes.
         self.reserve_frames
-            .saturating_mul(2)
+            .saturating_mul(ADAPTIVE_DECAY_MULTIPLIER)
             .max(self.period_frames)
             .max(1) as u64
     }
@@ -368,7 +375,7 @@ impl RingCore {
         if self.max_extra_reserve == 0 {
             return;
         }
-        let step = self.adaptive_step();
+        let step = self.grow_step();
         let mut current = self.adaptive_reserve.load(Ordering::Acquire);
         loop {
             let next = (current + step).min(self.max_extra_reserve);
@@ -758,8 +765,13 @@ impl PcmRing {
 const RESERVE_MS: u32 = 40;
 
 /// Headroom above the steady-state reserve that the adaptive cushion may grow into after
-/// underruns, in multiples of the base reserve (so the default stays at `RESERVE_MS`).
-const ADAPTIVE_EXTRA_FACTOR: usize = 2;
+/// underruns, in multiples of the base reserve (so healthy CPUs stay at `RESERVE_MS` with zero
+/// added latency, while stuttery CPUs can adapt up to 40 + 40 + 160 = 240 ms).
+const ADAPTIVE_EXTRA_FACTOR: usize = 4;
+
+/// Number of base-reserve intervals (40 ms × 100 = 4.0 s) of underrun-free playback required
+/// before the adaptive cushion steps down by one period.
+const ADAPTIVE_DECAY_MULTIPLIER: usize = 100;
 
 pub(crate) fn reserve_frames(sample_rate: u32) -> usize {
     (u64::from(sample_rate) * u64::from(RESERVE_MS) / 1000) as usize
@@ -2433,7 +2445,7 @@ mod tests {
         assert_eq!(core.underruns(), 0);
         assert_eq!(ring.adaptive_reserve_frames(), 0);
 
-        for stall_ms in [20u64, 40, 80, 120] {
+        for stall_ms in [20u64, 40, 80, 120, 180] {
             // Reset to a fresh warm ring for each stall length so the measurement is independent.
             ring = PcmRing::for_sink(spec, true);
             let core = ring.shared();
@@ -2461,20 +2473,36 @@ mod tests {
             if stall_ms <= 80 {
                 assert_eq!(stall_underruns, 0, "{stall_ms} ms stall fits the 80 ms cushion");
             } else {
-                assert!(stall_underruns > 0, "120 ms stall must underrun the 80 ms cushion");
+                assert!(stall_underruns > 0, "{stall_ms} ms stall must underrun the 80 ms cushion");
                 assert!(core.adaptive_reserve() > 0, "underrun expands the adaptive cushion");
             }
 
-            // Producer resumes and refills the visible window; playback recovers without gaps and
-            // the adaptive cushion decays back once stable.
+            // Producer resumes and refills the visible window; playback recovers without gaps.
             fill_visible(&mut ring, &mut next_period);
+            let grown = core.adaptive_reserve();
             let after_stall = core.underruns();
             let recovered_first = next_period;
-            for tick in 0..200 {
+            for tick in 0..100 {
                 fill_visible(&mut ring, &mut next_period);
                 let read = core.read_frames(&mut out, PERIOD);
-                assert_eq!(read, PERIOD, "{stall_ms} ms stall recovery tick {tick}: no gap");
+                assert_eq!(read, PERIOD, "{stall_ms} ms stall hold tick {tick}: no gap");
                 assert!(out[0].is_finite());
+            }
+            if stall_ms > 80 {
+                assert_eq!(
+                    core.adaptive_reserve(),
+                    grown,
+                    "{stall_ms} ms stall: adaptive cushion must hold across 1 s quiet window"
+                );
+            }
+            for tick in 0..7000 {
+                fill_visible(&mut ring, &mut next_period);
+                let read = core.read_frames(&mut out, PERIOD);
+                assert_eq!(read, PERIOD, "{stall_ms} ms stall decay tick {tick}: no gap");
+                assert!(out[0].is_finite());
+                if core.adaptive_reserve() == 0 {
+                    break;
+                }
             }
             assert_eq!(core.underruns(), after_stall, "{stall_ms} ms stall: steady after recovery");
             assert!(next_period > recovered_first, "{stall_ms} ms stall: producer kept playing");
